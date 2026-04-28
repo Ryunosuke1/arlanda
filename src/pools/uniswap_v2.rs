@@ -155,6 +155,10 @@ impl Pool for UniswapV2Pool {
     }
 
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
+        if !p0.is_finite() || !p1.is_finite() || p0 <= 0.0 || p1 <= 0.0 {
+            return (0.0, 0.0);
+        }
+
         let r0_f = self.reserve0.as_u128() as f64;
         let r1_f = self.reserve1.as_u128() as f64;
         if r0_f == 0.0 || r1_f == 0.0 { return (0.0, 0.0); }

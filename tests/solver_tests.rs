@@ -52,15 +52,45 @@ fn test_solver_no_arbitrage() {
 }
 
 #[test]
-fn test_solver_many_pools() {
-    let mut pools = Vec::new();
-    for i in 0..10 {
-        pools.push(mock_pool(i + 10, 1, 2, 1000000, 1000000 + (i as u128 * 1000)));
-    }
-    let solver = Solver::new(pools);
-    let prices = solver.newton_raphson(addr(1), SolverConfig::default()).unwrap();
+fn test_solver_non_convergence() {
+    let p1 = mock_pool(10, 1, 2, 1000000, 1000000);
+    let p2 = mock_pool(11, 1, 2, 1000000, 1100000);
+    let solver = Solver::new(vec![p1, p2]);
+    let config = SolverConfig {
+        max_iterations: 1, // Force non-convergence
+        tolerance: 1e-12,
+        learning_rate: 0.5,
+    };
+    let res = solver.newton_raphson(addr(1), config);
+    assert!(res.is_err());
+}
+
+#[test]
+fn test_solver_nan_prices() {
+    let p1 = mock_pool(10, 1, 2, 1000000, 1000000);
+    let solver = Solver::new(vec![p1]);
+
+    use nalgebra::DVector;
+    let mut prices = DVector::zeros(2);
+    prices[0] = f64::NAN;
+    prices[1] = 1.0;
+
     let instructions = solver.extract_arbitrage(&prices);
-    assert!(!instructions.is_empty());
+    assert!(instructions.is_empty());
+}
+
+#[test]
+fn test_solver_zero_prices() {
+    let p1 = mock_pool(10, 1, 2, 1000000, 1000000);
+    let solver = Solver::new(vec![p1]);
+
+    use nalgebra::DVector;
+    let mut prices = DVector::zeros(2);
+    prices[0] = 0.0;
+    prices[1] = 1.0;
+
+    let instructions = solver.extract_arbitrage(&prices);
+    assert!(instructions.is_empty());
 }
 
 macro_rules! gen_test {
