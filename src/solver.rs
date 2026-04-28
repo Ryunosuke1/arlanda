@@ -21,7 +21,7 @@ pub struct TradeInstruction {
 pub struct Solver {
     pub pools: Vec<Box<dyn Pool>>,
     pub tokens: Vec<Address>,
-    token_to_idx: HashMap<Address, usize>,
+    pub token_to_idx: HashMap<Address, usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +137,9 @@ impl Solver {
     }
 
     /// Solve for arbitrage-free prices using Newton-Raphson.
+    ///
+    /// The `learning_rate` (damping factor) is used to improve stability on levered curves.
+    /// A value of 0.5 is a conservative default as suggested in Section 4.2.
     pub fn newton_raphson(&self, target_token: Address, config: SolverConfig) -> Result<DVector<f64>, ArlandaError> {
         let target_idx = *self.token_to_idx.get(&target_token).ok_or_else(|| ArlandaError::Internal("target token not found".to_string()))?;
         let n = self.tokens.len() - 1;
@@ -145,13 +148,16 @@ impl Solver {
         }
 
         let mut log_prices = DVector::zeros(n);
+        let mut converged = false;
+        let mut full_prices = self.get_full_prices(&log_prices, target_idx);
 
         for _ in 0..config.max_iterations {
-            let full_prices = self.get_full_prices(&log_prices, target_idx);
+            full_prices = self.get_full_prices(&log_prices, target_idx);
             let residuals = self.compute_residuals(&full_prices, target_idx);
 
             if residuals.norm() < config.tolerance {
-                return Ok(full_prices);
+                converged = true;
+                break;
             }
 
             let jacobian = self.compute_jacobian(&log_prices, target_idx);
@@ -160,7 +166,11 @@ impl Solver {
             log_prices -= step * config.learning_rate;
         }
 
-        Ok(self.get_full_prices(&log_prices, target_idx))
+        if converged {
+            Ok(full_prices)
+        } else {
+            Err(ArlandaError::SolverError("did not converge after max iterations".to_string()))
+        }
     }
 
     /// Extract trade instructions from the optimal price vector.
@@ -175,15 +185,21 @@ impl Solver {
 
             let (delta0, delta1) = pool.compute_delta(p0, p1);
 
+            if !delta0.is_finite() || !delta1.is_finite() || (delta0 <= 0.0 && delta1 <= 0.0) {
+                continue;
+            }
+
             if delta0 > 1.0 && delta1 < -1.0 {
                 instructions.push(TradeInstruction {
                     pool_id: meta.id, token_in: meta.token0, token_out: meta.token1,
-                    amount_in: U256::from(delta0 as u128), amount_out: U256::from((-delta1) as u128),
+                    amount_in: U256::from(delta0.min(u128::MAX as f64) as u128),
+                    amount_out: U256::from((-delta1).min(u128::MAX as f64) as u128),
                 });
             } else if delta1 > 1.0 && delta0 < -1.0 {
                 instructions.push(TradeInstruction {
                     pool_id: meta.id, token_in: meta.token1, token_out: meta.token0,
-                    amount_in: U256::from(delta1 as u128), amount_out: U256::from((-delta0) as u128),
+                    amount_in: U256::from(delta1.min(u128::MAX as f64) as u128),
+                    amount_out: U256::from((-delta0).min(u128::MAX as f64) as u128),
                 });
             }
         }

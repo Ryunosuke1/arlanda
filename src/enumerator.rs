@@ -2,6 +2,8 @@
 
 use ethers::prelude::*;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::timeout;
 use futures::future::join_all;
 use crate::errors::ArlandaError;
 use crate::pool::Pool;
@@ -16,16 +18,19 @@ impl PoolEnumerator {
         Self { provider }
     }
 
-    /// Refresh all pools in the given slice concurrently.
+    /// Refresh all pools in the given slice concurrently with a timeout.
     pub async fn refresh_pools(&self, pools: &mut [Box<dyn Pool>]) -> Result<(), ArlandaError> {
         let mut futures = Vec::new();
         for pool in pools.iter_mut() {
-            futures.push(pool.refresh(self.provider.clone()));
+            futures.push(timeout(Duration::from_secs(10), pool.refresh(self.provider.clone())));
         }
 
         let results = join_all(futures).await;
         for res in results {
-            res?;
+            match res {
+                Ok(inner_res) => inner_res?,
+                Err(_) => return Err(ArlandaError::RpcError("RPC timeout during pool refresh".to_string())),
+            }
         }
         Ok(())
     }
