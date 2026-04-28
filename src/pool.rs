@@ -1,7 +1,10 @@
 //! Core Pool trait, error types, and shared data types for Arlanda.
 
 use ethers_core::types::{Address, U256};
-use thiserror::Error;
+use async_trait::async_trait;
+use ethers::providers::{Provider, Http};
+use std::sync::Arc;
+pub use crate::errors::{PoolError};
 
 /// Unique on-chain identifier for a pool (its contract address).
 pub type PoolId = Address;
@@ -48,30 +51,12 @@ pub struct QuoteResponse {
     pub price_impact_bps: u32,
 }
 
-/// All errors that a pool implementation can return.
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum PoolError {
-    #[error("unsupported pair: {0:?} -> {1:?}")]
-    UnsupportedPair(Address, Address),
-
-    #[error("insufficient liquidity")]
-    InsufficientLiquidity,
-
-    #[error("rpc error: {0}")]
-    RpcError(String),
-
-    #[error("invalid state: {0}")]
-    InvalidState(String),
-
-    #[error("internal error: {0}")]
-    Internal(String),
-}
-
 /// Core abstraction shared by every pool type.
 ///
 /// Implementors must be deterministic for a given on-chain state snapshot:
 /// the same inputs always produce the same output until `refresh` is called.
-pub trait Pool {
+#[async_trait]
+pub trait Pool: Send + Sync {
     /// Compute the output amount for a hypothetical swap.
     fn quote_swap(
         &self,
@@ -81,9 +66,7 @@ pub trait Pool {
     ) -> Result<QuoteResponse, PoolError>;
 
     /// Return the pool's current balance of the given token.
-    ///
-    /// Phase 1b: replace the mock implementation with a live RPC call.
-    fn balance_of(&self, token: Address) -> Result<U256, PoolError>;
+    async fn balance_of(&self, token: Address, provider: Arc<Provider<Http>>) -> Result<U256, PoolError>;
 
     /// Return `true` if the pool can trade `token_in` for `token_out`.
     fn supports_pair(&self, token_in: Address, token_out: Address) -> bool;
@@ -98,7 +81,5 @@ pub trait Pool {
     fn is_stale(&self) -> bool;
 
     /// Refresh the pool's cached on-chain state.
-    ///
-    /// Phase 1b: replace the mock implementation with a live RPC call.
-    fn refresh(&mut self) -> Result<(), PoolError>;
+    async fn refresh(&mut self, provider: Arc<Provider<Http>>) -> Result<(), PoolError>;
 }
