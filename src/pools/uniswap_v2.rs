@@ -155,7 +155,7 @@ impl Pool for UniswapV2Pool {
     }
 
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
-        if !p0.is_finite() || !p1.is_finite() || p0 <= 0.0 || p1 <= 0.0 {
+        if !p0.is_finite() || !p1.is_finite() || p1 <= 0.0 || p0 <= 0.0 {
             return (0.0, 0.0);
         }
 
@@ -166,17 +166,22 @@ impl Pool for UniswapV2Pool {
         let gamma = 0.997; // 30 bps fee
         let k = r0_f * r1_f;
         let target_p = p0 / p1;
+        if !target_p.is_finite() || target_p <= 0.0 { return (0.0, 0.0); }
         let current_p = r1_f / r0_f;
 
         if target_p < gamma * current_p {
             let next_r0_virtual = (gamma * k / target_p).sqrt();
             let delta0 = (next_r0_virtual - r0_f) / gamma;
-            let delta1 = (k / (r0_f + gamma * delta0)) - r1_f;
+            let denom = r0_f + gamma * delta0;
+            if denom <= 0.0 { return (0.0, 0.0); }
+            let delta1 = (k / denom) - r1_f;
             (delta0, delta1)
         } else if target_p > current_p / gamma {
             let next_r1_virtual = (target_p * gamma * k).sqrt();
             let delta1 = (next_r1_virtual - r1_f) / gamma;
-            let delta0 = (k / (r1_f + gamma * delta1)) - r0_f;
+            let denom = r1_f + gamma * delta1;
+            if denom <= 0.0 { return (0.0, 0.0); }
+            let delta0 = (k / denom) - r0_f;
             (delta0, delta1)
         } else {
             (0.0, 0.0)
