@@ -1,1 +1,33 @@
-/target
+```
+# Compiled and build artifacts
+*.o
+*.obj
+*.exe
+*.dll
+*.so
+*.a
+*.out
+# Dependencies
+**/target/
+# Logs and temp files
+*.log
+*.tmp
+*.swp
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+# Coverage
+coverage/
+htmlcov/
+.coverage
+# Python specific
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+# Rust specific
+Cargo.lock
+```
