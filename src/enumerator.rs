@@ -18,10 +18,11 @@ impl PoolEnumerator {
         Self { provider }
     }
 
-    /// Refresh all pools in the given slice concurrently with a timeout.
+    /// Refresh all pools in the given slice concurrently with a 10-second timeout.
     pub async fn refresh_pools(&self, pools: &mut [Box<dyn Pool>]) -> Result<(), ArlandaError> {
         let mut futures = Vec::new();
         for pool in pools.iter_mut() {
+            // Apply a 10-second timeout to each pool refresh operation to prevent hanging on slow RPCs.
             futures.push(timeout(Duration::from_secs(10), pool.refresh(self.provider.clone())));
         }
 
