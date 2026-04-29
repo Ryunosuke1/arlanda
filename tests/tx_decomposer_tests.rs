@@ -117,3 +117,45 @@ async fn simulate_split_route_aggregates_outputs() {
     assert!(summary.total_amount_out > U256::zero());
     assert!(summary.meets_target);
 }
+
+#[test]
+fn find_and_reconstruct_cycle() {
+    // Build a triangular set of instructions A->B, B->C, C->A
+    let instrs = vec![
+        TradeInstruction { pool_id: addr(10), token_in: addr(1), token_out: addr(2), amount_in: U256::from(100u64), amount_out: U256::from(95u64) },
+        TradeInstruction { pool_id: addr(11), token_in: addr(2), token_out: addr(3), amount_in: U256::from(95u64), amount_out: U256::from(90u64) },
+        TradeInstruction { pool_id: addr(12), token_in: addr(3), token_out: addr(1), amount_in: U256::from(90u64), amount_out: U256::from(105u64) },
+    ];
+
+    let cycles = arlanda::tx_decomposer::find_cycles_from_instructions(&instrs, 4);
+    assert!(!cycles.is_empty());
+
+    let pools: Vec<Box<dyn Pool>> = vec![
+        mock_pool(10, 1, 2, 1_000_000, 1_000_000),
+        mock_pool(11, 2, 3, 1_000_000, 1_000_000),
+        mock_pool(12, 3, 1, 1_000_000, 1_100_000),
+    ];
+
+    let target_instr = TradeInstruction { pool_id: addr(10), token_in: addr(1), token_out: addr(2), amount_in: U256::from(1000u64), amount_out: U256::from(900u64) };
+    let reconstructed = arlanda::tx_decomposer::reconstruct_instruction_from_cycles(&target_instr, &cycles, &pools).unwrap();
+    // reconstructed legs should be non-empty if any cycle is usable
+    assert!(!reconstructed.is_empty());
+}
+
+#[test]
+fn reconstruct_with_nnls() {
+    let instrs = vec![
+        TradeInstruction { pool_id: addr(10), token_in: addr(1), token_out: addr(2), amount_in: U256::from(100u64), amount_out: U256::from(95u64) },
+        TradeInstruction { pool_id: addr(11), token_in: addr(2), token_out: addr(3), amount_in: U256::from(95u64), amount_out: U256::from(90u64) },
+        TradeInstruction { pool_id: addr(12), token_in: addr(3), token_out: addr(1), amount_in: U256::from(90u64), amount_out: U256::from(105u64) },
+    ];
+    let cycles = arlanda::tx_decomposer::find_cycles_from_instructions(&instrs, 4);
+    let pools: Vec<Box<dyn Pool>> = vec![
+        mock_pool(10, 1, 2, 1_000_000, 1_000_000),
+        mock_pool(11, 2, 3, 1_000_000, 1_000_000),
+        mock_pool(12, 3, 1, 1_000_000, 1_100_000),
+    ];
+    let target_instr = TradeInstruction { pool_id: addr(10), token_in: addr(1), token_out: addr(2), amount_in: U256::from(1000u64), amount_out: U256::from(900u64) };
+    let reconstructed = arlanda::tx_decomposer::reconstruct_instruction_nnls(&target_instr, &cycles, &pools, 500).unwrap();
+    assert!(!reconstructed.is_empty());
+}

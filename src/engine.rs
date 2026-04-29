@@ -3,6 +3,7 @@
 //! The Engine coordinates pool discovery, state refreshing, and the optimization process.
 
 use std::sync::Arc;
+use std::collections::HashMap;
 use ethers::prelude::*;
 use crate::errors::ArlandaError;
 use crate::enumerator::PoolEnumerator;
@@ -79,9 +80,26 @@ impl Engine {
         // 3. Initialize the Solver with the refreshed pools.
         let solver = Solver::new(pools)?;
 
-        // 4. Execute Newton-Raphson to find arbitrage-free prices relative to the profit_token.
+        // 4. Attempt to fetch initial log-prices from DexScreener and execute Newton-Raphson.
         let config = SolverConfig::default();
-        let prices = solver.newton_raphson(profit_token, config)?;
+        // Build a simple symbol_map using token addresses (hex without 0x) as DexScreener identifiers.
+        let mut symbol_map: HashMap<Address, String> = HashMap::new();
+        for &t in &solver.tokens {
+            let mut id = format!("{:?}", t);
+            if let Some(stripped) = id.strip_prefix("0x") { id = stripped.to_string(); }
+            id = id.to_lowercase();
+            symbol_map.insert(t, id);
+        }
+
+        let initial_log_prices_opt = match solver.fetch_initial_log_prices_from_dexscreener(&symbol_map, profit_token).await {
+            Ok(v) => Some(v),
+            Err(e) => {
+                tracing::warn!("failed to fetch initial prices from DexScreener: {}", e);
+                None
+            }
+        };
+
+        let prices = solver.newton_raphson(profit_token, config, initial_log_prices_opt.as_ref())?;
 
         // 5. Extract trade instructions.
         let instructions = solver.extract_arbitrage(&prices);
@@ -90,18 +108,54 @@ impl Engine {
         // This intentionally does not send transactions — it only simulates outcomes.
         let _sim_results = tx_decomposer::simulate_calls(provider.clone(), &instructions, &solver.pools).await?;
 
-        // 7. Calculate net profit for the bot's decision making.
-        // In MPO, the net profit is the sum of outputs of the target token across all pools.
-        let mut net_profit = 0.0;
-        let output_vector = solver.compute_output(&prices)?;
-        if let Some(&idx) = solver.token_to_idx.get(&profit_token) {
-            net_profit = output_vector[idx];
+        // 6b. Reconstruct each instruction as a non-negative combination of cycles
+        // and simulate the composed (reconstructed) set to obtain an on-simulator
+        // estimate of net profit without broadcasting transactions.
+        let cycles = tx_decomposer::find_cycles_from_instructions(&instructions, 4);
+        let mut reconstructed_all: Vec<TradeInstruction> = Vec::new();
+        for instr in &instructions {
+            if let Ok(mut legs) = tx_decomposer::reconstruct_instruction_nnls(instr, &cycles, &solver.pools, 500) {
+                reconstructed_all.append(&mut legs);
+            }
+        }
+
+        let mut estimated_net_profit_u256 = U256::zero();
+        if !reconstructed_all.is_empty() {
+            let recon_results = tx_decomposer::simulate_calls(provider.clone(), &reconstructed_all, &solver.pools).await?;
+            // sum net change in `profit_token` across reconstructed legs
+            let mut total_out: u128 = 0;
+            let mut total_in: u128 = 0;
+            for (leg, res) in reconstructed_all.iter().zip(recon_results.iter()) {
+                if leg.token_out == profit_token {
+                    if res.success {
+                        if let Some(aout) = res.amount_out { total_out = total_out.saturating_add(aout.as_u128()); }
+                    }
+                }
+                if leg.token_in == profit_token {
+                    total_in = total_in.saturating_add(leg.amount_in.as_u128());
+                }
+            }
+            if total_out > total_in {
+                estimated_net_profit_u256 = U256::from(total_out - total_in);
+            }
+        }
+
+        // 7. Calculate net profit for the bot's decision making. Prefer the simulated
+        // reconstructed estimate (no on-chain send). Fall back to the solver's
+        // internal model if reconstruction produced no composite.
+        if estimated_net_profit_u256.is_zero() {
+            let mut net_profit = 0.0;
+            let output_vector = solver.compute_output(&prices)?;
+            if let Some(&idx) = solver.token_to_idx.get(&profit_token) {
+                net_profit = output_vector[idx];
+            }
+            estimated_net_profit_u256 = U256::from(net_profit.max(0.0) as u128);
         }
 
         Ok(RouteReport {
             instructions,
             profit_token,
-            estimated_net_profit: U256::from(net_profit.max(0.0) as u128),
+            estimated_net_profit: estimated_net_profit_u256,
         })
     }
 }

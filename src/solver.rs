@@ -6,6 +6,8 @@
 use ethers::prelude::*;
 use std::collections::{HashMap, HashSet};
 use nalgebra::{DMatrix, DVector};
+use serde_json::Value;
+use reqwest::Client;
 use crate::pool::Pool;
 use crate::errors::ArlandaError;
 
@@ -146,18 +148,72 @@ impl Solver {
         full_prices
     }
 
+    /// Fetch approximate initial log-prices from DexScreener API.
+    ///
+    /// `symbol_map` maps token `Address` -> DexScreener token identifier (e.g. token address or slug used by the API).
+    /// Returns a `DVector` of length `self.tokens.len() - 1` containing `ln(price_i / price_target)` for each non-target token.
+    pub async fn fetch_initial_log_prices_from_dexscreener(&self, symbol_map: &HashMap<Address, String>, target_token: Address) -> Result<DVector<f64>, ArlandaError> {
+        let client = Client::new();
+        let mut prices: HashMap<Address, f64> = HashMap::new();
+        // Fetch prices for every token in the solver
+        for &token in &self.tokens {
+            let id = symbol_map.get(&token).ok_or_else(|| ArlandaError::SolverError(format!("no symbol mapping for token {:?}", token)))?;
+            let url = format!("https://api.dexscreener.com/latest/dex/tokens/{}", id);
+            let resp = client
+                .get(&url)
+                .send()
+                .await
+                .map_err(|e| ArlandaError::SolverError(format!("http error: {}", e)))?;
+            let v: Value = resp.json().await.map_err(|e| ArlandaError::SolverError(format!("json parse error: {}", e)))?;
+
+            // Try several possible fields: pairs[0].priceUsd, pairs[0].price, priceUsd
+            let price_opt = v.get("pairs")
+                .and_then(|p| p.get(0))
+                .and_then(|p0| p0.get("priceUsd").or_else(|| p0.get("price")))
+                .and_then(|val| val.as_f64())
+                .or_else(|| v.get("priceUsd").and_then(|x| x.as_f64()));
+
+            let price = price_opt.ok_or_else(|| ArlandaError::SolverError(format!("could not extract price for {}", id)))?;
+            // sanitize
+            let price = if price.is_finite() && price > 0.0 { price } else { return Err(ArlandaError::SolverError(format!("invalid price {} for {}", price, id))); };
+            prices.insert(token, price);
+        }
+
+        let target_price = *prices.get(&target_token).ok_or_else(|| ArlandaError::SolverError("target token price not found".to_string()))?;
+        let eps = 1e-12_f64;
+        let mut log_vec: Vec<f64> = Vec::with_capacity(self.tokens.len() - 1);
+        for &token in &self.tokens {
+            if token == target_token { continue; }
+            let raw = *prices.get(&token).unwrap_or(&eps);
+            let p = raw.max(eps);
+            let v = (p / target_price).ln();
+            // clip to avoid extreme values
+            let v = v.max(-50.0).min(50.0);
+            log_vec.push(v);
+        }
+
+        Ok(DVector::from_vec(log_vec))
+    }
+
     /// Solve for arbitrage-free prices using Newton-Raphson.
     ///
     /// The `learning_rate` (damping factor) is used to improve stability on levered curves.
     /// A value of 0.5 is a conservative default as suggested in Section 4.2.
-    pub fn newton_raphson(&self, target_token: Address, config: SolverConfig) -> Result<DVector<f64>, ArlandaError> {
+    pub fn newton_raphson(&self, target_token: Address, config: SolverConfig, initial_log_prices: Option<&DVector<f64>>) -> Result<DVector<f64>, ArlandaError> {
         let target_idx = *self.token_to_idx.get(&target_token).ok_or_else(|| ArlandaError::Internal("target token not found".to_string()))?;
         let n = self.tokens.len() - 1;
         if n == 0 {
             return Ok(DVector::from_element(1, 1.0));
         }
 
-        let mut log_prices = DVector::zeros(n);
+        let mut log_prices = if let Some(init) = initial_log_prices {
+            if init.len() != n {
+                return Err(ArlandaError::SolverError("initial_log_prices length mismatch".to_string()));
+            }
+            init.clone()
+        } else {
+            DVector::zeros(n)
+        };
         let mut converged = false;
         let mut full_prices = self.get_full_prices(&log_prices, target_idx);
 

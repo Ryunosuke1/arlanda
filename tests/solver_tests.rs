@@ -24,8 +24,8 @@ fn test_solver_init() {
 fn test_solver_simple_arbitrage() {
     let p1 = mock_pool(10, 1, 2, 1000000, 1000000);
     let p2 = mock_pool(11, 1, 2, 1000000, 1100000);
-    let solver = Solver::new(vec![p1, p2]).unwrap();
-    let prices = solver.newton_raphson(addr(1), SolverConfig::default()).unwrap();
+        let solver = Solver::new(vec![p1, p2]).unwrap();
+        let prices = solver.newton_raphson(addr(1), SolverConfig::default(), None).unwrap();
     let instructions = solver.extract_arbitrage(&prices);
     assert!(instructions.len() >= 1);
 }
@@ -35,8 +35,8 @@ fn test_solver_triangular_arbitrage() {
     let p1 = mock_pool(10, 1, 2, 1000000, 1000000);
     let p2 = mock_pool(11, 2, 3, 1000000, 1000000);
     let p3 = mock_pool(12, 1, 3, 1000000, 1100000);
-    let solver = Solver::new(vec![p1, p2, p3]).unwrap();
-    let prices = solver.newton_raphson(addr(1), SolverConfig::default()).unwrap();
+        let solver = Solver::new(vec![p1, p2, p3]).unwrap();
+        let prices = solver.newton_raphson(addr(1), SolverConfig::default(), None).unwrap();
     let instructions = solver.extract_arbitrage(&prices);
     assert!(!instructions.is_empty());
 }
@@ -46,7 +46,7 @@ fn test_solver_no_arbitrage() {
     let p1 = mock_pool(10, 1, 2, 1000000, 1000000);
     let p2 = mock_pool(11, 1, 2, 1000000, 1000000);
     let solver = Solver::new(vec![p1, p2]).unwrap();
-    let prices = solver.newton_raphson(addr(1), SolverConfig::default()).unwrap();
+        let prices = solver.newton_raphson(addr(1), SolverConfig::default(), None).unwrap();
     let instructions = solver.extract_arbitrage(&prices);
     assert!(instructions.is_empty());
 }
@@ -61,7 +61,7 @@ fn test_solver_non_convergence() {
         tolerance: 1e-12,
         learning_rate: 0.5,
     };
-    let res = solver.newton_raphson(addr(1), config);
+        let res = solver.newton_raphson(addr(1), config, None);
     assert!(res.is_err());
 }
 
@@ -100,7 +100,7 @@ macro_rules! gen_test {
             let p1 = mock_pool(10, 1, 2, 1000000, 1000000);
             let p2 = mock_pool($id, 1, 2, 1000000, $r1);
             let solver = Solver::new(vec![p1, p2]).unwrap();
-            let prices = solver.newton_raphson(addr(1), SolverConfig::default()).unwrap();
+            let prices = solver.newton_raphson(addr(1), SolverConfig::default(), None).unwrap();
             let _instr = solver.extract_arbitrage(&prices);
         }
     };
@@ -127,7 +127,7 @@ fn test_err_empty_pools() {
 fn test_err_target_token_not_found() {
     let p1 = mock_pool(10, 1, 2, 1000000, 1000000);
     let solver = Solver::new(vec![p1]).unwrap();
-    let res = solver.newton_raphson(addr(99), SolverConfig::default());
+        let res = solver.newton_raphson(addr(99), SolverConfig::default(), None);
     assert!(res.is_err());
 }
 
