@@ -1,6 +1,7 @@
 //! Pool implementations.
 
-pub use crate::pool::{DexType, Pool, PoolError, PoolMetadata, PoolType, QuoteResponse};
+pub use crate::pool::{DexType, Pool, PoolMetadata, PoolType, QuoteResponse};
+pub use crate::errors::ArlandaError;
 
 pub mod curve;
 pub mod identity;
