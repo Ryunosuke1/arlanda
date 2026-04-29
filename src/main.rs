@@ -19,8 +19,10 @@ async fn main() {
 
     let p1 = Box::new(UniswapV2Pool::new(addr(10), addr(1), addr(2), 1000000.into(), 1000000.into()));
     let p2 = Box::new(UniswapV2Pool::new(addr(11), addr(1), addr(2), 1000000.into(), 1100000.into()));
+    let p3 = Box::new(UniswapV2Pool::new(addr(12), addr(1), addr(2), 1000000.into(), 1050000.into()));
+    let p4 = Box::new(UniswapV2Pool::new(addr(13), addr(1), addr(2), 1000000.into(), 1080000.into()));
 
-    let solver = Solver::new(vec![p1, p2]).unwrap();
+    let solver = Solver::new(vec![p1, p2, p3, p4]).unwrap();
     let prices = solver.newton_raphson(addr(1), SolverConfig::default()).unwrap();
 
     println!("Optimal prices: {:?}", prices);

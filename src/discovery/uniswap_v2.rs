@@ -1,0 +1,99 @@
+use async_trait::async_trait;
+use ethers::prelude::*;
+use std::sync::Arc;
+use serde::{Deserialize, Serialize};
+use crate::errors::ArlandaError;
+use crate::pool::Pool;
+use crate::pools::UniswapV2Pool;
+use super::PoolDiscovery;
+
+pub struct UniswapV2Discovery {
+    pub subgraph_url: String,
+}
+
+impl UniswapV2Discovery {
+    pub fn new(subgraph_url: &str) -> Self {
+        Self {
+            subgraph_url: subgraph_url.to_string(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct GraphQLQuery {
+    query: String,
+}
+
+#[derive(Deserialize)]
+struct SubgraphResponse {
+    data: SubgraphData,
+}
+
+#[derive(Deserialize)]
+struct SubgraphData {
+    pairs: Vec<SubgraphPair>,
+}
+
+#[derive(Deserialize)]
+struct SubgraphPair {
+    id: String,
+    token0: SubgraphToken,
+    token1: SubgraphToken,
+    #[serde(rename = "reserve0")]
+    _reserve0: String,
+    #[serde(rename = "reserve1")]
+    _reserve1: String,
+}
+
+#[derive(Deserialize)]
+struct SubgraphToken {
+    id: String,
+}
+
+#[async_trait]
+impl PoolDiscovery for UniswapV2Discovery {
+    async fn discover(&self, _provider: Arc<Provider<Http>>) -> Result<Vec<Box<dyn Pool>>, ArlandaError> {
+        let client = reqwest::Client::new();
+        
+        let query = r#"{
+            pairs(first: 100, orderBy: reserveUSD, orderDirection: desc) {
+                id
+                token0 { id }
+                token1 { id }
+                reserve0
+                reserve1
+            }
+        }"#;
+
+        let response = client
+            .post(&self.subgraph_url)
+            .json(&GraphQLQuery { query: query.to_string() })
+            .send()
+            .await
+            .map_err(|e| ArlandaError::RpcError(format!("The Graph request failed: {}", e)))?;
+
+        let data: SubgraphResponse = response
+            .json()
+            .await
+            .map_err(|e| ArlandaError::RpcError(format!("Failed to parse Subgraph response: {}", e)))?;
+
+        let mut pools: Vec<Box<dyn Pool>> = Vec::new();
+        
+        for pair in data.data.pairs {
+            let id = pair.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid pool address from subgraph".to_string()))?;
+            let token0 = pair.token0.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token0 address from subgraph".to_string()))?;
+            let token1 = pair.token1.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token1 address from subgraph".to_string()))?;
+
+            // Note: Reserves will be updated later by PoolEnumerator::refresh_pools
+            pools.push(Box::new(UniswapV2Pool::new(
+                id,
+                token0,
+                token1,
+                U256::zero(),
+                U256::zero(),
+            )));
+        }
+
+        Ok(pools)
+    }
+}
