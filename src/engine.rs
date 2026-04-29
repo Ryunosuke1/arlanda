@@ -1,0 +1,118 @@
+//! Orchestration layer for the Arlanda DeFi solver.
+//!
+//! The Engine coordinates pool discovery, state refreshing, and the optimization process.
+
+use std::sync::Arc;
+use ethers::prelude::*;
+use crate::errors::ArlandaError;
+use crate::enumerator::PoolEnumerator;
+use crate::solver::{Solver, SolverConfig, TradeInstruction};
+use crate::tx_decomposer;
+use crate::pool::Pool;
+use crate::discovery::PoolDiscovery;
+
+/// Supported blockchain networks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chain {
+    Ethereum,
+}
+
+/// Results of a successful route optimization.
+#[derive(Debug, Clone)]
+pub struct RouteReport {
+    /// The instructions to execute.
+    pub instructions: Vec<TradeInstruction>,
+    /// The token in which profit is denominated.
+    pub profit_token: Address,
+    /// The estimated net profit (amount out - amount in across the entire route).
+    pub estimated_net_profit: U256,
+}
+
+/// The main execution engine that orchestrates the discovery and optimization flow.
+pub struct Engine {
+    pub enumerator: PoolEnumerator,
+    pub discovery_targets: Vec<Box<dyn PoolDiscovery>>,
+}
+
+impl Engine {
+    /// Create a new Engine with the provided JSON-RPC provider.
+    pub fn new(provider: Arc<Provider<Http>>) -> Self {
+        Self {
+            enumerator: PoolEnumerator::new(provider),
+            discovery_targets: Vec::new(),
+        }
+    }
+
+    /// Add a discovery target to the engine.
+    pub fn add_discovery(&mut self, discovery: Box<dyn PoolDiscovery>) {
+        self.discovery_targets.push(discovery);
+    }
+
+    /// Orchestrates the end-to-end flow to find the best trade route.
+    ///
+    /// This is the primary method for bot developers.
+    pub async fn find_best_route(
+        &self,
+        _chain: Chain,
+        profit_token: Address,
+    ) -> Result<RouteReport, ArlandaError> {
+        let provider = self.enumerator.provider.clone();
+        let mut pools: Vec<Box<dyn Pool>> = vec![];
+
+        // 1. Discover pools from all registered discovery targets.
+        for discovery in &self.discovery_targets {
+            let discovered = discovery.discover(provider.clone()).await?;
+            pools.extend(discovered);
+        }
+
+        if pools.is_empty() {
+            return Ok(RouteReport {
+                instructions: vec![],
+                profit_token,
+                estimated_net_profit: U256::zero(),
+            });
+        }
+
+        // 2. Refresh all pools to get the latest reserves/state.
+        self.enumerator.refresh_pools(&mut pools).await?;
+
+        // 3. Initialize the Solver with the refreshed pools.
+        let solver = Solver::new(pools)?;
+
+        // 4. Execute Newton-Raphson to find arbitrage-free prices relative to the profit_token.
+        let config = SolverConfig::default();
+        let prices = solver.newton_raphson(profit_token, config)?;
+
+        // 5. Extract trade instructions.
+        let instructions = solver.extract_arbitrage(&prices);
+
+        // 6. Optionally simulate instructions (eth_call semantics) using local pool quotes.
+        // This intentionally does not send transactions — it only simulates outcomes.
+        let _sim_results = tx_decomposer::simulate_calls(provider.clone(), &instructions, &solver.pools).await?;
+
+        // 7. Calculate net profit for the bot's decision making.
+        // In MPO, the net profit is the sum of outputs of the target token across all pools.
+        let mut net_profit = 0.0;
+        let output_vector = solver.compute_output(&prices)?;
+        if let Some(&idx) = solver.token_to_idx.get(&profit_token) {
+            net_profit = output_vector[idx];
+        }
+
+        Ok(RouteReport {
+            instructions,
+            profit_token,
+            estimated_net_profit: U256::from(net_profit.max(0.0) as u128),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_engine_init() {
+        let provider = Provider::<Http>::try_from("http://localhost:8545").unwrap();
+        let _engine = Engine::new(Arc::new(provider));
+    }
+}

@@ -3,8 +3,13 @@ pub mod pool;
 pub mod pools;
 pub mod enumerator;
 pub mod solver;
+pub mod engine;
+pub mod discovery;
+pub mod tx_decomposer;
 
 pub use errors::ArlandaError;
 pub use pool::{Pool, PoolMetadata, PoolType, DexType, QuoteResponse};
 pub use solver::{Solver, SolverConfig, TradeInstruction};
 pub use enumerator::PoolEnumerator;
+pub use engine::{Engine, Chain};
+pub use discovery::{PoolDiscovery, uniswap_v2::UniswapV2Discovery};
