@@ -1,7 +1,9 @@
-//! Core Pool trait, error types, and shared data types for Arlanda.
+//! Core Pool trait and shared data types for Arlanda.
 
-use ethers_core::types::{Address, U256};
-use thiserror::Error;
+use async_trait::async_trait;
+use ethers::prelude::*;
+use std::sync::Arc;
+use crate::errors::ArlandaError;
 
 /// Unique on-chain identifier for a pool (its contract address).
 pub type PoolId = Address;
@@ -48,42 +50,22 @@ pub struct QuoteResponse {
     pub price_impact_bps: u32,
 }
 
-/// All errors that a pool implementation can return.
-#[derive(Debug, Error, PartialEq, Eq)]
-pub enum PoolError {
-    #[error("unsupported pair: {0:?} -> {1:?}")]
-    UnsupportedPair(Address, Address),
-
-    #[error("insufficient liquidity")]
-    InsufficientLiquidity,
-
-    #[error("rpc error: {0}")]
-    RpcError(String),
-
-    #[error("invalid state: {0}")]
-    InvalidState(String),
-
-    #[error("internal error: {0}")]
-    Internal(String),
-}
-
 /// Core abstraction shared by every pool type.
 ///
 /// Implementors must be deterministic for a given on-chain state snapshot:
 /// the same inputs always produce the same output until `refresh` is called.
-pub trait Pool {
+#[async_trait]
+pub trait Pool: Send + Sync {
     /// Compute the output amount for a hypothetical swap.
     fn quote_swap(
         &self,
         token_in: Address,
         token_out: Address,
         amount_in: U256,
-    ) -> Result<QuoteResponse, PoolError>;
+    ) -> Result<QuoteResponse, ArlandaError>;
 
     /// Return the pool's current balance of the given token.
-    ///
-    /// Phase 1b: replace the mock implementation with a live RPC call.
-    fn balance_of(&self, token: Address) -> Result<U256, PoolError>;
+    async fn balance_of(&self, provider: Arc<Provider<Http>>, token: Address) -> Result<U256, ArlandaError>;
 
     /// Return `true` if the pool can trade `token_in` for `token_out`.
     fn supports_pair(&self, token_in: Address, token_out: Address) -> bool;
@@ -98,7 +80,12 @@ pub trait Pool {
     fn is_stale(&self) -> bool;
 
     /// Refresh the pool's cached on-chain state.
-    ///
-    /// Phase 1b: replace the mock implementation with a live RPC call.
-    fn refresh(&mut self) -> Result<(), PoolError>;
+    async fn refresh(&mut self, provider: Arc<Provider<Http>>) -> Result<(), ArlandaError>;
+
+    /// Returns current reserves or balances in a standard format.
+    fn reserves(&self) -> (U256, U256);
+
+    /// Compute token deltas (Δ0, Δ1) to reach target marginal prices (p0, p1).
+    /// Used by the Marginal Price Optimization solver.
+    fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64);
 }
