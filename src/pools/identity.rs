@@ -117,6 +117,9 @@ impl Pool for IdentityPool {
     }
 
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
+        if !p0.is_finite() || !p1.is_finite() || p1 <= 0.0 || p0 <= 0.0 {
+            return (0.0, 0.0);
+        }
         let target_p = p0 / p1;
         if target_p < 1.0 {
             (100.0, -100.0)

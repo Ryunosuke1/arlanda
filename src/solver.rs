@@ -26,8 +26,14 @@ pub struct Solver {
 
 #[derive(Debug, Clone)]
 pub struct SolverConfig {
+    /// Maximum number of iterations for the Newton-Raphson solver.
     pub max_iterations: usize,
+    /// Convergence tolerance for the residual norm.
     pub tolerance: f64,
+    /// Damping factor for the Newton step.
+    ///
+    /// A value of 0.5 is a conservative default as suggested in Section 4.2
+    /// of the Marginal Price Optimization paper to improve stability on levered curves.
     pub learning_rate: f64,
 }
 
@@ -42,7 +48,11 @@ impl Default for SolverConfig {
 }
 
 impl Solver {
-    pub fn new(pools: Vec<Box<dyn Pool>>) -> Self {
+    pub fn new(pools: Vec<Box<dyn Pool>>) -> Result<Self, ArlandaError> {
+        if pools.is_empty() {
+            return Err(ArlandaError::SolverError("pool list cannot be empty".to_string()));
+        }
+
         let mut tokens_set = HashSet::new();
         for pool in &pools {
             let meta = pool.metadata();
@@ -55,21 +65,21 @@ impl Solver {
 
         let token_to_idx = tokens.iter().enumerate().map(|(i, &t)| (t, i)).collect();
 
-        Self {
+        Ok(Self {
             pools,
             tokens,
             token_to_idx,
-        }
+        })
     }
 
     /// Compute the aggregated output for each token given a price vector π.
-    pub fn compute_output(&self, prices: &DVector<f64>) -> DVector<f64> {
+    pub fn compute_output(&self, prices: &DVector<f64>) -> Result<DVector<f64>, ArlandaError> {
         let mut total_output = DVector::zeros(self.tokens.len());
 
         for pool in &self.pools {
             let meta = pool.metadata();
-            let idx0 = self.token_to_idx[&meta.token0];
-            let idx1 = self.token_to_idx[&meta.token1];
+            let idx0 = *self.token_to_idx.get(&meta.token0).ok_or_else(|| ArlandaError::Internal("token0 not found".to_string()))?;
+            let idx1 = *self.token_to_idx.get(&meta.token1).ok_or_else(|| ArlandaError::Internal("token1 not found".to_string()))?;
 
             let p0 = prices[idx0];
             let p1 = prices[idx1];
@@ -80,11 +90,11 @@ impl Solver {
             total_output[idx1] += delta1;
         }
 
-        total_output
+        Ok(total_output)
     }
 
-    pub fn compute_residuals(&self, prices: &DVector<f64>, target_token_idx: usize) -> DVector<f64> {
-        let output = self.compute_output(prices);
+    pub fn compute_residuals(&self, prices: &DVector<f64>, target_token_idx: usize) -> Result<DVector<f64>, ArlandaError> {
+        let output = self.compute_output(prices)?;
         let mut residuals = Vec::with_capacity(self.tokens.len() - 1);
         for i in 0..self.tokens.len() {
             if i == target_token_idx {
@@ -92,22 +102,22 @@ impl Solver {
             }
             residuals.push(output[i]);
         }
-        DVector::from_vec(residuals)
+        Ok(DVector::from_vec(residuals))
     }
 
-    pub fn compute_jacobian(&self, log_prices: &DVector<f64>, target_token_idx: usize) -> DMatrix<f64> {
+    pub fn compute_jacobian(&self, log_prices: &DVector<f64>, target_token_idx: usize) -> Result<DMatrix<f64>, ArlandaError> {
         let n = log_prices.len();
-        let h = 1e-6;
         let mut jacobian = DMatrix::zeros(n, n);
 
         for j in 0..n {
+            let h = 1e-6 * (1.0 + log_prices[j].abs());
             let mut lp_plus = log_prices.clone();
             lp_plus[j] += h;
-            let res_plus = self.compute_residuals(&self.get_full_prices(&lp_plus, target_token_idx), target_token_idx);
+            let res_plus = self.compute_residuals(&self.get_full_prices(&lp_plus, target_token_idx), target_token_idx)?;
 
             let mut lp_minus = log_prices.clone();
             lp_minus[j] -= h;
-            let res_minus = self.compute_residuals(&self.get_full_prices(&lp_minus, target_token_idx), target_token_idx);
+            let res_minus = self.compute_residuals(&self.get_full_prices(&lp_minus, target_token_idx), target_token_idx)?;
 
             let col = (res_plus - res_minus) / (2.0 * h);
             for i in 0..n {
@@ -119,7 +129,7 @@ impl Solver {
             jacobian[(i, i)] += 1e-7; // Regularization
         }
 
-        jacobian
+        Ok(jacobian)
     }
 
     fn get_full_prices(&self, log_prices: &DVector<f64>, target_token_idx: usize) -> DVector<f64> {
@@ -153,14 +163,14 @@ impl Solver {
 
         for _ in 0..config.max_iterations {
             full_prices = self.get_full_prices(&log_prices, target_idx);
-            let residuals = self.compute_residuals(&full_prices, target_idx);
+            let residuals = self.compute_residuals(&full_prices, target_idx)?;
 
             if residuals.norm() < config.tolerance {
                 converged = true;
                 break;
             }
 
-            let jacobian = self.compute_jacobian(&log_prices, target_idx);
+            let jacobian = self.compute_jacobian(&log_prices, target_idx)?;
             let step = jacobian.lu().solve(&residuals).ok_or_else(|| ArlandaError::SolverError("singular jacobian".to_string()))?;
 
             log_prices -= step * config.learning_rate;
@@ -178,10 +188,25 @@ impl Solver {
         let mut instructions = Vec::new();
         for pool in &self.pools {
             let meta = pool.metadata();
-            let idx0 = self.token_to_idx[&meta.token0];
-            let idx1 = self.token_to_idx[&meta.token1];
+            let idx0 = match self.token_to_idx.get(&meta.token0) {
+                Some(&i) => i,
+                None => continue,
+            };
+            let idx1 = match self.token_to_idx.get(&meta.token1) {
+                Some(&i) => i,
+                None => continue,
+            };
+
+            if idx0 >= prices.len() || idx1 >= prices.len() {
+                continue;
+            }
+
             let p0 = prices[idx0];
             let p1 = prices[idx1];
+
+            if !p0.is_finite() || !p1.is_finite() || p0 <= 0.0 || p1 <= 0.0 {
+                continue;
+            }
 
             let (delta0, delta1) = pool.compute_delta(p0, p1);
 
@@ -189,17 +214,24 @@ impl Solver {
                 continue;
             }
 
+            // Safe clamping and casting
+            let to_u128 = |v: f64| -> u128 {
+                if v <= 0.0 { 0 }
+                else if v >= u128::MAX as f64 { u128::MAX }
+                else { v as u128 }
+            };
+
             if delta0 > 1.0 && delta1 < -1.0 {
                 instructions.push(TradeInstruction {
                     pool_id: meta.id, token_in: meta.token0, token_out: meta.token1,
-                    amount_in: U256::from(delta0.min(u128::MAX as f64) as u128),
-                    amount_out: U256::from((-delta1).min(u128::MAX as f64) as u128),
+                    amount_in: U256::from(to_u128(delta0)),
+                    amount_out: U256::from(to_u128(-delta1)),
                 });
             } else if delta1 > 1.0 && delta0 < -1.0 {
                 instructions.push(TradeInstruction {
                     pool_id: meta.id, token_in: meta.token1, token_out: meta.token0,
-                    amount_in: U256::from(delta1.min(u128::MAX as f64) as u128),
-                    amount_out: U256::from((-delta0).min(u128::MAX as f64) as u128),
+                    amount_in: U256::from(to_u128(delta1)),
+                    amount_out: U256::from(to_u128(-delta0)),
                 });
             }
         }
