@@ -3,12 +3,12 @@
 //! Based on: "Marginal Price Optimization: A new framework for arbitrage and routing in AMM driven markets"
 //! https://arxiv.org/html/2502.08258v1
 
-use ethers::prelude::*;
+use alloy::primitives::{Address, U256};
 use std::collections::{HashMap, HashSet};
 use nalgebra::{DMatrix, DVector};
 use serde_json::Value;
 use reqwest::Client;
-use crate::pool::Pool;
+use crate::pool::AnyPool;
 use crate::errors::ArlandaError;
 
 #[derive(Debug, Clone)]
@@ -21,7 +21,7 @@ pub struct TradeInstruction {
 }
 
 pub struct Solver {
-    pub pools: Vec<Box<dyn Pool>>,
+    pub pools: Vec<AnyPool>,
     pub tokens: Vec<Address>,
     pub token_to_idx: HashMap<Address, usize>,
 }
@@ -50,7 +50,7 @@ impl Default for SolverConfig {
 }
 
 impl Solver {
-    pub fn new(pools: Vec<Box<dyn Pool>>) -> Result<Self, ArlandaError> {
+    pub fn new(pools: Vec<AnyPool>) -> Result<Self, ArlandaError> {
         if pools.is_empty() {
             return Err(ArlandaError::SolverError("pool list cannot be empty".to_string()));
         }
