@@ -1,29 +1,29 @@
 //! Pool enumerator and batch RPC logic.
 
-use ethers::prelude::*;
-use std::sync::Arc;
+use alloy::primitives::Address;
+use alloy::providers::Provider;
 use std::time::Duration;
 use tokio::time::timeout;
 use futures::future::join_all;
 use crate::errors::ArlandaError;
-use crate::pool::Pool;
+use crate::pool::AnyPool;
 use crate::pools::{UniswapV2Pool, CurvePool};
 
-pub struct PoolEnumerator {
-    pub provider: Arc<Provider<Http>>,
+pub struct PoolEnumerator<P: Provider> {
+    pub provider: P,
 }
 
-impl PoolEnumerator {
-    pub fn new(provider: Arc<Provider<Http>>) -> Self {
+impl<P: Provider> PoolEnumerator<P> {
+    pub fn new(provider: P) -> Self {
         Self { provider }
     }
 
     /// Refresh all pools in the given slice concurrently with a 10-second timeout.
-    pub async fn refresh_pools(&self, pools: &mut [Box<dyn Pool>]) -> Result<(), ArlandaError> {
+    pub async fn refresh_pools(&self, pools: &mut [AnyPool]) -> Result<(), ArlandaError> {
         let mut futures = Vec::new();
         for pool in pools.iter_mut() {
             // Apply a 10-second timeout to each pool refresh operation to prevent hanging on slow RPCs.
-            futures.push(timeout(Duration::from_secs(10), pool.refresh(self.provider.clone())));
+            futures.push(timeout(Duration::from_secs(10), pool.refresh(&self.provider)));
         }
 
         let results = join_all(futures).await;
@@ -48,10 +48,11 @@ impl PoolEnumerator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy::providers::ProviderBuilder;
 
     #[tokio::test]
     async fn test_pool_enumerator_new() {
-        let provider = Provider::<Http>::try_from("http://localhost:8545").unwrap();
-        let _enumerator = PoolEnumerator::new(Arc::new(provider));
+        let provider = ProviderBuilder::new().connect_http("http://localhost:8545".parse().unwrap());
+        let _enumerator = PoolEnumerator::new(provider);
     }
 }

@@ -1,7 +1,10 @@
 use arlanda::{Chain, Engine, UniswapV2Discovery};
+use arlanda::discovery::AnyDiscovery;
 use arlanda::solver::{Solver, SolverConfig};
 use arlanda::pools::UniswapV2Pool;
-use ethers::prelude::*;
+use alloy::primitives::{Address, U256};
+use alloy::providers::RootProvider;
+use alloy::network::Ethereum;
 
 fn addr(n: u8) -> Address {
     let mut bytes = [0u8; 20];
@@ -10,10 +13,10 @@ fn addr(n: u8) -> Address {
 }
 
 async fn legacy_solver_demo() {
-    let p1 = Box::new(UniswapV2Pool::new(addr(10), addr(1), addr(2), 1000000.into(), 1000000.into()));
-    let p2 = Box::new(UniswapV2Pool::new(addr(11), addr(1), addr(2), 1000000.into(), 1100000.into()));
-    let p3 = Box::new(UniswapV2Pool::new(addr(12), addr(1), addr(2), 1000000.into(), 1050000.into()));
-    let p4 = Box::new(UniswapV2Pool::new(addr(13), addr(1), addr(2), 1000000.into(), 1080000.into()));
+    let p1 = arlanda::pool::AnyPool::UniswapV2(UniswapV2Pool::new(addr(10), addr(1), addr(2), U256::from(1000000u64), U256::from(1000000u64)));
+    let p2 = arlanda::pool::AnyPool::UniswapV2(UniswapV2Pool::new(addr(11), addr(1), addr(2), U256::from(1000000u64), U256::from(1100000u64)));
+    let p3 = arlanda::pool::AnyPool::UniswapV2(UniswapV2Pool::new(addr(12), addr(1), addr(2), U256::from(1000000u64), U256::from(1050000u64)));
+    let p4 = arlanda::pool::AnyPool::UniswapV2(UniswapV2Pool::new(addr(13), addr(1), addr(2), U256::from(1000000u64), U256::from(1080000u64)));
 
     let solver = Solver::new(vec![p1, p2, p3, p4]).unwrap();
     let prices = solver.newton_raphson(addr(1), SolverConfig::default(), None).unwrap();
@@ -28,13 +31,7 @@ async fn main() {
     tracing_subscriber::fmt::init();
 
     let rpc_url = std::env::var("RPC_URL").unwrap_or_else(|_| "http://localhost:8545".to_string());
-    let provider = match Provider::<Http>::try_from(rpc_url) {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("failed to create provider: {}", e);
-            return;
-        }
-    };
+    let provider = RootProvider::<Ethereum>::new_http(rpc_url.parse().unwrap());
 
     let subgraph_url = std::env::var("UNISWAP_V2_SUBGRAPH_URL").unwrap_or_else(|_| {
         "https://gateway.thegraph.com/api/REDACTED/subgraphs/id/A3Np3RQbaBA6oKJgiwDJeo5T3zrYfGHPWFYayMwtNDum".to_string()
@@ -44,8 +41,8 @@ async fn main() {
         .and_then(|s| s.parse::<Address>().ok())
         .unwrap_or_else(|| addr(1));
 
-    let mut engine = Engine::new(std::sync::Arc::new(provider));
-    engine.add_discovery(Box::new(UniswapV2Discovery::new(&subgraph_url)));
+    let mut engine = Engine::new(provider);
+    engine.add_discovery(AnyDiscovery::UniswapV2(UniswapV2Discovery::new(&subgraph_url)));
 
     match engine.find_best_route(Chain::Ethereum, profit_token).await {
         Ok(report) => {
