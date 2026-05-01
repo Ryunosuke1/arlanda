@@ -1,22 +1,14 @@
-use alloy::providers::Provider;
+use async_trait::async_trait;
+use ethers::prelude::*;
+use std::sync::Arc;
 use crate::errors::ArlandaError;
-use crate::pool::AnyPool;
+use crate::pool::Pool;
 
 pub mod uniswap_v2;
 pub mod identity;
 
-pub enum AnyDiscovery {
-    UniswapV2(uniswap_v2::UniswapV2Discovery),
-}
-
-impl AnyDiscovery {
-    pub async fn discover<P: Provider>(&self, provider: &P) -> Result<Vec<AnyPool>, ArlandaError> {
-        match self {
-            Self::UniswapV2(d) => d.discover(provider).await,
-        }
-    }
-}
-
+#[async_trait]
 pub trait PoolDiscovery: Send + Sync {
-    async fn discover<P: Provider>(&self, provider: &P) -> Result<Vec<AnyPool>, ArlandaError>;
+    /// Discovers pools for a specific protocol.
+    async fn discover(&self, provider: Arc<Provider<Http>>) -> Result<Vec<Box<dyn Pool>>, ArlandaError>;
 }
