@@ -1,9 +1,8 @@
-use async_trait::async_trait;
-use ethers::prelude::*;
-use std::sync::Arc;
+use alloy::primitives::{Address, U256};
+use alloy::providers::Provider;
 use serde::{Deserialize, Serialize};
 use crate::errors::ArlandaError;
-use crate::pool::Pool;
+use crate::pool::AnyPool;
 use crate::pools::UniswapV2Pool;
 use super::PoolDiscovery;
 
@@ -50,9 +49,8 @@ struct SubgraphToken {
     id: String,
 }
 
-#[async_trait]
 impl PoolDiscovery for UniswapV2Discovery {
-    async fn discover(&self, _provider: Arc<Provider<Http>>) -> Result<Vec<Box<dyn Pool>>, ArlandaError> {
+    async fn discover<P: Provider>(&self, _provider: &P) -> Result<Vec<AnyPool>, ArlandaError> {
         let client = reqwest::Client::new();
         
         let query = r#"{
@@ -77,7 +75,7 @@ impl PoolDiscovery for UniswapV2Discovery {
             .await
             .map_err(|e| ArlandaError::RpcError(format!("Failed to parse Subgraph response: {}", e)))?;
 
-        let mut pools: Vec<Box<dyn Pool>> = Vec::new();
+        let mut pools: Vec<AnyPool> = Vec::new();
         
         for pair in data.data.pairs {
             let id = pair.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid pool address from subgraph".to_string()))?;
@@ -85,12 +83,12 @@ impl PoolDiscovery for UniswapV2Discovery {
             let token1 = pair.token1.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token1 address from subgraph".to_string()))?;
 
             // Note: Reserves will be updated later by PoolEnumerator::refresh_pools
-            pools.push(Box::new(UniswapV2Pool::new(
+            pools.push(AnyPool::UniswapV2(UniswapV2Pool::new(
                 id,
                 token0,
                 token1,
-                U256::zero(),
-                U256::zero(),
+                U256::ZERO,
+                U256::ZERO,
             )));
         }
 
