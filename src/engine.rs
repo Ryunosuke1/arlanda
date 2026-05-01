@@ -2,15 +2,15 @@
 //!
 //! The Engine coordinates pool discovery, state refreshing, and the optimization process.
 
+use std::sync::Arc;
 use std::collections::HashMap;
-use alloy::primitives::{Address, U256};
-use alloy::providers::Provider;
+use ethers::prelude::*;
 use crate::errors::ArlandaError;
 use crate::enumerator::PoolEnumerator;
 use crate::solver::{Solver, SolverConfig, TradeInstruction};
 use crate::tx_decomposer;
-use crate::pool::AnyPool;
-use crate::discovery::AnyDiscovery;
+use crate::pool::Pool;
+use crate::discovery::PoolDiscovery;
 
 /// Supported blockchain networks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,14 +30,14 @@ pub struct RouteReport {
 }
 
 /// The main execution engine that orchestrates the discovery and optimization flow.
-pub struct Engine<P: Provider> {
-    pub enumerator: PoolEnumerator<P>,
-    pub discovery_targets: Vec<AnyDiscovery>,
+pub struct Engine {
+    pub enumerator: PoolEnumerator,
+    pub discovery_targets: Vec<Box<dyn PoolDiscovery>>,
 }
 
-impl<P: Provider> Engine<P> {
+impl Engine {
     /// Create a new Engine with the provided JSON-RPC provider.
-    pub fn new(provider: P) -> Self {
+    pub fn new(provider: Arc<Provider<Http>>) -> Self {
         Self {
             enumerator: PoolEnumerator::new(provider),
             discovery_targets: Vec::new(),
@@ -45,7 +45,7 @@ impl<P: Provider> Engine<P> {
     }
 
     /// Add a discovery target to the engine.
-    pub fn add_discovery(&mut self, discovery: AnyDiscovery) {
+    pub fn add_discovery(&mut self, discovery: Box<dyn PoolDiscovery>) {
         self.discovery_targets.push(discovery);
     }
 
@@ -57,12 +57,12 @@ impl<P: Provider> Engine<P> {
         _chain: Chain,
         profit_token: Address,
     ) -> Result<RouteReport, ArlandaError> {
-        let provider = &self.enumerator.provider;
-        let mut pools: Vec<AnyPool> = vec![];
+        let provider = self.enumerator.provider.clone();
+        let mut pools: Vec<Box<dyn Pool>> = vec![];
 
         // 1. Discover pools from all registered discovery targets.
         for discovery in &self.discovery_targets {
-            let discovered = discovery.discover(provider).await?;
+            let discovered = discovery.discover(provider.clone()).await?;
             pools.extend(discovered);
         }
 
@@ -70,7 +70,7 @@ impl<P: Provider> Engine<P> {
             return Ok(RouteReport {
                 instructions: vec![],
                 profit_token,
-                estimated_net_profit: U256::ZERO,
+                estimated_net_profit: U256::zero(),
             });
         }
 
@@ -106,7 +106,7 @@ impl<P: Provider> Engine<P> {
 
         // 6. Optionally simulate instructions (eth_call semantics) using local pool quotes.
         // This intentionally does not send transactions — it only simulates outcomes.
-        let _sim_results = tx_decomposer::simulate_calls(provider, &instructions, &solver.pools).await?;
+        let _sim_results = tx_decomposer::simulate_calls(provider.clone(), &instructions, &solver.pools).await?;
 
         // 6b. Reconstruct each instruction as a non-negative combination of cycles
         // and simulate the composed (reconstructed) set to obtain an on-simulator
@@ -119,20 +119,20 @@ impl<P: Provider> Engine<P> {
             }
         }
 
-        let mut estimated_net_profit_u256 = U256::ZERO;
+        let mut estimated_net_profit_u256 = U256::zero();
         if !reconstructed_all.is_empty() {
-            let recon_results = tx_decomposer::simulate_calls(provider, &reconstructed_all, &solver.pools).await?;
+            let recon_results = tx_decomposer::simulate_calls(provider.clone(), &reconstructed_all, &solver.pools).await?;
             // sum net change in `profit_token` across reconstructed legs
             let mut total_out: u128 = 0;
             let mut total_in: u128 = 0;
             for (leg, res) in reconstructed_all.iter().zip(recon_results.iter()) {
                 if leg.token_out == profit_token {
                     if res.success {
-                        if let Some(aout) = res.amount_out { total_out = total_out.saturating_add(aout.to::<u128>()); }
+                        if let Some(aout) = res.amount_out { total_out = total_out.saturating_add(aout.as_u128()); }
                     }
                 }
                 if leg.token_in == profit_token {
-                    total_in = total_in.saturating_add(leg.amount_in.to::<u128>());
+                    total_in = total_in.saturating_add(leg.amount_in.as_u128());
                 }
             }
             if total_out > total_in {
@@ -163,11 +163,10 @@ impl<P: Provider> Engine<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy::providers::ProviderBuilder;
 
     #[tokio::test]
     async fn test_engine_init() {
-        let provider = ProviderBuilder::new().connect_http("http://localhost:8545".parse().unwrap());
-        let _engine = Engine::new(provider);
+        let provider = Provider::<Http>::try_from("http://localhost:8545").unwrap();
+        let _engine = Engine::new(Arc::new(provider));
     }
 }
