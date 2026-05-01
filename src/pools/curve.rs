@@ -27,50 +27,213 @@ impl CurvePool {
     pub fn new(id: Address, token0: Address, token1: Address, reserve0: U256, reserve1: U256, amp: u64, fee_bps: u32) -> Self {
         Self { id, token0, token1, reserve0, reserve1, amp, fee_bps, stale: false }
     }
+    
     pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
         let pool = ICurvePool::new(self.id, provider);
         let r0 = pool.balances(U256::from(0)).call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
         let r1 = pool.balances(U256::from(1)).call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
         self.reserve0 = r0; self.reserve1 = r1; self.stale = false; Ok(())
     }
+    
     pub async fn balance_of<P: Provider>(&self, _provider: &P, token: Address) -> Result<U256, ArlandaError> {
         if token == self.token0 { Ok(self.reserve0) }
         else if token == self.token1 { Ok(self.reserve1) }
         else { Err(ArlandaError::UnsupportedPair(token, Address::ZERO)) }
     }
+
+    /// Compute the stableswap invariant for a 2-token pool.
+    /// Formula: D = A * 2 * (x + y) + 4*A*x*y / (x+y)
+    ///
+    /// # Arguments
+    /// * `x` - Reserve of token 0 (in basis units, i.e., U256 as f64)
+    /// * `y` - Reserve of token 1 (in basis units)
+    /// * `amp` - Amplification coefficient (typically 1-1000)
+    ///
+    /// # Returns
+    /// The invariant D as f64
+    fn stableswap_invariant(x: f64, y: f64, amp: f64) -> f64 {
+        let sum_xy = x + y;
+        if sum_xy == 0.0 {
+            return 0.0;
+        }
+        let prod_xy = x * y;
+        amp * 2.0 * sum_xy + 4.0 * amp * prod_xy / sum_xy
+    }
+
+    /// Compute the output amount when swapping `amount_in` of token_in for token_out.
+    /// Uses Newton-Raphson to find the new y value that preserves the invariant.
+    ///
+    /// # Arguments
+    /// * `x_in` - Current reserve of input token
+    /// * `y_in` - Current reserve of output token
+    /// * `amount_in` - Amount being swapped in (after fee)
+    /// * `amp` - Amplification coefficient
+    ///
+    /// # Returns
+    /// The amount out
+    fn compute_output_amount(x_in: f64, y_in: f64, amount_in: f64, amp: f64) -> f64 {
+        if x_in <= 0.0 || y_in <= 0.0 || amount_in <= 0.0 {
+            return 0.0;
+        }
+
+        // Compute D before swap
+        let d = Self::stableswap_invariant(x_in, y_in, amp);
+
+        // New x after swap
+        let x_after = x_in + amount_in;
+
+        // Newton-Raphson to find y such that invariant(x_after, y) = D
+        let mut y = y_in;
+        for _ in 0..20 {
+            let f = Self::stableswap_invariant(x_after, y, amp) - d;
+            let sum_xy = x_after + y;
+
+            // Derivative dD/dy = A * 2 + 4*A*(x_after - y) / (x_after + y)
+            let df_dy = if sum_xy != 0.0 {
+                amp * 2.0 + 4.0 * amp * (x_after - y) / sum_xy
+            } else {
+                1.0
+            };
+
+            if df_dy == 0.0 {
+                break;
+            }
+
+            let y_next = y - f / df_dy;
+
+            // Check convergence
+            if (y_next - y).abs() < 1e-8 {
+                y = y_next;
+                break;
+            }
+
+            y = y_next;
+        }
+
+        // Output is reduction in y
+        (y_in - y).max(0.0)
+    }
 }
 
 impl Pool for CurvePool {
     fn quote_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
-        if !self.supports_pair(token_in, token_out) { return Err(ArlandaError::UnsupportedPair(token_in, token_out)); }
-        let (r_in, r_out) = if token_in == self.token0 { (self.reserve0, self.reserve1) } else { (self.reserve1, self.reserve0) };
-        let gamma = 1.0 - (self.fee_bps as f64 / 10000.0);
+        if !self.supports_pair(token_in, token_out) { 
+            return Err(ArlandaError::UnsupportedPair(token_in, token_out)); 
+        }
+
+        let (r_in, r_out) = if token_in == self.token0 { 
+            (self.reserve0, self.reserve1) 
+        } else { 
+            (self.reserve1, self.reserve0) 
+        };
+
+        let r_in_f = r_in.to::<u128>() as f64;
+        let r_out_f = r_out.to::<u128>() as f64;
         let amount_in_f = amount_in.to::<u128>() as f64;
-        let amount_out_f = (amount_in_f * gamma * r_out.to::<u128>() as f64) / (r_in.to::<u128>() as f64 + amount_in_f * gamma);
-        Ok(QuoteResponse { amount_out: U256::from(amount_out_f as u128), fee: U256::ZERO, price_impact_bps: 0 })
+
+        // Apply fee
+        let fee_factor = 1.0 - (self.fee_bps as f64 / 10000.0);
+        let amount_in_after_fee = amount_in_f * fee_factor;
+
+        // Compute output using stableswap invariant
+        let amp_f = self.amp as f64;
+        let amount_out_f = Self::compute_output_amount(r_in_f, r_out_f, amount_in_after_fee, amp_f);
+
+        // Safety clamping
+        let amount_out = if amount_out_f.is_finite() && amount_out_f > 0.0 && amount_out_f <= r_out_f {
+            U256::from(amount_out_f as u128)
+        } else {
+            return Err(ArlandaError::InsufficientLiquidity);
+        };
+
+        Ok(QuoteResponse { 
+            amount_out, 
+            fee: U256::ZERO, 
+            price_impact_bps: 0 
+        })
     }
-    fn supports_pair(&self, token_in: Address, token_out: Address) -> bool { (token_in == self.token0 && token_out == self.token1) || (token_in == self.token1 && token_out == self.token0) }
-    fn metadata(&self) -> PoolMetadata { PoolMetadata { id: self.id, dex_type: DexType::Curve, token0: self.token0, token1: self.token1, fee_bps: self.fee_bps } }
-    fn pool_type(&self) -> PoolType { PoolType::StableSwap }
-    fn is_stale(&self) -> bool { self.stale }
-    fn reserves(&self) -> (U256, U256) { (self.reserve0, self.reserve1) }
+
+    fn supports_pair(&self, token_in: Address, token_out: Address) -> bool { 
+        (token_in == self.token0 && token_out == self.token1) || (token_in == self.token1 && token_out == self.token0) 
+    }
+
+    fn metadata(&self) -> PoolMetadata { 
+        PoolMetadata { 
+            id: self.id, 
+            dex_type: DexType::Curve, 
+            token0: self.token0, 
+            token1: self.token1, 
+            fee_bps: self.fee_bps 
+        } 
+    }
+
+    fn pool_type(&self) -> PoolType { 
+        PoolType::StableSwap 
+    }
+
+    fn is_stale(&self) -> bool { 
+        self.stale 
+    }
+
+    fn reserves(&self) -> (U256, U256) { 
+        (self.reserve0, self.reserve1) 
+    }
+
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
         let r0 = self.reserve0.to::<u128>() as f64;
         let r1 = self.reserve1.to::<u128>() as f64;
-        if r0 == 0.0 || r1 == 0.0 { return (0.0, 0.0); }
-        let target = p0 / p1;
-        let current = r1 / r0;
-        let gamma = 1.0 - (self.fee_bps as f64 / 10000.0);
-        if target < gamma * current {
-            let next_r0 = (gamma * r0 * r1 / target).sqrt();
-            let d0 = (next_r0 - r0) / gamma;
-            let d1 = (r0 * r1 / (r0 + gamma * d0)) - r1;
-            (d0, d1)
-        } else if target > current / gamma {
-            let next_r1 = (target * gamma * r0 * r1).sqrt();
-            let d1 = (next_r1 - r1) / gamma;
-            let d0 = (r0 * r1 / (r1 + gamma * d1)) - r0;
-            (d0, d1)
-        } else { (0.0, 0.0) }
+        
+        if r0 == 0.0 || r1 == 0.0 { 
+            return (0.0, 0.0); 
+        }
+
+        // Target price ratio
+        let target_ratio = p0 / p1;
+
+        // For stableswap, we seek a reserve configuration that minimizes slippage
+        // while moving toward the target price ratio.
+        // A simple heuristic: compute equilibrium reserves given the invariant and price ratio.
+
+        let amp_f = self.amp as f64;
+        let d = Self::stableswap_invariant(r0, r1, amp_f);
+
+        // Desired r0' and r1' such that r1'/r0' = target_ratio and invariant is preserved
+        // Solve: r1' = target_ratio * r0'
+        //        invariant(r0', target_ratio * r0') = D
+
+        let mut r0_eq = r0;
+        for _ in 0..10 {
+            let r1_eq = target_ratio * r0_eq;
+            let inv = Self::stableswap_invariant(r0_eq, r1_eq, amp_f);
+
+            if (inv - d).abs() < 1e-6 {
+                break;
+            }
+
+            // Approximate Newton step
+            let f = inv - d;
+            let sum_xy = r0_eq + r1_eq;
+            let df_dr0 = if sum_xy != 0.0 {
+                amp_f * 2.0 * (1.0 + target_ratio) + 4.0 * amp_f * (target_ratio * r0_eq - r0_eq) / sum_xy
+            } else {
+                1.0
+            };
+
+            if df_dr0 != 0.0 {
+                r0_eq -= f / df_dr0 * 0.5; // Damping for stability
+            }
+        }
+
+        let r1_eq = target_ratio * r0_eq;
+
+        let delta0 = (r0_eq - r0) / 1.0; // Convert to token amounts
+        let delta1 = (r1_eq - r1) / 1.0;
+
+        // Bounds check
+        if !delta0.is_finite() || !delta1.is_finite() {
+            return (0.0, 0.0);
+        }
+
+        (delta0, delta1)
     }
 }

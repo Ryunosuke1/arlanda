@@ -3,8 +3,6 @@ use arlanda::discovery::AnyDiscovery;
 use arlanda::solver::{Solver, SolverConfig};
 use arlanda::pools::UniswapV2Pool;
 use alloy::primitives::{Address, U256};
-use alloy::providers::RootProvider;
-use alloy::network::Ethereum;
 
 fn addr(n: u8) -> Address {
     let mut bytes = [0u8; 20];
@@ -31,7 +29,19 @@ async fn main() {
     tracing_subscriber::fmt::init();
 
     let rpc_url = std::env::var("RPC_URL").unwrap_or_else(|_| "http://localhost:8545".to_string());
-    let provider = RootProvider::<Ethereum>::new_http(rpc_url.parse().unwrap());
+    
+    // Single endpoint (original)
+    let provider = alloy::providers::ProviderBuilder::new()
+        .connect_http(rpc_url.parse().unwrap());
+
+    // For multi-endpoint failover in production, you would construct the provider like:
+    // let endpoints = vec![
+    //     "https://eth-mainnet.alchemyapi.io/v2/KEY1".parse().unwrap(),
+    //     "https://eth-mainnet.g.alchemy.com/v2/KEY2".parse().unwrap(),
+    // ];
+    // let provider = alloy::providers::ProviderBuilder::new()
+    //     .with_retry_provider(endpoints)
+    //     .build();
 
     let subgraph_url = std::env::var("UNISWAP_V2_SUBGRAPH_URL").unwrap_or_else(|_| {
         "https://gateway.thegraph.com/api/1002e50af6d7c36e73dd4025908b89b7/subgraphs/id/A3Np3RQbaBA6oKJgiwDJeo5T3zrYfGHPWFYayMwtNDum".to_string()

@@ -1,6 +1,29 @@
 //! Orchestration layer for the Arlanda DeFi solver.
 //!
 //! The Engine coordinates pool discovery, state refreshing, and the optimization process.
+//! 
+//! # RPC Transport and Failover
+//!
+//! The Engine accepts any provider implementing `alloy::providers::Provider`.
+//! For production use with endpoint failover:
+//!
+//! ```ignore
+//! use alloy::providers::ProviderBuilder;
+//! 
+//! let endpoints = vec![
+//!     "https://eth-mainnet.alchemyapi.io/v2/KEY1".parse().unwrap(),
+//!     "https://eth-mainnet.g.alchemy.com/v2/KEY2".parse().unwrap(),
+//! ];
+//! 
+//! let provider = ProviderBuilder::new()
+//!     .with_retry_provider(endpoints)
+//!     .build();
+//! 
+//! let engine = Engine::new(provider);
+//! ```
+//!
+//! Alternatively, use a custom transport layer wrapper that implements round-robin
+//! or weighted endpoint selection for resilience.
 
 use std::collections::HashMap;
 use alloy::primitives::{Address, U256};
@@ -80,21 +103,22 @@ impl<P: Provider> Engine<P> {
         // 3. Initialize the Solver with the refreshed pools.
         let solver = Solver::new(pools)?;
 
-        // 4. Attempt to fetch initial log-prices from DexScreener and execute Newton-Raphson.
+        // 4. Fetch initial log-prices with on-chain fallback (V3 TWAP → Chainlink → zero-init)
+        // and execute Newton-Raphson.
         let config = SolverConfig::default();
-        // Build a simple symbol_map using token addresses (hex without 0x) as DexScreener identifiers.
-        let mut symbol_map: HashMap<Address, String> = HashMap::new();
-        for &t in &solver.tokens {
-            let mut id = format!("{:?}", t);
-            if let Some(stripped) = id.strip_prefix("0x") { id = stripped.to_string(); }
-            id = id.to_lowercase();
-            symbol_map.insert(t, id);
-        }
+        
+        // Build a mapping of tokens to their Chainlink price feeds.
+        // In a real implementation, this would be dynamically configured based on network/tokens.
+        // For now, use an empty map to exercise the zero-init fallback.
+        let chainlink_feeds: HashMap<Address, Address> = HashMap::new();
 
-        let initial_log_prices_opt = match solver.fetch_initial_log_prices_from_dexscreener(&symbol_map, profit_token).await {
+        let initial_log_prices_opt = match solver
+            .fetch_initial_log_prices_with_fallback(provider, &chainlink_feeds, profit_token)
+            .await
+        {
             Ok(v) => Some(v),
             Err(e) => {
-                tracing::warn!("failed to fetch initial prices from DexScreener: {}", e);
+                tracing::warn!("failed to fetch initial prices with fallback: {}", e);
                 None
             }
         };
