@@ -1,91 +1,122 @@
-//! Core Pool trait and shared data types for Arlanda.
-
-use async_trait::async_trait;
-use ethers::prelude::*;
-use std::sync::Arc;
+use alloy::primitives::{Address, U256};
+use alloy::providers::Provider;
 use crate::errors::ArlandaError;
 
-/// Unique on-chain identifier for a pool (its contract address).
 pub type PoolId = Address;
 
-/// Protocol family a pool belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DexType {
     UniswapV2,
     Curve,
-    /// Virtual/bridge pool with no on-chain contract (e.g. WETH↔ETH).
     Identity,
 }
 
-/// Invariant class of a pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PoolType {
-    /// Constant-product AMM (xy = k).
     AMM,
-    /// Stableswap invariant (Curve-style).
     StableSwap,
-    /// Trivial 1:1 conversion with zero slippage.
     Identity,
 }
 
-/// Static metadata that describes a pool.
 #[derive(Debug, Clone)]
 pub struct PoolMetadata {
     pub id: PoolId,
     pub dex_type: DexType,
     pub token0: Address,
     pub token1: Address,
-    /// Trading fee in basis points (e.g. 30 = 0.30 %).
     pub fee_bps: u32,
 }
 
-/// Output of a `quote_swap` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuoteResponse {
-    /// Tokens received by the caller.
     pub amount_out: U256,
-    /// Tokens retained as protocol fee.
     pub fee: U256,
-    /// Estimated price impact in basis points.
     pub price_impact_bps: u32,
 }
 
-/// Core abstraction shared by every pool type.
-///
-/// Implementors must be deterministic for a given on-chain state snapshot:
-/// the same inputs always produce the same output until `refresh` is called.
-#[async_trait]
 pub trait Pool: Send + Sync {
-    /// Compute the output amount for a hypothetical swap.
-    fn quote_swap(
-        &self,
-        token_in: Address,
-        token_out: Address,
-        amount_in: U256,
-    ) -> Result<QuoteResponse, ArlandaError>;
-
-    /// Return the pool's current balance of the given token.
-    async fn balance_of(&self, provider: Arc<Provider<Http>>, token: Address) -> Result<U256, ArlandaError>;
-
-    /// Return `true` if the pool can trade `token_in` for `token_out`.
+    fn quote_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError>;
     fn supports_pair(&self, token_in: Address, token_out: Address) -> bool;
-
-    /// Return static metadata for this pool.
     fn metadata(&self) -> PoolMetadata;
-
-    /// Return the invariant class of this pool.
     fn pool_type(&self) -> PoolType;
-
-    /// Return `true` if the cached state is too old to trust for quoting.
     fn is_stale(&self) -> bool;
-
-    /// Refresh the pool's cached on-chain state.
-    async fn refresh(&mut self, provider: Arc<Provider<Http>>) -> Result<(), ArlandaError>;
-
-    /// Returns current reserves or balances in a standard format.
     fn reserves(&self) -> (U256, U256);
-
-    /// Compute token deltas (Δ0, Δ1) to reach target marginal prices (p0, p1).
-    /// Used by the Marginal Price Optimization solver.
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64);
+}
+
+use crate::pools::{UniswapV2Pool, CurvePool, IdentityPool};
+
+#[derive(Debug, Clone)]
+pub enum AnyPool {
+    UniswapV2(UniswapV2Pool),
+    Curve(CurvePool),
+    Identity(IdentityPool),
+}
+
+impl AnyPool {
+    pub fn quote_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
+        match self {
+            Self::UniswapV2(p) => p.quote_swap(token_in, token_out, amount_in),
+            Self::Curve(p) => p.quote_swap(token_in, token_out, amount_in),
+            Self::Identity(p) => p.quote_swap(token_in, token_out, amount_in),
+        }
+    }
+    pub fn supports_pair(&self, token_in: Address, token_out: Address) -> bool {
+        match self {
+            Self::UniswapV2(p) => p.supports_pair(token_in, token_out),
+            Self::Curve(p) => p.supports_pair(token_in, token_out),
+            Self::Identity(p) => p.supports_pair(token_in, token_out),
+        }
+    }
+    pub fn metadata(&self) -> PoolMetadata {
+        match self {
+            Self::UniswapV2(p) => p.metadata(),
+            Self::Curve(p) => p.metadata(),
+            Self::Identity(p) => p.metadata(),
+        }
+    }
+    pub fn pool_type(&self) -> PoolType {
+        match self {
+            Self::UniswapV2(p) => p.pool_type(),
+            Self::Curve(p) => p.pool_type(),
+            Self::Identity(p) => p.pool_type(),
+        }
+    }
+    pub fn is_stale(&self) -> bool {
+        match self {
+            Self::UniswapV2(p) => p.is_stale(),
+            Self::Curve(p) => p.is_stale(),
+            Self::Identity(p) => p.is_stale(),
+        }
+    }
+    pub fn reserves(&self) -> (U256, U256) {
+        match self {
+            Self::UniswapV2(p) => p.reserves(),
+            Self::Curve(p) => p.reserves(),
+            Self::Identity(p) => p.reserves(),
+        }
+    }
+    pub fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
+        match self {
+            Self::UniswapV2(p) => p.compute_delta(p0, p1),
+            Self::Curve(p) => p.compute_delta(p0, p1),
+            Self::Identity(p) => p.compute_delta(p0, p1),
+        }
+    }
+
+    pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
+        match self {
+            Self::UniswapV2(p) => p.refresh(provider).await,
+            Self::Curve(p) => p.refresh(provider).await,
+            Self::Identity(p) => p.refresh(provider).await,
+        }
+    }
+
+    pub async fn balance_of<P: Provider>(&self, provider: &P, token: Address) -> Result<U256, ArlandaError> {
+        match self {
+            Self::UniswapV2(p) => p.balance_of(provider, token).await,
+            Self::Curve(p) => p.balance_of(provider, token).await,
+            Self::Identity(p) => p.balance_of(provider, token).await,
+        }
+    }
 }
