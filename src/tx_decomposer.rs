@@ -1,9 +1,10 @@
-use alloy::primitives::{Address, U256};
-use alloy::providers::Provider;
+use ethers::prelude::*;
+use std::sync::Arc;
 
 use crate::errors::ArlandaError;
-use crate::pool::AnyPool;
+use crate::pool::Pool;
 use crate::solver::TradeInstruction;
+// std::cmp not required
 
 const BPS_SCALE: u32 = 10_000;
 
@@ -64,8 +65,8 @@ pub fn split_instruction(
     }
 
     let mut legs = Vec::with_capacity(targets.len());
-    let mut allocated_in = U256::ZERO;
-    let mut allocated_out = U256::ZERO;
+    let mut allocated_in = U256::zero();
+    let mut allocated_out = U256::zero();
 
     for (i, target) in targets.iter().enumerate() {
         let is_last = i + 1 == targets.len();
@@ -110,16 +111,16 @@ pub fn split_instruction(
 /// - If no local pool object exists, this function currently returns an error
 ///   entry for that instruction. Future work can try to ABI-encode a view
 ///   call and use `provider.call`.
-pub async fn simulate_calls<P: Provider>(
-    _provider: &P,
+pub async fn simulate_calls(
+    _provider: Arc<Provider<Http>>,
     instructions: &[TradeInstruction],
-    pools: &[AnyPool],
+    pools: &[Box<dyn Pool>],
 ) -> Result<Vec<SimulationResult>, ArlandaError> {
     let mut results = Vec::with_capacity(instructions.len());
 
     for instr in instructions {
         // find pool by id
-        let mut maybe_pool: Option<&AnyPool> = None;
+        let mut maybe_pool: Option<&Box<dyn Pool>> = None;
         for p in pools {
             let meta = p.metadata();
             if meta.id == instr.pool_id {
@@ -166,23 +167,23 @@ pub async fn simulate_calls<P: Provider>(
 /// Split-route decomposition + simulation + aggregate consistency check.
 ///
 /// This performs `eth_call`-style evaluation only and never broadcasts a tx.
-pub async fn simulate_split_route<P: Provider>(
-    provider: &P,
+pub async fn simulate_split_route(
+    provider: Arc<Provider<Http>>,
     instruction: &TradeInstruction,
     targets: &[SplitTarget],
-    pools: &[AnyPool],
+    pools: &[Box<dyn Pool>],
 ) -> Result<SplitSimulationSummary, ArlandaError> {
     let legs = split_instruction(instruction, targets)?;
     let leg_results = simulate_calls(provider, &legs, pools).await?;
 
-    let mut total_out = U256::ZERO;
+    let mut total_out = U256::zero();
     for r in &leg_results {
         if r.success {
             total_out = total_out.saturating_add(r.amount_out.unwrap_or_default());
         }
     }
 
-    let total_in = legs.iter().fold(U256::ZERO, |acc, leg| acc.saturating_add(leg.amount_in));
+    let total_in = legs.iter().fold(U256::zero(), |acc, leg| acc.saturating_add(leg.amount_in));
     let meets_target = total_out >= instruction.amount_out;
 
     Ok(SplitSimulationSummary {
@@ -228,8 +229,8 @@ pub fn find_cycles_from_instructions(instructions: &[TradeInstruction], max_len:
                         pool_id: *pid,
                         token_in: *t_in,
                         token_out: *t_out,
-                        amount_in: U256::ZERO,
-                        amount_out: U256::ZERO,
+                        amount_in: U256::zero(),
+                        amount_out: U256::zero(),
                     }).collect();
                     cycles.push(cycle);
                     path.pop();
@@ -260,12 +261,12 @@ pub fn find_cycles_from_instructions(instructions: &[TradeInstruction], max_len:
 pub fn simulate_cycle_amount(
     initial_amount_in: U256,
     cycle: &[TradeInstruction],
-    pools: &[AnyPool],
+    pools: &[Box<dyn Pool>],
 ) -> Result<U256, ArlandaError> {
     let mut current_in = initial_amount_in;
     for leg in cycle {
         // find pool
-        let mut maybe_pool: Option<&AnyPool> = None;
+        let mut maybe_pool: Option<&Box<dyn Pool>> = None;
         for p in pools {
             if p.metadata().id == leg.pool_id {
                 maybe_pool = Some(p);
@@ -290,7 +291,7 @@ pub fn simulate_cycle_amount(
 pub fn reconstruct_instruction_from_cycles(
     instruction: &TradeInstruction,
     cycles: &[Vec<TradeInstruction>],
-    pools: &[AnyPool],
+    pools: &[Box<dyn Pool>],
 ) -> Result<Vec<TradeInstruction>, ArlandaError> {
     // compute efficiency (multiplier) per cycle by probing with a small amount
     let probe = if instruction.amount_in > U256::from(100u64) {
@@ -302,9 +303,9 @@ pub fn reconstruct_instruction_from_cycles(
     let mut cycle_infos: Vec<(usize, f64, U256)> = Vec::new(); // (idx, multiplier, probe)
     for (i, cycle) in cycles.iter().enumerate() {
         match simulate_cycle_amount(probe, cycle, pools) {
-            Ok(out) if out > U256::ZERO => {
+            Ok(out) if out > U256::zero() => {
                 // multiplier as f64 (may lose precision for very large values)
-                let m = out.to::<u128>() as f64 / probe.to::<u128>() as f64;
+                let m = out.as_u128() as f64 / probe.as_u128() as f64;
                 cycle_infos.push((i, m, probe));
             }
             _ => {}
@@ -321,7 +322,7 @@ pub fn reconstruct_instruction_from_cycles(
     for (idx, m, _) in cycle_infos {
         if remaining_in.is_zero() || remaining_out_target.is_zero() { break; }
         // estimate needed input to meet remaining_out_target: needed_in = remaining_out_target / m
-        let needed_in_f = (remaining_out_target.to::<u128>() as f64) / m;
+        let needed_in_f = (remaining_out_target.as_u128() as f64) / m;
         let mut needed_in = U256::from(needed_in_f.max(1.0) as u128);
         if needed_in > remaining_in { needed_in = remaining_in; }
 
@@ -343,7 +344,7 @@ pub fn reconstruct_instruction_from_cycles(
         if remaining_out_target > out {
             remaining_out_target = remaining_out_target.saturating_sub(out);
         } else {
-            remaining_out_target = U256::ZERO;
+            remaining_out_target = U256::zero();
         }
     }
 
@@ -386,7 +387,7 @@ fn project_onto_nonneg_simplex(mut v: Vec<f64>, s: f64) -> Vec<f64> {
 pub fn reconstruct_instruction_nnls(
     instruction: &TradeInstruction,
     cycles: &[Vec<TradeInstruction>],
-    pools: &[AnyPool],
+    pools: &[Box<dyn Pool>],
     max_iters: usize,
 ) -> Result<Vec<TradeInstruction>, ArlandaError> {
     if cycles.is_empty() { return Ok(vec![]); }
@@ -403,16 +404,16 @@ pub fn reconstruct_instruction_nnls(
             U256::from(1u64)
         };
         match simulate_cycle_amount(probe_units, cycle, pools) {
-            Ok(out) if out > U256::ZERO => {
-                let mult = out.to::<u128>() as f64 / probe_units.to::<u128>() as f64;
+            Ok(out) if out > U256::zero() => {
+                let mult = out.as_u128() as f64 / probe_units.as_u128() as f64;
                 c.push(mult);
             }
             _ => { c.push(0.0); }
         }
     }
 
-    let b = instruction.amount_out.to::<u128>() as f64;
-    let s = instruction.amount_in.to::<u128>() as f64;
+    let b = instruction.amount_out.as_u128() as f64;
+    let s = instruction.amount_in.as_u128() as f64;
 
     // initialize x = zeros
     let mut x = vec![0.0f64; c.len()];
