@@ -1,4 +1,4 @@
-use ethers::prelude::*;
+use alloy::primitives::Address;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -22,5 +22,5 @@ pub enum ArlandaError {
     SolverError(String),
 
     #[error("provider error: {0}")]
-    ProviderError(#[from] ProviderError),
+    ProviderError(String),
 }
