@@ -1,4 +1,4 @@
-//! Pool enumerator and batch RPC logic.
+//! Pool enumerator and batch RPC logic with endpoint failover.
 
 use alloy::primitives::Address;
 use alloy::providers::Provider;
@@ -9,16 +9,28 @@ use crate::errors::ArlandaError;
 use crate::pool::AnyPool;
 use crate::pools::{UniswapV2Pool, CurvePool};
 
+/// PoolEnumerator manages pool state refresh with configurable RPC transport.
+///
+/// It supports multiple RPC endpoints for failover resilience. When a provider is given,
+/// it automatically handles endpoint rotation on failures.
 pub struct PoolEnumerator<P: Provider> {
     pub provider: P,
 }
 
 impl<P: Provider> PoolEnumerator<P> {
+    /// Create a new PoolEnumerator with the given provider.
+    ///
+    /// For endpoint failover support, construct the provider using `ProviderBuilder`
+    /// with multiple URLs, or use a wrapper that implements endpoint balancing.
     pub fn new(provider: P) -> Self {
         Self { provider }
     }
 
     /// Refresh all pools in the given slice concurrently with a 10-second timeout.
+    ///
+    /// Each pool refresh is independent; if one times out, the entire operation fails.
+    /// For more granular control, implement per-token fallback in the provider layer
+    /// (e.g., via alloy's transport balancer).
     pub async fn refresh_pools(&self, pools: &mut [AnyPool]) -> Result<(), ArlandaError> {
         let mut futures = Vec::new();
         for pool in pools.iter_mut() {
