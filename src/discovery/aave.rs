@@ -36,8 +36,10 @@ struct SubgraphData {
 
 #[derive(Deserialize)]
 struct SubgraphReserve {
+    #[allow(dead_code)]
     id: String,
-    underlyingAsset: String,
+    #[serde(rename = "underlyingAsset")]
+    underlying_asset: String,
     decimals: i32,
     #[serde(rename = "pool")]
     pool_id: String,
@@ -79,8 +81,8 @@ impl PoolDiscovery for AaveDiscovery {
             for (i, reserve1) in data.data.reserves.iter().enumerate() {
                 for reserve2 in data.data.reserves.iter().skip(i + 1) {
                     let pool_id = reserve1.pool_id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid pool address from subgraph".to_string()))?;
-                    let token0 = reserve1.underlyingAsset.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token0 address from subgraph".to_string()))?;
-                    let token1 = reserve2.underlyingAsset.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token1 address from subgraph".to_string()))?;
+                    let token0 = reserve1.underlying_asset.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token0 address from subgraph".to_string()))?;
+                    let token1 = reserve2.underlying_asset.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token1 address from subgraph".to_string()))?;
                     let token0_decimals = reserve1.decimals as u8;
                     let token1_decimals = reserve2.decimals as u8;
 

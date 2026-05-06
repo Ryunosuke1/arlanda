@@ -369,7 +369,7 @@ impl Solver {
         tokens: &[Address],
     ) -> Result<HashMap<Address, f64>, ArlandaError> {
         let mut prices: HashMap<Address, f64> = HashMap::new();
-        let registry = IChainlinkFeedRegistry::new(registry_address, provider);
+        let _registry = IChainlinkFeedRegistry::new(registry_address, provider);
         let multicall_address: Address = "0xcA11bde05977b3631167028862bE2a173976CA11".parse().unwrap();
         let multicall = IMulticall3::new(multicall_address, provider);
 

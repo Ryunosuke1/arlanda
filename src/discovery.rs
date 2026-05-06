@@ -27,6 +27,7 @@ impl AnyDiscovery {
     }
 }
 
+#[allow(async_fn_in_trait)]
 pub trait PoolDiscovery: Send + Sync {
     async fn discover<P: Provider>(&self, provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError>;
 }
