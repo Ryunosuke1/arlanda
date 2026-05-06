@@ -256,13 +256,15 @@ pub fn find_cycles_from_instructions(instructions: &[TradeInstruction], max_len:
 }
 
 /// Simulate a cycle by propagating `initial_amount_in` through each leg using
-/// the in-memory `Pool::quote_swap` implementation. Returns final amount_out.
+/// the in-memory `Pool::quote_swap` implementation. Returns final amount_out and simulated legs.
 pub fn simulate_cycle_amount(
     initial_amount_in: U256,
     cycle: &[TradeInstruction],
     pools: &[AnyPool],
-) -> Result<U256, ArlandaError> {
+) -> Result<(U256, Vec<TradeInstruction>), ArlandaError> {
     let mut current_in = initial_amount_in;
+    let mut simulated_legs = Vec::with_capacity(cycle.len());
+
     for leg in cycle {
         // find pool
         let mut maybe_pool: Option<&AnyPool> = None;
@@ -278,10 +280,19 @@ pub fn simulate_cycle_amount(
         };
 
         let q = pool.quote_swap(leg.token_in, leg.token_out, current_in)?;
+        
+        simulated_legs.push(TradeInstruction {
+            pool_id: leg.pool_id,
+            token_in: leg.token_in,
+            token_out: leg.token_out,
+            amount_in: current_in,
+            amount_out: q.amount_out,
+        });
+
         current_in = q.amount_out;
         if current_in.is_zero() { break; }
     }
-    Ok(current_in)
+    Ok((current_in, simulated_legs))
 }
 
 /// Attempt to reconstruct a single instruction as a non-negative combination of cycles.
@@ -302,7 +313,7 @@ pub fn reconstruct_instruction_from_cycles(
     let mut cycle_infos: Vec<(usize, f64, U256)> = Vec::new(); // (idx, multiplier, probe)
     for (i, cycle) in cycles.iter().enumerate() {
         match simulate_cycle_amount(probe, cycle, pools) {
-            Ok(out) if out > U256::ZERO => {
+            Ok((out, _)) if out > U256::ZERO => {
                 // multiplier as f64 (may lose precision for very large values)
                 let m = out.to::<u128>() as f64 / probe.to::<u128>() as f64;
                 cycle_infos.push((i, m, probe));
@@ -326,17 +337,9 @@ pub fn reconstruct_instruction_from_cycles(
         if needed_in > remaining_in { needed_in = remaining_in; }
 
         // simulate cycle with needed_in
-        let out = simulate_cycle_amount(needed_in, &cycles[idx], pools)?;
-        if out.is_zero() { continue; }
+        let (out, legs) = simulate_cycle_amount(needed_in, &cycles[idx], pools)?;
+        if out.is_zero() || legs.is_empty() { continue; }
 
-        // distribute needed_in equally among legs proportionally to 1 (simple split)
-        let legs = cycles[idx].iter().map(|tmpl| TradeInstruction {
-            pool_id: tmpl.pool_id,
-            token_in: tmpl.token_in,
-            token_out: tmpl.token_out,
-            amount_in: needed_in / U256::from(cycles[idx].len() as u64),
-            amount_out: out / U256::from(cycles[idx].len() as u64),
-        });
         result_legs.extend(legs);
 
         remaining_in = remaining_in.saturating_sub(needed_in);
@@ -353,15 +356,17 @@ pub fn reconstruct_instruction_from_cycles(
 
 /// Project vector `v` onto the simplex { x >= 0, sum(x) <= s } using
 /// the algorithm that projects onto the simplex with equality then scales if needed.
-fn project_onto_nonneg_simplex(mut v: Vec<f64>, s: f64) -> Vec<f64> {
+/// In-place version using a scratch buffer `u` to avoid allocation.
+fn project_onto_nonneg_simplex_inplace(v: &mut [f64], s: f64, u: &mut [f64]) {
     // First set negatives to zero
     for x in v.iter_mut() { if *x < 0.0 { *x = 0.0; } }
     let sum: f64 = v.iter().sum();
-    if sum <= s { return v; }
+    if sum <= s { return; }
 
     // Project onto sum == s simplex (standard algorithm)
-    let mut u = v.clone();
-    u.sort_by(|a, b| b.partial_cmp(a).unwrap());
+    u.copy_from_slice(v);
+    u.sort_unstable_by(|a, b| b.partial_cmp(a).unwrap());
+    
     let mut cssv = 0.0;
     let mut rho = 0usize;
     for (i, val) in u.iter().enumerate() {
@@ -378,7 +383,6 @@ fn project_onto_nonneg_simplex(mut v: Vec<f64>, s: f64) -> Vec<f64> {
     for i in 0..=rho { cssv += u[i]; }
     let theta = (cssv - s) / (rho as f64 + 1.0);
     for x in v.iter_mut() { *x = (*x - theta).max(0.0); }
-    v
 }
 
 /// Reconstruct instruction using NNLS (projected gradient on non-neg orthant
@@ -403,7 +407,7 @@ pub fn reconstruct_instruction_nnls(
             U256::from(1u64)
         };
         match simulate_cycle_amount(probe_units, cycle, pools) {
-            Ok(out) if out > U256::ZERO => {
+            Ok((out, _)) if out > U256::ZERO => {
                 let mult = out.to::<u128>() as f64 / probe_units.to::<u128>() as f64;
                 c.push(mult);
             }
@@ -416,32 +420,35 @@ pub fn reconstruct_instruction_nnls(
 
     // initialize x = zeros
     let mut x = vec![0.0f64; c.len()];
+    let mut u_scratch = vec![0.0f64; c.len()]; // zero-allocation inside loop
 
-    // precompute C^T C and C^T b for gradients
-    // Here C is (1 x n) effectively since we use scalar outputs per unit input.
-    // Objective: 0.5 * (sum_j c_j x_j - b)^2
+    // precompute Lipschitz constant L = ||c||^2
+    let l_sq: f64 = c.iter().map(|&cj| cj * cj).sum();
+    // optimal step size is 1.0 / L
+    let step = if l_sq > 1e-12 { 1.0 / l_sq } else { 0.0 };
 
-    let mut step = 1e-3f64;
-    for iter in 0..max_iters {
-        // compute residual r = (C x - b)
-        let cx: f64 = c.iter().zip(x.iter()).map(|(cj, xj)| cj * xj).sum();
-        let r = cx - b;
+    if step > 0.0 {
+        for _iter in 0..max_iters {
+            // compute residual r = (C x - b)
+            let cx: f64 = c.iter().zip(x.iter()).map(|(&cj, &xj)| cj * xj).sum();
+            let r = cx - b;
 
-        // gradient: grad_j = c_j * r
-        let mut grad = vec![0.0f64; x.len()];
-        for j in 0..x.len() { grad[j] = c[j] * r; }
+            // Early stopping check
+            if r.abs() < 1e-6 {
+                break;
+            }
 
-        // gradient step
-        for j in 0..x.len() { x[j] -= step * grad[j]; }
+            // gradient step (grad_j = c_j * r)
+            for j in 0..x.len() { 
+                x[j] -= step * c[j] * r; 
+            }
 
-        // project onto nonneg simplex with sum <= s
-        x = project_onto_nonneg_simplex(x, s);
-
-        // adaptive step size (simple): decrease if overshoot
-        if iter % 100 == 0 && iter > 0 { step *= 0.9; }
+            // project onto nonneg simplex with sum <= s (inplace, no allocations)
+            project_onto_nonneg_simplex_inplace(&mut x, s, &mut u_scratch);
+        }
     }
 
-    // convert x to U256 inputs and build legs by distributing each cycle's input
+    // convert x to U256 inputs and build legs by running a true simulation trace
     let mut result_legs: Vec<TradeInstruction> = Vec::new();
     for (j, &xj) in x.iter().enumerate() {
         if xj <= 0.0 { continue; }
@@ -450,20 +457,10 @@ pub fn reconstruct_instruction_nnls(
         } else {
             U256::from(1u64)
         };
-        // simulate to get output
-        let out = simulate_cycle_amount(input_u, &cycles[j], pools)?;
-        // split across legs equally
-        let parts = cycles[j].len() as u64;
-        for tmpl in &cycles[j] {
-            let leg_in = input_u / U256::from(parts);
-            let leg_out = out / U256::from(parts);
-            result_legs.push(TradeInstruction {
-                pool_id: tmpl.pool_id,
-                token_in: tmpl.token_in,
-                token_out: tmpl.token_out,
-                amount_in: leg_in,
-                amount_out: leg_out,
-            });
+        // simulate to get exact chained amounts
+        let (out, legs) = simulate_cycle_amount(input_u, &cycles[j], pools)?;
+        if out > U256::ZERO {
+            result_legs.extend(legs);
         }
     }
 

@@ -6,6 +6,9 @@ pub enum ArlandaError {
     #[error("unsupported pair: {0:?} -> {1:?}")]
     UnsupportedPair(Address, Address),
 
+    #[error("no arbitrage route found")]
+    NoArbitrageFound,
+
     #[error("insufficient liquidity")]
     InsufficientLiquidity,
 

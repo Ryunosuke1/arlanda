@@ -13,18 +13,18 @@ use alloy::sol;
 use crate::pool::AnyPool;
 use crate::errors::ArlandaError;
 
-// ABI for Chainlink Aggregator V3
+// ABI for Chainlink Feed Registry
 sol! {
     #[sol(rpc)]
-    interface IChainlinkAggregatorV3 {
-        function latestRoundData() external view returns (
+    interface IChainlinkFeedRegistry {
+        function latestRoundData(address base, address quote) external view returns (
             uint80 roundId,
             int256 answer,
             uint256 startedAt,
             uint256 updatedAt,
             uint80 answeredInRound
         );
-        function decimals() external view returns (uint8);
+        function decimals(address base, address quote) external view returns (uint8);
     }
 }
 
@@ -64,6 +64,7 @@ pub struct Solver {
     pub pools: Vec<AnyPool>,
     pub tokens: Vec<Address>,
     pub token_to_idx: HashMap<Address, usize>,
+    pub scales: Vec<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -90,6 +91,22 @@ impl Default for SolverConfig {
 }
 
 impl Solver {
+    /// Get default Chainlink Feed Registry contract address for Ethereum mainnet.
+    pub fn get_default_chainlink_feed_registry() -> Address {
+        // Chainlink Feed Registry (Ethereum mainnet)
+        "0x47Fb2585D2C56Fe188D0E6ec628a38b74fCeeeDf"
+            .parse()
+            .unwrap_or(Address::ZERO)
+    }
+
+    /// Get Chainlink USD quote denomination address used by Feed Registry.
+    pub fn get_chainlink_usd_quote_address() -> Address {
+        // Denominations.USD in Chainlink Feed Registry
+        "0x0000000000000000000000000000000000000348"
+            .parse()
+            .unwrap_or(Address::ZERO)
+    }
+
     pub fn new(pools: Vec<AnyPool>) -> Result<Self, ArlandaError> {
         if pools.is_empty() {
             return Err(ArlandaError::SolverError("pool list cannot be empty".to_string()));
@@ -105,12 +122,27 @@ impl Solver {
         let mut tokens: Vec<Address> = tokens_set.into_iter().collect();
         tokens.sort();
 
-        let token_to_idx = tokens.iter().enumerate().map(|(i, &t)| (t, i)).collect();
+        let token_to_idx: HashMap<Address, usize> = tokens.iter().enumerate().map(|(i, &t)| (t, i)).collect();
+
+        let mut scales = vec![1.0; tokens.len()];
+        for pool in &pools {
+            let meta = pool.metadata();
+            let idx0 = token_to_idx[&meta.token0];
+            let idx1 = token_to_idx[&meta.token1];
+
+            let (r0, r1) = pool.reserves();
+            let r0_f64 = r0.to::<u128>() as f64;
+            let r1_f64 = r1.to::<u128>() as f64;
+
+            scales[idx0] += r0_f64;
+            scales[idx1] += r1_f64;
+        }
 
         Ok(Self {
             pools,
             tokens,
             token_to_idx,
+            scales,
         })
     }
 
@@ -142,7 +174,8 @@ impl Solver {
             if i == target_token_idx {
                 continue;
             }
-            residuals.push(output[i]);
+            // スケーリング: 残差（Wei）をそのトークンの総Reserveで割ることで、無次元（比率）に変換
+            residuals.push(output[i] / self.scales[i]);
         }
         Ok(DVector::from_vec(residuals))
     }
@@ -223,29 +256,27 @@ impl Solver {
         Ok(prices)
     }
 
-    /// Fetch prices from Chainlink price feeds.
+    /// Fetch prices from Chainlink Feed Registry.
     ///
-    /// Attempts to query Chainlink AggregatorV3 for each token's USD price.
-    /// Common feed addresses (mainnet):
-    /// - ETH/USD: 0x5f4eC3Df9cbd43714FE2740f5E3616155c5b8419
-    /// - USDC/USD: 0x8fFfFfd4AfB6115b954Bd29BFd33B6b0A2a4DB24
-    /// - etc.
+    /// Attempts to query `latestRoundData(base, quote)` from Feed Registry
+    /// for each token's USD price.
     ///
     /// Returns a map of token addresses to prices in USD.
     /// If a feed cannot be queried, that token is skipped.
-    async fn fetch_price_from_chainlink<P: Provider>(
+    async fn fetch_price_from_chainlink_registry<P: Provider>(
         &self,
         provider: &P,
-        token_feeds: &HashMap<Address, Address>, // token -> feed address
+        registry_address: Address,
+        quote_address: Address,
+        tokens: &[Address],
     ) -> Result<HashMap<Address, f64>, ArlandaError> {
         let mut prices: HashMap<Address, f64> = HashMap::new();
+        let registry = IChainlinkFeedRegistry::new(registry_address, provider);
 
-        for (&token, &feed_addr) in token_feeds {
-            let feed = IChainlinkAggregatorV3::new(feed_addr, provider);
-
-            match feed.latestRoundData().call().await {
+        for &token in tokens {
+            match registry.latestRoundData(token, quote_address).call().await {
                 Ok(round_data) => {
-                    let decimals = match feed.decimals().call().await {
+                    let decimals = match registry.decimals(token, quote_address).call().await {
                         Ok(d) => d,
                         Err(_) => 8, // Chainlink default
                     };
@@ -261,7 +292,7 @@ impl Solver {
                     }
                 }
                 Err(_) => {
-                    // Skip this token if feed is unavailable
+                    // Skip this token if feed is unavailable in registry
                     continue;
                 }
             }
@@ -280,13 +311,15 @@ impl Solver {
     pub async fn fetch_initial_log_prices_with_fallback<P: Provider>(
         &self,
         provider: &P,
-        chainlink_feeds: &HashMap<Address, Address>, // token -> feed address
+        chainlink_registry: Address,
         target_token: Address,
     ) -> Result<DVector<f64>, ArlandaError> {
         let mut final_prices: HashMap<Address, f64> = HashMap::new();
 
         // Stage 1: Try V3 TWAP
-        let usdc_token = Address::ZERO; // Placeholder; in real use, pass actual USDC
+        let usdc_token: Address = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            .parse()
+            .unwrap_or(Address::ZERO);
         match self.fetch_twap_from_uniswap_v3(provider, usdc_token).await {
             Ok(v3_prices) => {
                 for (&token, price) in &v3_prices {
@@ -309,8 +342,14 @@ impl Solver {
             .collect();
 
         if !tokens_to_fetch.is_empty() {
+            let usd_quote = Self::get_chainlink_usd_quote_address();
             match self
-                .fetch_price_from_chainlink(provider, chainlink_feeds)
+                .fetch_price_from_chainlink_registry(
+                    provider,
+                    chainlink_registry,
+                    usd_quote,
+                    &tokens_to_fetch,
+                )
                 .await
             {
                 Ok(cl_prices) => {

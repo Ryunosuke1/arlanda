@@ -2,6 +2,7 @@ use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
 use serde::{Deserialize, Serialize};
 use crate::errors::ArlandaError;
+use crate::engine::Chain;
 use crate::pool::AnyPool;
 use crate::pools::UniswapV2Pool;
 use super::PoolDiscovery;
@@ -50,46 +51,58 @@ struct SubgraphToken {
 }
 
 impl PoolDiscovery for UniswapV2Discovery {
-    async fn discover<P: Provider>(&self, _provider: &P) -> Result<Vec<AnyPool>, ArlandaError> {
+    async fn discover<P: Provider>(&self, _provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
         let client = reqwest::Client::new();
         
-        let query = r#"{
-            pairs(first: 100, orderBy: reserveUSD, orderDirection: desc) {
-                id
-                token0 { id }
-                token1 { id }
-                reserve0
-                reserve1
-            }
-        }"#;
-
-        let response = client
-            .post(&self.subgraph_url)
-            .json(&GraphQLQuery { query: query.to_string() })
-            .send()
-            .await
-            .map_err(|e| ArlandaError::RpcError(format!("The Graph request failed: {}", e)))?;
-
-        let data: SubgraphResponse = response
-            .json()
-            .await
-            .map_err(|e| ArlandaError::RpcError(format!("Failed to parse Subgraph response: {}", e)))?;
-
         let mut pools: Vec<AnyPool> = Vec::new();
-        
-        for pair in data.data.pairs {
-            let id = pair.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid pool address from subgraph".to_string()))?;
-            let token0 = pair.token0.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token0 address from subgraph".to_string()))?;
-            let token1 = pair.token1.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token1 address from subgraph".to_string()))?;
+        let mut skip = 0;
+        let limit = 1000;
 
-            // Note: Reserves will be updated later by PoolEnumerator::refresh_pools
-            pools.push(AnyPool::UniswapV2(UniswapV2Pool::new(
-                id,
-                token0,
-                token1,
-                U256::ZERO,
-                U256::ZERO,
-            )));
+        loop {
+            let query = format!(r#"{{
+                pairs(first: {}, skip: {}, orderBy: reserveUSD, orderDirection: desc) {{
+                    id
+                    token0 {{ id }}
+                    token1 {{ id }}
+                    reserve0
+                    reserve1
+                }}
+            }}"#, limit, skip);
+
+            let response = client
+                .post(&self.subgraph_url)
+                .json(&GraphQLQuery { query: query.to_string() })
+                .send()
+                .await
+                .map_err(|e| ArlandaError::RpcError(format!("The Graph request failed: {}", e)))?;
+
+            let data: SubgraphResponse = response
+                .json()
+                .await
+                .map_err(|e| ArlandaError::RpcError(format!("Failed to parse Subgraph response: {}", e)))?;
+
+            let len = data.data.pairs.len();
+
+            for pair in data.data.pairs {
+                let id = pair.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid pool address from subgraph".to_string()))?;
+                let token0 = pair.token0.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token0 address from subgraph".to_string()))?;
+                let token1 = pair.token1.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token1 address from subgraph".to_string()))?;
+
+                // Note: Reserves will be updated later by PoolEnumerator::refresh_pools
+                pools.push(AnyPool::UniswapV2(UniswapV2Pool::new(
+                    chain,
+                    id,
+                    token0,
+                    token1,
+                    U256::ZERO,
+                    U256::ZERO,
+                )));
+            }
+
+            if len < limit || skip + limit >= 5000 {
+                break;
+            }
+            skip += limit;
         }
 
         Ok(pools)

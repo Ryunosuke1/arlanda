@@ -4,10 +4,9 @@ use alloy::primitives::Address;
 use alloy::providers::Provider;
 use std::time::Duration;
 use tokio::time::timeout;
-use futures::future::join_all;
 use crate::errors::ArlandaError;
 use crate::pool::AnyPool;
-use crate::pools::{UniswapV2Pool, CurvePool};
+use crate::pools::{UniswapV2Pool, CurvePool, IdentityPool};
 
 /// PoolEnumerator manages pool state refresh with configurable RPC transport.
 ///
@@ -28,22 +27,58 @@ impl<P: Provider> PoolEnumerator<P> {
 
     /// Refresh all pools in the given slice concurrently with a 10-second timeout.
     ///
-    /// Each pool refresh is independent; if one times out, the entire operation fails.
-    /// For more granular control, implement per-token fallback in the provider layer
-    /// (e.g., via alloy's transport balancer).
+    /// Pools are grouped by concrete type so same-shaped calls can be batched into a single
+    /// multicall per pool type.
     pub async fn refresh_pools(&self, pools: &mut [AnyPool]) -> Result<(), ArlandaError> {
-        let mut futures = Vec::new();
+        let mut uniswap_v2: Vec<&mut crate::pools::UniswapV2Pool> = Vec::new();
+        let mut curve: Vec<&mut crate::pools::CurvePool> = Vec::new();
+        let mut identity: Vec<&mut crate::pools::IdentityPool> = Vec::new();
+        let mut aave: Vec<&mut crate::pools::AavePool> = Vec::new();
+        let mut sky: Vec<&mut crate::pools::SkyPool> = Vec::new();
+
         for pool in pools.iter_mut() {
-            // Apply a 10-second timeout to each pool refresh operation to prevent hanging on slow RPCs.
-            futures.push(timeout(Duration::from_secs(10), pool.refresh(&self.provider)));
+            match pool {
+                AnyPool::UniswapV2(p) => uniswap_v2.push(p),
+                AnyPool::Curve(p) => curve.push(p),
+                AnyPool::Identity(p) => identity.push(p),
+                AnyPool::Aave(p) => aave.push(p),
+                AnyPool::Sky(p) => sky.push(p),
+            }
         }
 
-        let results = join_all(futures).await;
-        for res in results {
-            match res {
-                Ok(inner_res) => inner_res?,
-                Err(_) => return Err(ArlandaError::RpcError("RPC timeout during pool refresh".to_string())),
-            }
+        if !uniswap_v2.is_empty() {
+            let mut batch = uniswap_v2;
+            timeout(Duration::from_secs(10), UniswapV2Pool::refresh_many(&self.provider, batch.as_mut_slice()))
+                .await
+                .map_err(|_| ArlandaError::RpcError("RPC timeout during UniswapV2 pool refresh".to_string()))??;
+        }
+
+        if !curve.is_empty() {
+            let mut batch = curve;
+            timeout(Duration::from_secs(10), CurvePool::refresh_many(&self.provider, batch.as_mut_slice()))
+                .await
+                .map_err(|_| ArlandaError::RpcError("RPC timeout during Curve pool refresh".to_string()))??;
+        }
+
+        if !identity.is_empty() {
+            let mut batch = identity;
+            timeout(Duration::from_secs(10), IdentityPool::refresh_many(&self.provider, batch.as_mut_slice()))
+                .await
+                .map_err(|_| ArlandaError::RpcError("RPC timeout during Identity pool refresh".to_string()))??;
+        }
+
+        if !aave.is_empty() {
+            let mut batch = aave;
+            timeout(Duration::from_secs(10), crate::pools::AavePool::refresh_many(&self.provider, batch.as_mut_slice()))
+                .await
+                .map_err(|_| ArlandaError::RpcError("RPC timeout during Aave pool refresh".to_string()))??;
+        }
+
+        if !sky.is_empty() {
+            let mut batch = sky;
+            timeout(Duration::from_secs(10), crate::pools::SkyPool::refresh_many(&self.provider, batch.as_mut_slice()))
+                .await
+                .map_err(|_| ArlandaError::RpcError("RPC timeout during Sky pool refresh".to_string()))??;
         }
         Ok(())
     }
