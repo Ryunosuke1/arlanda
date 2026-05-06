@@ -3,6 +3,13 @@ use wgpu::util::DeviceExt;
 use crate::accelerator::GpuPool;
 use crate::errors::ArlandaError;
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+struct Params {
+    token_count: u32,
+    pool_count: u32,
+}
+
 pub struct WgpuAccelerator {
     pub device: Arc<wgpu::Device>,
     pub queue: Arc<wgpu::Queue>,
@@ -26,7 +33,7 @@ impl WgpuAccelerator {
                 &wgpu::DeviceDescriptor {
                     label: Some("Arlanda Accelerator"),
                     required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::default(),
+                    required_limits: adapter.limits(),
                     memory_hints: wgpu::MemoryHints::default(),
                 },
                 None,
@@ -69,6 +76,21 @@ impl WgpuAccelerator {
         prices: &[f32],
         token_count: usize,
     ) -> Result<Vec<f32>, ArlandaError> {
+        let res = self.batch_compute_residuals(pools, prices, token_count).await?;
+        Ok(res[0].clone())
+    }
+
+    pub async fn batch_compute_residuals(
+        &self,
+        pools: &[GpuPool],
+        flat_prices: &[f32],
+        token_count: usize,
+    ) -> Result<Vec<Vec<f32>>, ArlandaError> {
+        let batch_size = flat_prices.len() / token_count;
+        if batch_size == 0 {
+            return Ok(vec![]);
+        }
+
         let pools_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Pools Buffer"),
             contents: bytemuck::cast_slice(pools),
@@ -77,15 +99,25 @@ impl WgpuAccelerator {
 
         let prices_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Prices Buffer"),
-            contents: bytemuck::cast_slice(prices),
+            contents: bytemuck::cast_slice(flat_prices),
             usage: wgpu::BufferUsages::STORAGE,
         });
 
         let residuals_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Residuals Buffer"),
-            size: (token_count * 4) as u64, // i32 is 4 bytes
+            size: (batch_size * token_count * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
+        });
+
+        let params = Params {
+            token_count: token_count as u32,
+            pool_count: pools.len() as u32,
+        };
+        let params_buffer = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("Params Buffer"),
+            contents: bytemuck::cast_slice(&[params]),
+            usage: wgpu::BufferUsages::UNIFORM,
         });
 
         let bind_group_layout = self.pipeline.get_bind_group_layout(0);
@@ -93,18 +125,10 @@ impl WgpuAccelerator {
             label: Some("Residual Bind Group"),
             layout: &bind_group_layout,
             entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: pools_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: prices_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: residuals_buffer.as_entire_binding(),
-                },
+                wgpu::BindGroupEntry { binding: 0, resource: pools_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: prices_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: residuals_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: params_buffer.as_entire_binding() },
             ],
         });
 
@@ -119,18 +143,19 @@ impl WgpuAccelerator {
             });
             compute_pass.set_pipeline(&self.pipeline);
             compute_pass.set_bind_group(0, &bind_group, &[]);
-            let workgroup_count = (pools.len() as u32 + 63) / 64;
-            compute_pass.dispatch_workgroups(workgroup_count, 1, 1);
+            let workgroup_x = (pools.len() as u32 + 63) / 64;
+            let workgroup_y = batch_size as u32;
+            compute_pass.dispatch_workgroups(workgroup_x, workgroup_y, 1);
         }
 
         let staging_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Staging Buffer"),
-            size: (token_count * 4) as u64,
+            size: (batch_size * token_count * 4) as u64,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
-        encoder.copy_buffer_to_buffer(&residuals_buffer, 0, &staging_buffer, 0, (token_count * 4) as u64);
+        encoder.copy_buffer_to_buffer(&residuals_buffer, 0, &staging_buffer, 0, (batch_size * token_count * 4) as u64);
 
         self.queue.submit(Some(encoder.finish()));
 
@@ -143,10 +168,19 @@ impl WgpuAccelerator {
         if let Ok(Ok(())) = receiver.await {
             let data = buffer_slice.get_mapped_range();
             let residuals_i32: &[i32] = bytemuck::cast_slice(&data);
-            let residuals_f32: Vec<f32> = residuals_i32.iter().map(|&v| v as f32 / 1000000.0).collect();
+            
+            let mut results = Vec::with_capacity(batch_size);
+            for b in 0..batch_size {
+                let start = b * token_count;
+                let end = start + token_count;
+                let batch_residuals = &residuals_i32[start..end];
+                let residuals_f32: Vec<f32> = batch_residuals.iter().map(|&v| v as f32 / 1000000.0).collect();
+                results.push(residuals_f32);
+            }
+
             drop(data);
             staging_buffer.unmap();
-            Ok(residuals_f32)
+            Ok(results)
         } else {
             Err(ArlandaError::Internal("failed to read from GPU".to_string()))
         }

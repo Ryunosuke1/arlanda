@@ -56,9 +56,9 @@ impl UniswapV3Pool {
 
 impl Pool for UniswapV3Pool {
     fn quote_swap(&self, token_in: Address, _token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
-        let sqrt_p = self.sqrt_price_x96.to::<u128>() as f64 / (2.0f64.powi(96));
+        let sqrt_p = crate::pool::u256_to_f64(self.sqrt_price_x96) / (2.0f64.powi(96));
         let liq = self.liquidity as f64;
-        let amount_in_f = amount_in.to::<u128>() as f64;
+        let amount_in_f = crate::pool::u256_to_f64(amount_in);
         let fee_factor = 1.0 - (self.fee_bps as f64 / 1000000.0);
         let amount_in_after_fee = amount_in_f * fee_factor;
 
@@ -91,7 +91,7 @@ impl Pool for UniswapV3Pool {
     fn pool_type(&self) -> PoolType { PoolType::AMM }
     fn is_stale(&self) -> bool { self.stale }
     fn reserves(&self) -> (U256, U256) {
-        let sqrt_p = self.sqrt_price_x96.to::<u128>() as f64 / (2.0f64.powi(96));
+        let sqrt_p = crate::pool::u256_to_f64(self.sqrt_price_x96) / (2.0f64.powi(96));
         let x_virt = self.liquidity as f64 / sqrt_p;
         let y_virt = self.liquidity as f64 * sqrt_p;
         (U256::from(x_virt as u128), U256::from(y_virt as u128))
@@ -99,7 +99,7 @@ impl Pool for UniswapV3Pool {
 
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
         let target_price = p0 / p1;
-        let current_price = (self.sqrt_price_x96.to::<u128>() as f64 / (2.0f64.powi(96))).powi(2);
+        let current_price = (crate::pool::u256_to_f64(self.sqrt_price_x96) / (2.0f64.powi(96))).powi(2);
         let liq = self.liquidity as f64;
 
         if liq == 0.0 { return (0.0, 0.0); }

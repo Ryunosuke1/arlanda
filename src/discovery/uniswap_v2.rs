@@ -60,7 +60,7 @@ impl PoolDiscovery for UniswapV2Discovery {
 
         loop {
             let query = format!(r#"{{
-                pairs(first: {}, skip: {}, orderBy: reserveUSD, orderDirection: desc) {{
+                pairs(first: {}, skip: {}, orderBy: reserveUSD, orderDirection: desc, where: {{ reserveUSD_gt: 100000 }}) {{
                     id
                     token0 {{ id }}
                     token1 {{ id }}
@@ -99,7 +99,7 @@ impl PoolDiscovery for UniswapV2Discovery {
                 )));
             }
 
-            if len < limit || skip + limit >= 5000 {
+            if len < limit || skip + limit >= 1000 {
                 break;
             }
             skip += limit;

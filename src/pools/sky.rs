@@ -7,9 +7,8 @@ use crate::errors::ArlandaError;
 
 sol! {
     #[sol(rpc)]
-    interface ISkyPool {
-        function getRate(address asset) external view returns (uint256);
-        function totalSupply(address asset) external view returns (uint256);
+    interface ISky {
+        function convertToAssets(uint256 shares) external view returns (uint256);
     }
 }
 
@@ -65,20 +64,34 @@ impl SkyPool {
         }
     }
 
-    pub async fn refresh_many<P: Provider>(_provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
-        if pools.is_empty() {
-            return Ok(());
-        }
-
+    pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
         for pool in pools.iter_mut() {
-            pool.stale = false;
+            pool.refresh(provider).await?;
         }
-
         Ok(())
     }
 
-    pub async fn refresh<P: Provider>(&mut self, _provider: &P) -> Result<(), ArlandaError> {
-        self.stale = false;
+    pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
+        if self.rate.is_some() {
+            // sUSDS/USDS variable rate swap
+            // Use token0 (sUSDS) as the vault address
+            let sky = ISky::new(self.token0, provider);
+            
+            // Query 1.0 sUSDS (1e18) to get its value in USDS
+            match sky.convertToAssets(U256::from(1_000_000_000_000_000_000u128)).call().await {
+                Ok(resp) => {
+                    // convertToAssets returns uint256 directly
+                    self.rate = Some(resp * U256::from(1_000_000_000u128));
+                    self.stale = false;
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to refresh Sky rate for {:?}: {:?}", self.token0, e);
+                    self.stale = true;
+                }
+            }
+        } else {
+            self.stale = false;
+        }
         Ok(())
     }
 

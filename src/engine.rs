@@ -217,20 +217,22 @@ impl<P: Provider> Engine<P> {
         if !reconstructed_all.is_empty() {
             let recon_results = tx_decomposer::simulate_calls(provider, &reconstructed_all, &solver.pools).await?;
             // sum net change in `profit_token` across reconstructed legs
-            let mut total_out: u128 = 0;
-            let mut total_in: u128 = 0;
+            let mut total_out = U256::ZERO;
+            let mut total_in = U256::ZERO;
             for (leg, res) in reconstructed_all.iter().zip(recon_results.iter()) {
                 if leg.token_out == profit_token {
                     if res.success {
-                        if let Some(aout) = res.amount_out { total_out = total_out.saturating_add(aout.to::<u128>()); }
+                        if let Some(aout) = res.amount_out { 
+                            total_out = total_out.saturating_add(aout); 
+                        }
                     }
                 }
                 if leg.token_in == profit_token {
-                    total_in = total_in.saturating_add(leg.amount_in.to::<u128>());
+                    total_in = total_in.saturating_add(leg.amount_in);
                 }
             }
             if total_out > total_in {
-                estimated_net_profit_u256 = U256::from(total_out - total_in);
+                estimated_net_profit_u256 = total_out - total_in;
             }
         }
 

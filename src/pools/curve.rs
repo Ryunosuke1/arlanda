@@ -159,9 +159,9 @@ impl Pool for CurvePool {
             (self.reserve1, self.reserve0) 
         };
 
-        let r_in_f = r_in.to::<u128>() as f64;
-        let r_out_f = r_out.to::<u128>() as f64;
-        let amount_in_f = amount_in.to::<u128>() as f64;
+        let r_in_f = crate::pool::u256_to_f64(r_in);
+        let r_out_f = crate::pool::u256_to_f64(r_out);
+        let amount_in_f = crate::pool::u256_to_f64(amount_in);
 
         // Apply fee
         let fee_factor = 1.0 - (self.fee_bps as f64 / 10000.0);
@@ -212,8 +212,8 @@ impl Pool for CurvePool {
     }
 
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
-        let r0 = self.reserve0.to::<u128>() as f64;
-        let r1 = self.reserve1.to::<u128>() as f64;
+        let r0 = crate::pool::u256_to_f64(self.reserve0);
+        let r1 = crate::pool::u256_to_f64(self.reserve1);
         
         if r0 == 0.0 || r1 == 0.0 { 
             return (0.0, 0.0); 
