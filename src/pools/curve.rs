@@ -18,6 +18,8 @@ pub struct CurvePool {
     pub id: Address,
     pub token0: Address,
     pub token1: Address,
+    pub token0_decimals: u8,
+    pub token1_decimals: u8,
     pub reserve0: U256,
     pub reserve1: U256,
     pub amp: u64,
@@ -26,8 +28,8 @@ pub struct CurvePool {
 }
 
 impl CurvePool {
-    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, reserve0: U256, reserve1: U256, amp: u64, fee_bps: u32) -> Self {
-        Self { chain, id, token0, token1, reserve0, reserve1, amp, fee_bps, stale: false }
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, amp: u64, fee_bps: u32) -> Self {
+        Self { chain, id, token0, token1, token0_decimals, token1_decimals, reserve0, reserve1, amp, fee_bps, stale: false }
     }
 
     pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
@@ -195,6 +197,8 @@ impl Pool for CurvePool {
             dex_type: DexType::Curve, 
             token0: self.token0, 
             token1: self.token1, 
+            token0_decimals: self.token0_decimals, 
+            token1_decimals: self.token1_decimals, 
             fee_bps: self.fee_bps 
         } 
     }

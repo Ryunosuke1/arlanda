@@ -1,7 +1,35 @@
-/target
+```
+# Compiled and build artifacts
+target/
+**/*.rs.bk
+**/*.lock
+
+# Dependencies
+Cargo.lock
+**/vendor/
+
+# Logs and temp files
+*.log
+*.tmp
+*.swp
+
+# Environment
 .env
-.codacy
+.env.local
+*.env.*
 
+# Editors
+.vscode/
+.idea/
+*.swp
+*.swo
 
-#Ignore vscode AI rules
-.github/instructions/codacy.instructions.md
+# Coverage
+coverage/
+htmlcov/
+.coverage
+
+# Rust-specific
+**/target/
+Cargo.lock
+```

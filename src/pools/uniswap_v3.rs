@@ -21,6 +21,8 @@ pub struct UniswapV3Pool {
     pub id: Address,
     pub token0: Address,
     pub token1: Address,
+    pub token0_decimals: u8,
+    pub token1_decimals: u8,
     pub sqrt_price_x96: U256,
     pub liquidity: u128,
     pub tick: i32,
@@ -29,8 +31,8 @@ pub struct UniswapV3Pool {
 }
 
 impl UniswapV3Pool {
-    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, sqrt_price_x96: U256, liquidity: u128, tick: i32, fee_bps: u32) -> Self {
-        Self { chain, id, token0, token1, sqrt_price_x96, liquidity, tick, fee_bps, stale: false }
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, sqrt_price_x96: U256, liquidity: u128, tick: i32, fee_bps: u32) -> Self {
+        Self { chain, id, token0, token1, token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_bps, stale: false }
     }
 
     pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
@@ -85,7 +87,7 @@ impl Pool for UniswapV3Pool {
     }
 
     fn metadata(&self) -> PoolMetadata {
-        PoolMetadata { id: self.id, dex_type: DexType::UniswapV3, token0: self.token0, token1: self.token1, fee_bps: self.fee_bps }
+        PoolMetadata { id: self.id, dex_type: DexType::UniswapV3, token0: self.token0, token1: self.token1, token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_bps: self.fee_bps }
     }
 
     fn pool_type(&self) -> PoolType { PoolType::AMM }
