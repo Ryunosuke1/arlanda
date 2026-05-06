@@ -193,6 +193,8 @@ impl<P: Provider> Engine<P> {
         // 5. Extract trade instructions.
         let instructions = solver.extract_arbitrage(&prices);
 
+        tracing::info!("extracted {} trade instructions", instructions.len());
+
         if instructions.is_empty() {
             tracing::info!("no arbitrage instructions extracted for profit token {:?}", profit_token);
             return Err(ArlandaError::NoArbitrageFound);
@@ -205,7 +207,7 @@ impl<P: Provider> Engine<P> {
         // 6b. Reconstruct each instruction as a non-negative combination of cycles
         // and simulate the composed (reconstructed) set to obtain an on-simulator
         // estimate of net profit without broadcasting transactions.
-        let cycles = tx_decomposer::find_cycles_from_instructions(&instructions, 4);
+        let cycles = tx_decomposer::find_cycles_from_instructions(&instructions, 16);
         let mut reconstructed_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
         for instr in &instructions {
             if let Ok(mut legs_list) = tx_decomposer::reconstruct_instruction_nnls(instr, &cycles, &solver.pools, 500) {
