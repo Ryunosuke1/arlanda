@@ -6,8 +6,6 @@
 use alloy::primitives::{Address, U256};
 use std::collections::{HashMap, HashSet};
 use nalgebra::{DMatrix, DVector};
-use serde_json::Value;
-use reqwest::Client;
 use alloy::providers::Provider;
 use alloy::sol;
 use crate::pool::AnyPool;
@@ -54,6 +52,23 @@ sol! {
     }
 }
 
+// ABI for Multicall3
+sol! {
+    #[sol(rpc)]
+    interface IMulticall3 {
+        struct Call3 {
+            address target;
+            bool allowFailure;
+            bytes callData;
+        }
+        struct Result {
+            bool success;
+            bytes returnData;
+        }
+        function aggregate3(Call3[] calldata calls) external payable returns (Result[] memory returnData);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TradeInstruction {
     pub pool_id: Address,
@@ -87,9 +102,9 @@ pub struct SolverConfig {
 impl Default for SolverConfig {
     fn default() -> Self {
         Self {
-            max_iterations: 100,
-            tolerance: 1e-4,
-            learning_rate: 0.5,
+            max_iterations: 500,
+            tolerance: 1e-3,
+            learning_rate: 0.8,
         }
     }
 }
@@ -129,8 +144,9 @@ impl Solver {
             let idx1 = token_to_idx[&meta.token1];
 
             let (r0, r1) = pool.reserves();
-            let r0_f64 = r0.to::<u128>() as f64;
-            let r1_f64 = r1.to::<u128>() as f64;
+            
+            let r0_f64 = crate::pool::u256_to_f64(r0);
+            let r1_f64 = crate::pool::u256_to_f64(r1);
 
             scales[idx0] += r0_f64;
             scales[idx1] += r1_f64;
@@ -168,12 +184,12 @@ impl Solver {
                 fee_bps: meta.fee_bps,
                 reserve0: match p {
                     crate::pool::AnyPool::UniswapV3(v3) => v3.liquidity as f32,
-                    _ => r0.to::<u128>() as f32,
+                    _ => crate::pool::u256_to_f64(r0) as f32,
                 },
-                reserve1: r1.to::<u128>() as f32,
+                reserve1: crate::pool::u256_to_f64(r1) as f32,
                 extra_param: match p {
                     crate::pool::AnyPool::Curve(c) => c.amp as f32,
-                    crate::pool::AnyPool::UniswapV3(v3) => (v3.sqrt_price_x96.to::<u128>() as f64 / 2.0f64.powi(96)) as f32,
+                    crate::pool::AnyPool::UniswapV3(v3) => (crate::pool::u256_to_f64(v3.sqrt_price_x96) / 2.0f64.powi(96)) as f32,
                     _ => 0.0,
                 },
                 padding: 0,
@@ -202,45 +218,79 @@ impl Solver {
         Ok(total_output)
     }
 
-    pub async fn compute_residuals(&self, prices: &DVector<f64>, target_token_idx: usize) -> Result<DVector<f64>, ArlandaError> {
+    pub async fn batch_compute_residuals(&self, price_vectors: &[DVector<f64>], target_token_idx: usize) -> Result<Vec<DVector<f64>>, ArlandaError> {
+        if price_vectors.is_empty() { return Ok(vec![]); }
+
         if let Some(acc) = &self.accelerator {
             let gpu_pools = self.pools_to_gpu();
-            let gpu_prices: Vec<f32> = prices.iter().map(|&p| p as f32).collect();
-            let res_f32 = acc.compute_residuals(&gpu_pools, &gpu_prices, self.tokens.len()).await?;
+            let mut flat_prices = Vec::with_capacity(price_vectors.len() * self.tokens.len());
+            for pv in price_vectors {
+                for &p in pv.iter() {
+                    flat_prices.push(p as f32);
+                }
+            }
+
+            let res_f32_batches = acc.batch_compute_residuals(&gpu_pools, &flat_prices, self.tokens.len()).await?;
             
+            let mut results = Vec::with_capacity(price_vectors.len());
+            for res_f32 in res_f32_batches {
+                let mut residuals = Vec::with_capacity(self.tokens.len() - 1);
+                for i in 0..self.tokens.len() {
+                    if i == target_token_idx { continue; }
+                    residuals.push(res_f32[i] as f64 / self.scales[i]);
+                }
+                results.push(DVector::from_vec(residuals));
+            }
+            return Ok(results);
+        }
+
+        // CPU Fallback: sequential using sync compute_output
+        let mut results = Vec::with_capacity(price_vectors.len());
+        for pv in price_vectors {
+            let output = self.compute_output(pv)?;
             let mut residuals = Vec::with_capacity(self.tokens.len() - 1);
             for i in 0..self.tokens.len() {
                 if i == target_token_idx { continue; }
-                residuals.push(res_f32[i] as f64 / self.scales[i]);
+                residuals.push(output[i] / self.scales[i]);
             }
-            return Ok(DVector::from_vec(residuals));
+            results.push(DVector::from_vec(residuals));
         }
+        Ok(results)
+    }
 
-        let output = self.compute_output(prices)?;
-        let mut residuals = Vec::with_capacity(self.tokens.len() - 1);
-        for i in 0..self.tokens.len() {
-            if i == target_token_idx {
-                continue;
-            }
-            // スケーリング: 残差（Wei）をそのトークンの総Reserveで割ることで、無次元（比率）に変換
-            residuals.push(output[i] / self.scales[i]);
-        }
-        Ok(DVector::from_vec(residuals))
+    pub async fn compute_residuals(&self, prices: &DVector<f64>, target_token_idx: usize) -> Result<DVector<f64>, ArlandaError> {
+        let res = self.batch_compute_residuals(&[prices.clone()], target_token_idx).await?;
+        Ok(res[0].clone())
     }
 
     pub async fn compute_jacobian(&self, log_prices: &DVector<f64>, target_token_idx: usize) -> Result<DMatrix<f64>, ArlandaError> {
         let n = log_prices.len();
         let mut jacobian = DMatrix::zeros(n, n);
 
+        // Prepare a batch of 2*n price vectors for finite differences
+        let mut price_vectors = Vec::with_capacity(2 * n);
+        let mut h_values = Vec::with_capacity(n);
+
         for j in 0..n {
             let h = 1e-6 * (1.0 + log_prices[j].abs());
+            h_values.push(h);
+
             let mut lp_plus = log_prices.clone();
             lp_plus[j] += h;
-            let res_plus = self.compute_residuals(&self.get_full_prices(&lp_plus, target_token_idx), target_token_idx).await?;
+            price_vectors.push(self.get_full_prices(&lp_plus, target_token_idx));
 
             let mut lp_minus = log_prices.clone();
             lp_minus[j] -= h;
-            let res_minus = self.compute_residuals(&self.get_full_prices(&lp_minus, target_token_idx), target_token_idx).await?;
+            price_vectors.push(self.get_full_prices(&lp_minus, target_token_idx));
+        }
+
+        // Evaluate all price vectors in one or more batches on GPU
+        let all_residuals = self.batch_compute_residuals(&price_vectors, target_token_idx).await?;
+
+        for j in 0..n {
+            let res_plus = &all_residuals[2 * j];
+            let res_minus = &all_residuals[2 * j + 1];
+            let h = h_values[j];
 
             let col = (res_plus - res_minus) / (2.0 * h);
             for i in 0..n {
@@ -320,28 +370,51 @@ impl Solver {
     ) -> Result<HashMap<Address, f64>, ArlandaError> {
         let mut prices: HashMap<Address, f64> = HashMap::new();
         let registry = IChainlinkFeedRegistry::new(registry_address, provider);
+        let multicall_address: Address = "0xcA11bde05977b3631167028862bE2a173976CA11".parse().unwrap();
+        let multicall = IMulticall3::new(multicall_address, provider);
 
-        for &token in tokens {
-            match registry.latestRoundData(token, quote_address).call().await {
-                Ok(round_data) => {
-                    let decimals = match registry.decimals(token, quote_address).call().await {
-                        Ok(d) => d,
-                        Err(_) => 8, // Chainlink default
-                    };
+        for chunk in tokens.chunks(100) {
+            let mut calls = Vec::with_capacity(chunk.len() * 2);
+            for &token in chunk {
+                use alloy::sol_types::SolCall;
+                // Call 1: latestRoundData
+                calls.push(IMulticall3::Call3 {
+                    target: registry_address,
+                    allowFailure: true,
+                    callData: IChainlinkFeedRegistry::latestRoundDataCall { base: token, quote: quote_address }.abi_encode().into(),
+                });
+                // Call 2: decimals
+                calls.push(IMulticall3::Call3 {
+                    target: registry_address,
+                    allowFailure: true,
+                    callData: IChainlinkFeedRegistry::decimalsCall { base: token, quote: quote_address }.abi_encode().into(),
+                });
+            }
 
-                    let answer = round_data.answer;
-                    if answer.is_positive() {
-                        let answer_i256 = answer;
-                        let answer_f = i128::try_from(answer_i256).unwrap_or(0) as f64;
-                        let price = answer_f / 10_f64.powi(decimals as i32);
-                        if price.is_finite() && price > 0.0 {
-                            prices.insert(token, price);
+            match multicall.aggregate3(calls).call().await {
+                Ok(results) => {
+                    for (i, &token) in chunk.iter().enumerate() {
+                        let res_data = &results[i * 2];
+                        let res_decimals = &results[i * 2 + 1];
+
+                        if res_data.success && res_decimals.success {
+                            use alloy::sol_types::SolCall;
+                            if let Ok(round_data) = IChainlinkFeedRegistry::latestRoundDataCall::abi_decode_returns(&res_data.returnData) {
+                                let decimals = IChainlinkFeedRegistry::decimalsCall::abi_decode_returns(&res_decimals.returnData).unwrap_or(8);
+                                
+                                if round_data.answer.is_positive() {
+                                    let answer_f = i128::try_from(round_data.answer).unwrap_or(0) as f64;
+                                    let price = answer_f / 10_f64.powi(decimals as i32);
+                                    if price.is_finite() && price > 0.0 {
+                                        prices.insert(token, price);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-                Err(_) => {
-                    // Skip this token if feed is unavailable in registry
-                    continue;
+                Err(e) => {
+                    tracing::warn!("Multicall failed for chunk: {}", e);
                 }
             }
         }
@@ -442,57 +515,6 @@ impl Solver {
         Ok(DVector::from_vec(log_vec))
     }
 
-    /// (Deprecated) Fetch approximate initial log-prices from DexScreener API.
-    ///
-    /// This method is kept for backwards compatibility but is no longer recommended.
-    /// Use `fetch_initial_log_prices_with_fallback` instead.
-    ///
-    /// `symbol_map` maps token `Address` -> DexScreener token identifier (e.g. token address or slug used by the API).
-    /// Returns a `DVector` of length `self.tokens.len() - 1` containing `ln(price_i / price_target)` for each non-target token.
-    #[deprecated(since = "0.1.0", note = "Use fetch_initial_log_prices_with_fallback instead")]
-    pub async fn fetch_initial_log_prices_from_dexscreener(&self, symbol_map: &HashMap<Address, String>, target_token: Address) -> Result<DVector<f64>, ArlandaError> {
-        let client = Client::new();
-        let mut prices: HashMap<Address, f64> = HashMap::new();
-        // Fetch prices for every token in the solver
-        for &token in &self.tokens {
-            let id = symbol_map.get(&token).ok_or_else(|| ArlandaError::SolverError(format!("no symbol mapping for token {:?}", token)))?;
-            let url = format!("https://api.dexscreener.com/latest/dex/tokens/{}", id);
-            let resp = client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| ArlandaError::SolverError(format!("http error: {}", e)))?;
-            let v: Value = resp.json().await.map_err(|e| ArlandaError::SolverError(format!("json parse error: {}", e)))?;
-
-            // Try several possible fields: pairs[0].priceUsd, pairs[0].price, priceUsd
-            let price_opt = v.get("pairs")
-                .and_then(|p| p.get(0))
-                .and_then(|p0| p0.get("priceUsd").or_else(|| p0.get("price")))
-                .and_then(|val| val.as_f64())
-                .or_else(|| v.get("priceUsd").and_then(|x| x.as_f64()));
-
-            let price = price_opt.ok_or_else(|| ArlandaError::SolverError(format!("could not extract price for {}", id)))?;
-            // sanitize
-            let price = if price.is_finite() && price > 0.0 { price } else { return Err(ArlandaError::SolverError(format!("invalid price {} for {}", price, id))); };
-            prices.insert(token, price);
-        }
-
-        let target_price = *prices.get(&target_token).ok_or_else(|| ArlandaError::SolverError("target token price not found".to_string()))?;
-        let eps = 1e-12_f64;
-        let mut log_vec: Vec<f64> = Vec::with_capacity(self.tokens.len() - 1);
-        for &token in &self.tokens {
-            if token == target_token { continue; }
-            let raw = *prices.get(&token).unwrap_or(&eps);
-            let p = raw.max(eps);
-            let v = (p / target_price).ln();
-            // clip to avoid extreme values
-            let v = v.max(-50.0).min(50.0);
-            log_vec.push(v);
-        }
-
-        Ok(DVector::from_vec(log_vec))
-    }
-
     /// Solve for arbitrage-free prices using Newton-Raphson.
     ///
     /// The `learning_rate` (damping factor) is used to improve stability on levered curves.
@@ -515,11 +537,13 @@ impl Solver {
         let mut converged = false;
         let mut full_prices = self.get_full_prices(&log_prices, target_idx);
 
-        for _ in 0..config.max_iterations {
+        for iter in 0..config.max_iterations {
             full_prices = self.get_full_prices(&log_prices, target_idx);
             let residuals = self.compute_residuals(&full_prices, target_idx).await?;
+            let norm = residuals.norm();
+            tracing::info!("Newton iteration {}: residual norm = {:.6e}", iter, norm);
 
-            if residuals.norm() < config.tolerance {
+            if norm < config.tolerance {
                 converged = true;
                 break;
             }

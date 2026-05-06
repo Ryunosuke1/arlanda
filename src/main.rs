@@ -63,7 +63,7 @@ async fn main() {
 
     let subgraph_url = std::env::var("SUBGRAPH_URL").unwrap_or_else(|_| {
         config.uniswap_v2_subgraph_id
-            .map(|id| constants::build_subgraph_url(id, "YOUR_API_KEY"))
+            .map(|id| constants::build_subgraph_url(id, "REDACTED"))
             .unwrap_or_else(|| constants::UNISWAP_V2_SUBGRAPH_URL.to_string())
     });
     
@@ -76,7 +76,7 @@ async fn main() {
 
     let mut engine = Engine::new(provider);
     engine.add_discovery(AnyDiscovery::UniswapV2(UniswapV2Discovery::new(&subgraph_url)));
-    engine.add_discovery(AnyDiscovery::Sky(SkyDiscovery::new(&subgraph_url, chain)));
+    engine.add_discovery(AnyDiscovery::Sky(SkyDiscovery::new(chain)));
 
     match engine.find_best_route(chain, profit_token).await {
         Ok(report) => {

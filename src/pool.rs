@@ -2,6 +2,15 @@ use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
 use crate::errors::ArlandaError;
 
+/// Safely convert a U256 to f64 using its limbs to avoid overflow panics.
+pub fn u256_to_f64(u: U256) -> f64 {
+    let limbs = u.as_limbs();
+    (limbs[0] as f64) + 
+    (limbs[1] as f64) * 2.0f64.powi(64) + 
+    (limbs[2] as f64) * 2.0f64.powi(128) + 
+    (limbs[3] as f64) * 2.0f64.powi(192)
+}
+
 pub type PoolId = Address;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

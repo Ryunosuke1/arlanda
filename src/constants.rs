@@ -67,6 +67,7 @@ pub const OPTIMISM_CONFIG: ChainConfig = ChainConfig {
     default_rpc_endpoints: &[
         "https://opt-mainnet.g.alchemy.com/v2/your-key",
         "https://optimism.drpc.live",
+        "https://mainnet.optimism.io",
     ],
 };
 

@@ -315,7 +315,7 @@ pub fn reconstruct_instruction_from_cycles(
         match simulate_cycle_amount(probe, cycle, pools) {
             Ok((out, _)) if out > U256::ZERO => {
                 // multiplier as f64 (may lose precision for very large values)
-                let m = out.to::<u128>() as f64 / probe.to::<u128>() as f64;
+                let m = crate::pool::u256_to_f64(out) / crate::pool::u256_to_f64(probe);
                 cycle_infos.push((i, m, probe));
             }
             _ => {}
@@ -332,7 +332,7 @@ pub fn reconstruct_instruction_from_cycles(
     for (idx, m, _) in cycle_infos {
         if remaining_in.is_zero() || remaining_out_target.is_zero() { break; }
         // estimate needed input to meet remaining_out_target: needed_in = remaining_out_target / m
-        let needed_in_f = (remaining_out_target.to::<u128>() as f64) / m;
+        let needed_in_f = crate::pool::u256_to_f64(remaining_out_target) / m;
         let mut needed_in = U256::from(needed_in_f.max(1.0) as u128);
         if needed_in > remaining_in { needed_in = remaining_in; }
 
@@ -408,15 +408,15 @@ pub fn reconstruct_instruction_nnls(
         };
         match simulate_cycle_amount(probe_units, cycle, pools) {
             Ok((out, _)) if out > U256::ZERO => {
-                let mult = out.to::<u128>() as f64 / probe_units.to::<u128>() as f64;
+                let mult = crate::pool::u256_to_f64(out) / crate::pool::u256_to_f64(probe_units);
                 c.push(mult);
             }
             _ => { c.push(0.0); }
         }
     }
 
-    let b = instruction.amount_out.to::<u128>() as f64;
-    let s = instruction.amount_in.to::<u128>() as f64;
+    let b = crate::pool::u256_to_f64(instruction.amount_out);
+    let s = crate::pool::u256_to_f64(instruction.amount_in);
 
     // initialize x = zeros
     let mut x = vec![0.0f64; c.len()];
