@@ -18,14 +18,16 @@ pub struct IdentityPool {
     pub id: Address,
     pub token0: Address,
     pub token1: Address,
+    pub token0_decimals: u8,
+    pub token1_decimals: u8,
     pub balance0: U256,
     pub balance1: U256,
     pub stale: bool,
 }
 
 impl IdentityPool {
-    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, balance0: U256, balance1: U256) -> Self {
-        Self { chain, id, token0, token1, balance0, balance1, stale: false }
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, balance0: U256, balance1: U256) -> Self {
+        Self { chain, id, token0, token1, token0_decimals, token1_decimals, balance0, balance1, stale: false }
     }
 
     pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
@@ -79,12 +81,13 @@ impl Pool for IdentityPool {
         Ok(QuoteResponse { amount_out: amount_in, fee: U256::ZERO, price_impact_bps: 0 })
     }
     fn supports_pair(&self, token_in: Address, token_out: Address) -> bool { (token_in == self.token0 && token_out == self.token1) || (token_in == self.token1 && token_out == self.token0) }
-    fn metadata(&self) -> PoolMetadata { PoolMetadata { id: self.id, dex_type: DexType::Identity, token0: self.token0, token1: self.token1, fee_bps: 0 } }
+    fn metadata(&self) -> PoolMetadata { PoolMetadata { id: self.id, dex_type: DexType::Identity, token0: self.token0, token1: self.token1, token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_bps: 0 } }
     fn pool_type(&self) -> PoolType { PoolType::Identity }
     fn is_stale(&self) -> bool { self.stale }
     fn reserves(&self) -> (U256, U256) { (self.balance0, self.balance1) }
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
-        let target = p0 / p1;
-        if target < 1.0 { (100.0, -100.0) } else if target > 1.0 { (-100.0, 100.0) } else { (0.0, 0.0) }
+        let target_rate = 10.0f64.powi(self.token1_decimals as i32 - self.token0_decimals as i32);
+        let current_rate = p0 / p1;
+        if current_rate < target_rate { (100.0, -100.0) } else if current_rate > target_rate { (-100.0, 100.0) } else { (0.0, 0.0) }
     }
 }
