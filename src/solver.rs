@@ -12,6 +12,8 @@ use alloy::providers::Provider;
 use alloy::sol;
 use crate::pool::AnyPool;
 use crate::errors::ArlandaError;
+use crate::accelerator::wgpu_backend::WgpuAccelerator;
+use crate::accelerator::GpuPool;
 
 // ABI for Chainlink Feed Registry
 sol! {
@@ -65,6 +67,7 @@ pub struct Solver {
     pub tokens: Vec<Address>,
     pub token_to_idx: HashMap<Address, usize>,
     pub scales: Vec<f64>,
+    pub accelerator: Option<WgpuAccelerator>,
 }
 
 #[derive(Debug, Clone)]
@@ -143,7 +146,43 @@ impl Solver {
             tokens,
             token_to_idx,
             scales,
+            accelerator: None,
         })
+    }
+
+    /// Enable WGPU acceleration for this solver.
+    pub async fn enable_acceleration(&mut self) -> Result<(), ArlandaError> {
+        self.accelerator = Some(WgpuAccelerator::new().await?);
+        Ok(())
+    }
+
+    fn pools_to_gpu(&self) -> Vec<GpuPool> {
+        self.pools.iter().map(|p| {
+            let meta = p.metadata();
+            let (r0, r1) = p.reserves();
+            GpuPool {
+                pool_type: match meta.dex_type {
+                    crate::pool::DexType::UniswapV2 => 0,
+                    crate::pool::DexType::Curve => 1,
+                    crate::pool::DexType::UniswapV3 => 2,
+                    _ => 99, // Unknown
+                },
+                token0_idx: self.token_to_idx[&meta.token0] as u32,
+                token1_idx: self.token_to_idx[&meta.token1] as u32,
+                fee_bps: meta.fee_bps,
+                reserve0: match p {
+                    crate::pool::AnyPool::UniswapV3(v3) => v3.liquidity as f32,
+                    _ => r0.to::<u128>() as f32,
+                },
+                reserve1: r1.to::<u128>() as f32,
+                extra_param: match p {
+                    crate::pool::AnyPool::Curve(c) => c.amp as f32,
+                    crate::pool::AnyPool::UniswapV3(v3) => (v3.sqrt_price_x96.to::<u128>() as f64 / 2.0f64.powi(96)) as f32,
+                    _ => 0.0,
+                },
+                padding: 0,
+            }
+        }).collect()
     }
 
     /// Compute the aggregated output for each token given a price vector π.
@@ -167,7 +206,20 @@ impl Solver {
         Ok(total_output)
     }
 
-    pub fn compute_residuals(&self, prices: &DVector<f64>, target_token_idx: usize) -> Result<DVector<f64>, ArlandaError> {
+    pub async fn compute_residuals(&self, prices: &DVector<f64>, target_token_idx: usize) -> Result<DVector<f64>, ArlandaError> {
+        if let Some(acc) = &self.accelerator {
+            let gpu_pools = self.pools_to_gpu();
+            let gpu_prices: Vec<f32> = prices.iter().map(|&p| p as f32).collect();
+            let res_f32 = acc.compute_residuals(&gpu_pools, &gpu_prices, self.tokens.len()).await?;
+            
+            let mut residuals = Vec::with_capacity(self.tokens.len() - 1);
+            for i in 0..self.tokens.len() {
+                if i == target_token_idx { continue; }
+                residuals.push(res_f32[i] as f64 / self.scales[i]);
+            }
+            return Ok(DVector::from_vec(residuals));
+        }
+
         let output = self.compute_output(prices)?;
         let mut residuals = Vec::with_capacity(self.tokens.len() - 1);
         for i in 0..self.tokens.len() {
@@ -180,7 +232,7 @@ impl Solver {
         Ok(DVector::from_vec(residuals))
     }
 
-    pub fn compute_jacobian(&self, log_prices: &DVector<f64>, target_token_idx: usize) -> Result<DMatrix<f64>, ArlandaError> {
+    pub async fn compute_jacobian(&self, log_prices: &DVector<f64>, target_token_idx: usize) -> Result<DMatrix<f64>, ArlandaError> {
         let n = log_prices.len();
         let mut jacobian = DMatrix::zeros(n, n);
 
@@ -188,11 +240,11 @@ impl Solver {
             let h = 1e-6 * (1.0 + log_prices[j].abs());
             let mut lp_plus = log_prices.clone();
             lp_plus[j] += h;
-            let res_plus = self.compute_residuals(&self.get_full_prices(&lp_plus, target_token_idx), target_token_idx)?;
+            let res_plus = self.compute_residuals(&self.get_full_prices(&lp_plus, target_token_idx), target_token_idx).await?;
 
             let mut lp_minus = log_prices.clone();
             lp_minus[j] -= h;
-            let res_minus = self.compute_residuals(&self.get_full_prices(&lp_minus, target_token_idx), target_token_idx)?;
+            let res_minus = self.compute_residuals(&self.get_full_prices(&lp_minus, target_token_idx), target_token_idx).await?;
 
             let col = (res_plus - res_minus) / (2.0 * h);
             for i in 0..n {
@@ -450,7 +502,7 @@ impl Solver {
     ///
     /// The `learning_rate` (damping factor) is used to improve stability on levered curves.
     /// A value of 0.5 is a conservative default as suggested in Section 4.2.
-    pub fn newton_raphson(&self, target_token: Address, config: SolverConfig, initial_log_prices: Option<&DVector<f64>>) -> Result<DVector<f64>, ArlandaError> {
+    pub async fn newton_raphson(&self, target_token: Address, config: SolverConfig, initial_log_prices: Option<&DVector<f64>>) -> Result<DVector<f64>, ArlandaError> {
         let target_idx = *self.token_to_idx.get(&target_token).ok_or_else(|| ArlandaError::Internal("target token not found".to_string()))?;
         let n = self.tokens.len() - 1;
         if n == 0 {
@@ -470,14 +522,14 @@ impl Solver {
 
         for _ in 0..config.max_iterations {
             full_prices = self.get_full_prices(&log_prices, target_idx);
-            let residuals = self.compute_residuals(&full_prices, target_idx)?;
+            let residuals = self.compute_residuals(&full_prices, target_idx).await?;
 
             if residuals.norm() < config.tolerance {
                 converged = true;
                 break;
             }
 
-            let jacobian = self.compute_jacobian(&log_prices, target_idx)?;
+            let jacobian = self.compute_jacobian(&log_prices, target_idx).await?;
             let step = jacobian.lu().solve(&residuals).ok_or_else(|| ArlandaError::SolverError("singular jacobian".to_string()))?;
 
             log_prices -= step * config.learning_rate;

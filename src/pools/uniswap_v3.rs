@@ -1,0 +1,115 @@
+use alloy::primitives::{Address, U256};
+use alloy::sol;
+use alloy::providers::Provider;
+use crate::engine::Chain;
+use crate::pool::{Pool, PoolMetadata, DexType, PoolType, QuoteResponse};
+use crate::errors::ArlandaError;
+
+sol! {
+    #[sol(rpc)]
+    interface IUniswapV3Pool {
+        function slot0() external view returns (uint160 sqrtPriceX96, int24 tick, uint16 observationIndex, uint16 observationCardinality, uint16 observationCardinalityNext, uint8 feeProtocol, bool unlocked);
+        function liquidity() external view returns (uint128);
+        function token0() external view returns (address);
+        function token1() external view returns (address);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UniswapV3Pool {
+    pub chain: Chain,
+    pub id: Address,
+    pub token0: Address,
+    pub token1: Address,
+    pub sqrt_price_x96: U256,
+    pub liquidity: u128,
+    pub tick: i32,
+    pub fee_bps: u32,
+    pub stale: bool,
+}
+
+impl UniswapV3Pool {
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, sqrt_price_x96: U256, liquidity: u128, tick: i32, fee_bps: u32) -> Self {
+        Self { chain, id, token0, token1, sqrt_price_x96, liquidity, tick, fee_bps, stale: false }
+    }
+
+    pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
+        let pool = IUniswapV3Pool::new(self.id, provider);
+        let slot0 = pool.slot0().call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+        let liq = pool.liquidity().call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+        
+        self.sqrt_price_x96 = U256::from(slot0.sqrtPriceX96);
+        self.tick = slot0.tick.as_i32();
+        self.liquidity = liq;
+        self.stale = false;
+        Ok(())
+    }
+
+    pub async fn balance_of<P: Provider>(&self, _provider: &P, token: Address) -> Result<U256, ArlandaError> {
+        // V3 doesn't have reserves in the same way, but we return virtual balances for the solver
+        let (r0, r1) = self.reserves();
+        if token == self.token0 { Ok(r0) }
+        else if token == self.token1 { Ok(r1) }
+        else { Err(ArlandaError::UnsupportedPair(token, Address::ZERO)) }
+    }
+}
+
+impl Pool for UniswapV3Pool {
+    fn quote_swap(&self, token_in: Address, _token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
+        let sqrt_p = self.sqrt_price_x96.to::<u128>() as f64 / (2.0f64.powi(96));
+        let liq = self.liquidity as f64;
+        let amount_in_f = amount_in.to::<u128>() as f64;
+        let fee_factor = 1.0 - (self.fee_bps as f64 / 1000000.0);
+        let amount_in_after_fee = amount_in_f * fee_factor;
+
+        let amount_out_f = if token_in == self.token0 {
+            let next_inv_sqrt_p = (1.0 / sqrt_p) + (amount_in_after_fee / liq);
+            let next_sqrt_p = 1.0 / next_inv_sqrt_p;
+            liq * (sqrt_p - next_sqrt_p)
+        } else {
+            let next_sqrt_p = sqrt_p + (amount_in_after_fee / liq);
+            liq * (1.0 / sqrt_p - 1.0 / next_sqrt_p)
+        };
+
+        let amount_out = if amount_out_f.is_finite() && amount_out_f > 0.0 {
+            U256::from(amount_out_f as u128)
+        } else {
+            U256::ZERO
+        };
+
+        Ok(QuoteResponse { amount_out, fee: U256::ZERO, price_impact_bps: 0 })
+    }
+
+    fn supports_pair(&self, token_in: Address, token_out: Address) -> bool {
+        (token_in == self.token0 && token_out == self.token1) || (token_in == self.token1 && token_out == self.token0)
+    }
+
+    fn metadata(&self) -> PoolMetadata {
+        PoolMetadata { id: self.id, dex_type: DexType::UniswapV3, token0: self.token0, token1: self.token1, fee_bps: self.fee_bps }
+    }
+
+    fn pool_type(&self) -> PoolType { PoolType::AMM }
+    fn is_stale(&self) -> bool { self.stale }
+    fn reserves(&self) -> (U256, U256) {
+        let sqrt_p = self.sqrt_price_x96.to::<u128>() as f64 / (2.0f64.powi(96));
+        let x_virt = self.liquidity as f64 / sqrt_p;
+        let y_virt = self.liquidity as f64 * sqrt_p;
+        (U256::from(x_virt as u128), U256::from(y_virt as u128))
+    }
+
+    fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
+        let target_price = p0 / p1;
+        let current_price = (self.sqrt_price_x96.to::<u128>() as f64 / (2.0f64.powi(96))).powi(2);
+        let liq = self.liquidity as f64;
+
+        if liq == 0.0 { return (0.0, 0.0); }
+
+        let target_sqrt_p = target_price.sqrt();
+        let current_sqrt_p = current_price.sqrt();
+
+        let delta_x = liq * (1.0 / target_sqrt_p - 1.0 / current_sqrt_p);
+        let delta_y = liq * (target_sqrt_p - current_sqrt_p);
+
+        (delta_x, delta_y)
+    }
+}
