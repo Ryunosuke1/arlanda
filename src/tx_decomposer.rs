@@ -302,7 +302,7 @@ pub fn reconstruct_instruction_from_cycles(
     instruction: &TradeInstruction,
     cycles: &[Vec<TradeInstruction>],
     pools: &[AnyPool],
-) -> Result<Vec<TradeInstruction>, ArlandaError> {
+) -> Result<Vec<Vec<TradeInstruction>>, ArlandaError> {
     // compute efficiency (multiplier) per cycle by probing with a small amount
     let probe = if instruction.amount_in > U256::from(100u64) {
         instruction.amount_in / U256::from(100u64)
@@ -314,7 +314,6 @@ pub fn reconstruct_instruction_from_cycles(
     for (i, cycle) in cycles.iter().enumerate() {
         match simulate_cycle_amount(probe, cycle, pools) {
             Ok((out, _)) if out > U256::ZERO => {
-                // multiplier as f64 (may lose precision for very large values)
                 let m = crate::pool::u256_to_f64(out) / crate::pool::u256_to_f64(probe);
                 cycle_infos.push((i, m, probe));
             }
@@ -322,25 +321,22 @@ pub fn reconstruct_instruction_from_cycles(
         }
     }
 
-    // sort by multiplier desc
     cycle_infos.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
 
     let mut remaining_in = instruction.amount_in;
     let mut remaining_out_target = instruction.amount_out;
-    let mut result_legs: Vec<TradeInstruction> = Vec::new();
+    let mut result_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
 
     for (idx, m, _) in cycle_infos {
         if remaining_in.is_zero() || remaining_out_target.is_zero() { break; }
-        // estimate needed input to meet remaining_out_target: needed_in = remaining_out_target / m
         let needed_in_f = crate::pool::u256_to_f64(remaining_out_target) / m;
         let mut needed_in = U256::from(needed_in_f.max(1.0) as u128);
         if needed_in > remaining_in { needed_in = remaining_in; }
 
-        // simulate cycle with needed_in
         let (out, legs) = simulate_cycle_amount(needed_in, &cycles[idx], pools)?;
         if out.is_zero() || legs.is_empty() { continue; }
 
-        result_legs.extend(legs);
+        result_cycles.push(legs);
 
         remaining_in = remaining_in.saturating_sub(needed_in);
         if remaining_out_target > out {
@@ -350,8 +346,7 @@ pub fn reconstruct_instruction_from_cycles(
         }
     }
 
-    // If still some remaining_in and remaining_out_target but no cycles left, return what we have.
-    Ok(result_legs)
+    Ok(result_cycles)
 }
 
 /// Project vector `v` onto the simplex { x >= 0, sum(x) <= s } using
@@ -392,7 +387,7 @@ pub fn reconstruct_instruction_nnls(
     cycles: &[Vec<TradeInstruction>],
     pools: &[AnyPool],
     max_iters: usize,
-) -> Result<Vec<TradeInstruction>, ArlandaError> {
+) -> Result<Vec<Vec<TradeInstruction>>, ArlandaError> {
     if cycles.is_empty() { return Ok(vec![]); }
 
     // build multiplier vector c_j = out_per_unit_input for cycle j
@@ -449,9 +444,9 @@ pub fn reconstruct_instruction_nnls(
     }
 
     // convert x to U256 inputs and build legs by running a true simulation trace
-    let mut result_legs: Vec<TradeInstruction> = Vec::new();
+    let mut result_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
     for (j, &xj) in x.iter().enumerate() {
-        if xj <= 0.0 { continue; }
+        if xj <= 1e-6 { continue; } // ignore tiny allocations
         let input_u = if xj.is_finite() && xj >= 1.0 {
             U256::from(xj as u128)
         } else {
@@ -460,9 +455,9 @@ pub fn reconstruct_instruction_nnls(
         // simulate to get exact chained amounts
         let (out, legs) = simulate_cycle_amount(input_u, &cycles[j], pools)?;
         if out > U256::ZERO {
-            result_legs.extend(legs);
+            result_cycles.push(legs);
         }
     }
 
-    Ok(result_legs)
+    Ok(result_cycles)
 }

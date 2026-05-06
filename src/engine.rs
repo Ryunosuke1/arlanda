@@ -48,8 +48,8 @@ pub enum Chain {
 /// Results of a successful route optimization.
 #[derive(Debug, Clone)]
 pub struct RouteReport {
-    /// The instructions to execute.
-    pub instructions: Vec<TradeInstruction>,
+    /// The instructions to execute, grouped by atomic cycle.
+    pub instructions: Vec<Vec<TradeInstruction>>,
     /// The token in which profit is denominated.
     pub profit_token: Address,
     /// The estimated net profit (amount out - amount in across the entire route).
@@ -206,20 +206,22 @@ impl<P: Provider> Engine<P> {
         // and simulate the composed (reconstructed) set to obtain an on-simulator
         // estimate of net profit without broadcasting transactions.
         let cycles = tx_decomposer::find_cycles_from_instructions(&instructions, 4);
-        let mut reconstructed_all: Vec<TradeInstruction> = Vec::new();
+        let mut reconstructed_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
         for instr in &instructions {
-            if let Ok(mut legs) = tx_decomposer::reconstruct_instruction_nnls(instr, &cycles, &solver.pools, 500) {
-                reconstructed_all.append(&mut legs);
+            if let Ok(mut legs_list) = tx_decomposer::reconstruct_instruction_nnls(instr, &cycles, &solver.pools, 500) {
+                reconstructed_cycles.append(&mut legs_list);
             }
         }
 
+        let reconstructed_flat: Vec<TradeInstruction> = reconstructed_cycles.iter().flatten().cloned().collect();
+
         let mut estimated_net_profit_u256 = U256::ZERO;
-        if !reconstructed_all.is_empty() {
-            let recon_results = tx_decomposer::simulate_calls(provider, &reconstructed_all, &solver.pools).await?;
+        if !reconstructed_flat.is_empty() {
+            let recon_results = tx_decomposer::simulate_calls(provider, &reconstructed_flat, &solver.pools).await?;
             // sum net change in `profit_token` across reconstructed legs
             let mut total_out = U256::ZERO;
             let mut total_in = U256::ZERO;
-            for (leg, res) in reconstructed_all.iter().zip(recon_results.iter()) {
+            for (leg, res) in reconstructed_flat.iter().zip(recon_results.iter()) {
                 if leg.token_out == profit_token {
                     if res.success {
                         if let Some(aout) = res.amount_out { 
@@ -240,16 +242,37 @@ impl<P: Provider> Engine<P> {
         // reconstructed estimate (no on-chain send). Fall back to the solver's
         // internal model if reconstruction produced no composite.
         if estimated_net_profit_u256.is_zero() {
-            let mut net_profit = 0.0;
             let output_vector = solver.compute_output(&prices)?;
-            if let Some(&idx) = solver.token_to_idx.get(&profit_token) {
-                net_profit = output_vector[idx];
+            
+            // Log normalized flows for debugging
+            for (i, &val) in output_vector.iter().enumerate() {
+                let token = solver.tokens[i];
+                // Simple decimal map for key tokens
+                let decimals = match token.to_string().to_lowercase().as_str() {
+                    t if t.contains("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48") => 6, // USDC
+                    t if t.contains("0xdac17f958d2ee523a2206206994597c13d831ec7") => 6, // USDT
+                    t if t.contains("0x2260fac5e5542a773aa44fbcfedf7c193bc2c599") => 8, // WBTC
+                    _ => 18,
+                };
+                let normalized = val / 10f64.powi(decimals);
+                if normalized.abs() > 0.01 {
+                    let price = prices.get(i).copied().unwrap_or(0.0);
+                    tracing::info!("Token Flow: {:?} -> {:.4} tokens (price: {:.6e} USD)", token, normalized, price);
+                }
             }
-            estimated_net_profit_u256 = U256::from(net_profit.max(0.0) as u128);
+
+            if let Some(&idx) = solver.token_to_idx.get(&profit_token) {
+                let raw_profit = output_vector[idx];
+                let decimals = if profit_token.to_string().to_lowercase().contains("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48") { 6 } else { 18 };
+                let profit_f = raw_profit / 10f64.powi(decimals);
+                let profit_usd = profit_f * prices[idx];
+                tracing::info!("Total Estimated Profit: {:.6} tokens (~{:.2} USD)", profit_f, profit_usd);
+                estimated_net_profit_u256 = U256::from(raw_profit.max(0.0) as u128);
+            }
         }
 
         Ok(RouteReport {
-            instructions,
+            instructions: reconstructed_cycles,
             profit_token,
             estimated_net_profit: estimated_net_profit_u256,
         })
