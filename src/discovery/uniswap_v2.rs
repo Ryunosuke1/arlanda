@@ -48,6 +48,7 @@ struct SubgraphPair {
 #[derive(Deserialize)]
 struct SubgraphToken {
     id: String,
+    decimals: String,
 }
 
 impl PoolDiscovery for UniswapV2Discovery {
@@ -62,8 +63,8 @@ impl PoolDiscovery for UniswapV2Discovery {
             let query = format!(r#"{{
                 pairs(first: {}, skip: {}, orderBy: reserveUSD, orderDirection: desc, where: {{ reserveUSD_gt: 100000 }}) {{
                     id
-                    token0 {{ id }}
-                    token1 {{ id }}
+                    token0 {{ id decimals }}
+                    token1 {{ id decimals }}
                     reserve0
                     reserve1
                 }}
@@ -87,6 +88,8 @@ impl PoolDiscovery for UniswapV2Discovery {
                 let id = pair.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid pool address from subgraph".to_string()))?;
                 let token0 = pair.token0.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token0 address from subgraph".to_string()))?;
                 let token1 = pair.token1.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token1 address from subgraph".to_string()))?;
+                let token0_decimals = pair.token0.decimals.parse::<u8>().unwrap_or(18);
+                let token1_decimals = pair.token1.decimals.parse::<u8>().unwrap_or(18);
 
                 // Note: Reserves will be updated later by PoolEnumerator::refresh_pools
                 pools.push(AnyPool::UniswapV2(UniswapV2Pool::new(
@@ -94,6 +97,8 @@ impl PoolDiscovery for UniswapV2Discovery {
                     id,
                     token0,
                     token1,
+                    token0_decimals,
+                    token1_decimals,
                     U256::ZERO,
                     U256::ZERO,
                 )));

@@ -18,6 +18,8 @@ pub struct CurvePool {
     pub id: Address,
     pub token0: Address,
     pub token1: Address,
+    pub token0_decimals: u8,
+    pub token1_decimals: u8,
     pub reserve0: U256,
     pub reserve1: U256,
     pub amp: u64,
@@ -26,8 +28,8 @@ pub struct CurvePool {
 }
 
 impl CurvePool {
-    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, reserve0: U256, reserve1: U256, amp: u64, fee_bps: u32) -> Self {
-        Self { chain, id, token0, token1, reserve0, reserve1, amp, fee_bps, stale: false }
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, amp: u64, fee_bps: u32) -> Self {
+        Self { chain, id, token0, token1, token0_decimals, token1_decimals, reserve0, reserve1, amp, fee_bps, stale: false }
     }
 
     pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
@@ -153,15 +155,16 @@ impl Pool for CurvePool {
             return Err(ArlandaError::UnsupportedPair(token_in, token_out)); 
         }
 
-        let (r_in, r_out) = if token_in == self.token0 { 
-            (self.reserve0, self.reserve1) 
+        let (r_in, r_out, decimals_in, decimals_out) = if token_in == self.token0 {
+            (self.reserve0, self.reserve1, self.token0_decimals, self.token1_decimals)
         } else { 
-            (self.reserve1, self.reserve0) 
+            (self.reserve1, self.reserve0, self.token1_decimals, self.token0_decimals)
         };
 
-        let r_in_f = crate::pool::u256_to_f64(r_in);
-        let r_out_f = crate::pool::u256_to_f64(r_out);
-        let amount_in_f = crate::pool::u256_to_f64(amount_in);
+        // Normalize to 18 decimals for invariant calculation
+        let r_in_f = crate::pool::u256_to_f64(r_in) * 10.0f64.powi(18 - decimals_in as i32);
+        let r_out_f = crate::pool::u256_to_f64(r_out) * 10.0f64.powi(18 - decimals_out as i32);
+        let amount_in_f = crate::pool::u256_to_f64(amount_in) * 10.0f64.powi(18 - decimals_in as i32);
 
         // Apply fee
         let fee_factor = 1.0 - (self.fee_bps as f64 / 10000.0);
@@ -171,9 +174,12 @@ impl Pool for CurvePool {
         let amp_f = self.amp as f64;
         let amount_out_f = Self::compute_output_amount(r_in_f, r_out_f, amount_in_after_fee, amp_f);
 
+        // Denormalize from 18 decimals
+        let amount_out_f_denorm = amount_out_f / 10.0f64.powi(18 - decimals_out as i32);
+
         // Safety clamping
-        let amount_out = if amount_out_f.is_finite() && amount_out_f > 0.0 && amount_out_f <= r_out_f {
-            U256::from(amount_out_f as u128)
+        let amount_out = if amount_out_f_denorm.is_finite() && amount_out_f_denorm > 0.0 {
+            U256::from(amount_out_f_denorm as u128)
         } else {
             return Err(ArlandaError::InsufficientLiquidity);
         };
@@ -195,6 +201,8 @@ impl Pool for CurvePool {
             dex_type: DexType::Curve, 
             token0: self.token0, 
             token1: self.token1, 
+            token0_decimals: self.token0_decimals,
+            token1_decimals: self.token1_decimals,
             fee_bps: self.fee_bps 
         } 
     }
@@ -212,15 +220,16 @@ impl Pool for CurvePool {
     }
 
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
-        let r0 = crate::pool::u256_to_f64(self.reserve0);
-        let r1 = crate::pool::u256_to_f64(self.reserve1);
+        // Normalize reserves to 18 decimals
+        let r0 = crate::pool::u256_to_f64(self.reserve0) * 10.0f64.powi(18 - self.token0_decimals as i32);
+        let r1 = crate::pool::u256_to_f64(self.reserve1) * 10.0f64.powi(18 - self.token1_decimals as i32);
         
         if r0 == 0.0 || r1 == 0.0 { 
             return (0.0, 0.0); 
         }
 
-        // Target price ratio
-        let target_ratio = p0 / p1;
+        // Target price ratio (adjusted for decimals)
+        let target_ratio = (p0 / p1) * 10.0f64.powi(self.token1_decimals as i32 - self.token0_decimals as i32);
 
         // For stableswap, we seek a reserve configuration that minimizes slippage
         // while moving toward the target price ratio.
@@ -258,8 +267,9 @@ impl Pool for CurvePool {
 
         let r1_eq = target_ratio * r0_eq;
 
-        let delta0 = (r0_eq - r0) / 1.0; // Convert to token amounts
-        let delta1 = (r1_eq - r1) / 1.0;
+        // Denormalize deltas back to native token decimals
+        let delta0 = (r0_eq - r0) / 10.0f64.powi(18 - self.token0_decimals as i32);
+        let delta1 = (r1_eq - r1) / 10.0f64.powi(18 - self.token1_decimals as i32);
 
         // Bounds check
         if !delta0.is_finite() || !delta1.is_finite() {

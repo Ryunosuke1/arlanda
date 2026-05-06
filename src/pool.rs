@@ -36,6 +36,8 @@ pub struct PoolMetadata {
     pub dex_type: DexType,
     pub token0: Address,
     pub token1: Address,
+    pub token0_decimals: u8,
+    pub token1_decimals: u8,
     pub fee_bps: u32,
 }
 

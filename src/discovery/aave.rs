@@ -38,6 +38,7 @@ struct SubgraphData {
 struct SubgraphReserve {
     id: String,
     underlyingAsset: String,
+    decimals: i32,
     #[serde(rename = "pool")]
     pool_id: String,
 }
@@ -55,6 +56,7 @@ impl PoolDiscovery for AaveDiscovery {
                 reserves(first: {}, skip: {}, orderBy: liquidityIndex, orderDirection: desc) {{
                     id
                     underlyingAsset
+                    decimals
                     pool {{ id }}
                 }}
             }}"#, limit, skip);
@@ -79,6 +81,8 @@ impl PoolDiscovery for AaveDiscovery {
                     let pool_id = reserve1.pool_id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid pool address from subgraph".to_string()))?;
                     let token0 = reserve1.underlyingAsset.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token0 address from subgraph".to_string()))?;
                     let token1 = reserve2.underlyingAsset.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token1 address from subgraph".to_string()))?;
+                    let token0_decimals = reserve1.decimals as u8;
+                    let token1_decimals = reserve2.decimals as u8;
 
                     let fee_bps = 25; // Aave variable 0.25% fee
 
@@ -87,6 +91,8 @@ impl PoolDiscovery for AaveDiscovery {
                         pool_id,
                         token0,
                         token1,
+                        token0_decimals,
+                        token1_decimals,
                         U256::ZERO,
                         U256::ZERO,
                         fee_bps,
