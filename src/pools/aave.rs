@@ -31,6 +31,8 @@ pub struct AavePool {
     pub id: Address,
     pub token0: Address,
     pub token1: Address,
+    pub token0_decimals: u8,
+    pub token1_decimals: u8,
     pub reserve0: U256,
     pub reserve1: U256,
     pub fee_bps: u32,
@@ -38,8 +40,8 @@ pub struct AavePool {
 }
 
 impl AavePool {
-    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, reserve0: U256, reserve1: U256, fee_bps: u32) -> Self {
-        Self { chain, id, token0, token1, reserve0, reserve1, fee_bps, stale: false }
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, fee_bps: u32) -> Self {
+        Self { chain, id, token0, token1, token0_decimals, token1_decimals, reserve0, reserve1, fee_bps, stale: false }
     }
 
     pub async fn refresh_many<P: Provider>(_provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
@@ -117,6 +119,8 @@ impl Pool for AavePool {
             dex_type: DexType::Aave,
             token0: self.token0,
             token1: self.token1,
+            token0_decimals: self.token0_decimals,
+            token1_decimals: self.token1_decimals,
             fee_bps: self.fee_bps,
         }
     }
@@ -134,6 +138,22 @@ impl Pool for AavePool {
     }
 
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
-        (p1 - p0, (p1 - p0) / p0)
+        let r0 = crate::pool::u256_to_f64(self.reserve0);
+        let r1 = crate::pool::u256_to_f64(self.reserve1);
+        if r0 == 0.0 || r1 == 0.0 { return (0.0, 0.0); }
+        let target = (p0 / p1) * 10.0f64.powi(self.token1_decimals as i32 - self.token0_decimals as i32);
+        let current = r1 / r0;
+        let gamma = 1.0 - (self.fee_bps as f64 / 10000.0);
+        if target < gamma * current {
+            let next_r0 = (gamma * r0 * r1 / target).sqrt();
+            let d0 = (next_r0 - r0) / gamma;
+            let d1 = (r0 * r1 / (r0 + gamma * d0)) - r1;
+            (d0, d1)
+        } else if target > current / gamma {
+            let next_r1 = (target * gamma * r0 * r1).sqrt();
+            let d1 = (next_r1 - r1) / gamma;
+            let d0 = (r0 * r1 / (r1 + gamma * d1)) - r0;
+            (d0, d1)
+        } else { (0.0, 0.0) }
     }
 }

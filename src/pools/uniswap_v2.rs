@@ -20,6 +20,8 @@ pub struct UniswapV2Pool {
     pub id: Address,
     pub token0: Address,
     pub token1: Address,
+    pub token0_decimals: u8,
+    pub token1_decimals: u8,
     pub reserve0: U256,
     pub reserve1: U256,
     pub stale: bool,
@@ -28,8 +30,8 @@ pub struct UniswapV2Pool {
 const MULTICALL_BATCH_SIZE: usize = 128;
 
 impl UniswapV2Pool {
-    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, reserve0: U256, reserve1: U256) -> Self {
-        Self { chain, id, token0, token1, reserve0, reserve1, stale: false }
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256) -> Self {
+        Self { chain, id, token0, token1, token0_decimals, token1_decimals, reserve0, reserve1, stale: false }
     }
 
     pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
@@ -88,7 +90,7 @@ impl Pool for UniswapV2Pool {
         Ok(QuoteResponse { amount_out, fee, price_impact_bps: 0 })
     }
     fn supports_pair(&self, token_in: Address, token_out: Address) -> bool { (token_in == self.token0 && token_out == self.token1) || (token_in == self.token1 && token_out == self.token0) }
-    fn metadata(&self) -> PoolMetadata { PoolMetadata { id: self.id, dex_type: DexType::UniswapV2, token0: self.token0, token1: self.token1, fee_bps: 30 } }
+    fn metadata(&self) -> PoolMetadata { PoolMetadata { id: self.id, dex_type: DexType::UniswapV2, token0: self.token0, token1: self.token1, token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_bps: 30 } }
     fn pool_type(&self) -> PoolType { PoolType::AMM }
     fn is_stale(&self) -> bool { self.stale }
     fn reserves(&self) -> (U256, U256) { (self.reserve0, self.reserve1) }
@@ -96,7 +98,7 @@ impl Pool for UniswapV2Pool {
         let r0 = crate::pool::u256_to_f64(self.reserve0);
         let r1 = crate::pool::u256_to_f64(self.reserve1);
         if r0 == 0.0 || r1 == 0.0 { return (0.0, 0.0); }
-        let target = p0 / p1;
+        let target = (p0 / p1) * 10.0f64.powi(self.token1_decimals as i32 - self.token0_decimals as i32);
         let current = r1 / r0;
         let gamma = 0.997;
         if target < gamma * current {
@@ -110,7 +112,5 @@ impl Pool for UniswapV2Pool {
             let d0 = (r0 * r1 / (r1 + gamma * d1)) - r0;
             (d0, d1)
         } else { (0.0, 0.0) }
-    }
-}
     }
 }
