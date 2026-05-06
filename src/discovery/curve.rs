@@ -49,6 +49,7 @@ struct SubgraphPool {
 #[derive(Deserialize)]
 struct SubgraphToken {
     id: String,
+    decimals: u8,
 }
 
 impl PoolDiscovery for CurveDiscovery {
@@ -63,7 +64,7 @@ impl PoolDiscovery for CurveDiscovery {
             let query = format!(r#"{{
                 pools(first: {}, skip: {}, orderBy: tvl, orderDirection: desc) {{
                     id
-                    coins {{ id }}
+                    coins {{ id decimals }}
                     balances
                     A
                     fee
@@ -93,6 +94,8 @@ impl PoolDiscovery for CurveDiscovery {
                 let id = pool.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid pool address from subgraph".to_string()))?;
                 let token0 = pool.coins[0].id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token0 address from subgraph".to_string()))?;
                 let token1 = pool.coins[1].id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token1 address from subgraph".to_string()))?;
+                let token0_decimals = pool.coins[0].decimals;
+                let token1_decimals = pool.coins[1].decimals;
 
                 let fee_bps = 4; // Curve typically charges 0.04% fee
 
@@ -102,6 +105,8 @@ impl PoolDiscovery for CurveDiscovery {
                     id,
                     token0,
                     token1,
+                    token0_decimals,
+                    token1_decimals,
                     U256::ZERO,
                     U256::ZERO,
                     pool.amp,
