@@ -31,6 +31,7 @@ impl<P: Provider> PoolEnumerator<P> {
     /// multicall per pool type.
     pub async fn refresh_pools(&self, pools: &mut [AnyPool]) -> Result<(), ArlandaError> {
         let mut uniswap_v2: Vec<&mut crate::pools::UniswapV2Pool> = Vec::new();
+        let mut uniswap_v3: Vec<&mut crate::pools::UniswapV3Pool> = Vec::new();
         let mut curve: Vec<&mut crate::pools::CurvePool> = Vec::new();
         let mut identity: Vec<&mut crate::pools::IdentityPool> = Vec::new();
         let mut aave: Vec<&mut crate::pools::AavePool> = Vec::new();
@@ -39,6 +40,7 @@ impl<P: Provider> PoolEnumerator<P> {
         for pool in pools.iter_mut() {
             match pool {
                 AnyPool::UniswapV2(p) => uniswap_v2.push(p),
+                AnyPool::UniswapV3(p) => uniswap_v3.push(p),
                 AnyPool::Curve(p) => curve.push(p),
                 AnyPool::Identity(p) => identity.push(p),
                 AnyPool::Aave(p) => aave.push(p),
@@ -51,6 +53,12 @@ impl<P: Provider> PoolEnumerator<P> {
             timeout(Duration::from_secs(10), UniswapV2Pool::refresh_many(&self.provider, batch.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during UniswapV2 pool refresh".to_string()))??;
+        }
+
+        if !uniswap_v3.is_empty() {
+            for pool in uniswap_v3 {
+                pool.refresh(&self.provider).await?;
+            }
         }
 
         if !curve.is_empty() {

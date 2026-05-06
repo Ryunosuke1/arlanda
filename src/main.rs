@@ -22,7 +22,7 @@ async fn legacy_solver_demo() {
     let p4 = arlanda::pool::AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(13), addr(1), addr(2), U256::from(1000000u64), U256::from(1080000u64)));
 
     let solver = Solver::new(vec![p1, p2, p3, p4]).unwrap();
-    let prices = solver.newton_raphson(addr(1), SolverConfig::default(), None).unwrap();
+    let prices = solver.newton_raphson(addr(1), SolverConfig::default(), None).await.unwrap();
 
     println!("[legacy] Optimal prices: {:?}", prices);
     let instructions = solver.extract_arbitrage(&prices);

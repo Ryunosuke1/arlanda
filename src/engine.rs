@@ -149,7 +149,16 @@ impl<P: Provider> Engine<P> {
         self.enumerator.refresh_pools(&mut pools).await?;
 
         // 3. Initialize the Solver with the refreshed pools.
-        let solver = Solver::new(pools)?;
+        let mut solver = Solver::new(pools)?;
+
+        // Enable WGPU acceleration if we have a significant number of pools.
+        if solver.pools.len() > 100 {
+            if let Err(e) = solver.enable_acceleration().await {
+                tracing::warn!("failed to enable GPU acceleration: {}. Falling back to CPU.", e);
+            } else {
+                tracing::info!("GPU acceleration enabled via WGPU");
+            }
+        }
 
         tracing::info!("solver initialized with {} tokens", solver.tokens.len());
         for &token in solver.tokens.iter().take(5) {
@@ -175,7 +184,7 @@ impl<P: Provider> Engine<P> {
             }
         };
 
-        let prices = solver.newton_raphson(profit_token, config, initial_log_prices_opt.as_ref())?;
+        let prices = solver.newton_raphson(profit_token, config, initial_log_prices_opt.as_ref()).await?;
 
         // 5. Extract trade instructions.
         let instructions = solver.extract_arbitrage(&prices);
