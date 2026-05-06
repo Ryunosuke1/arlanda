@@ -25,7 +25,7 @@
 //! Alternatively, use a custom transport layer wrapper that implements round-robin
 //! or weighted endpoint selection for resilience.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
 use crate::errors::ArlandaError;
@@ -85,8 +85,14 @@ impl<P: Provider> Engine<P> {
 
         // 1. Discover pools from all registered discovery targets.
         for discovery in &self.discovery_targets {
-            let discovered = discovery.discover(provider).await?;
+            let discovered = discovery.discover(provider, _chain).await?;
             pools.extend(discovered);
+        }
+
+        tracing::info!("discovered pools: {}", pools.len());
+        for (i, pool) in pools.iter().take(5).enumerate() {
+            let meta = pool.metadata();
+            tracing::info!("  pool[{}]: id={:?}, token0={:?}, token1={:?}", i, meta.id, meta.token0, meta.token1);
         }
 
         if pools.is_empty() {
@@ -97,23 +103,69 @@ impl<P: Provider> Engine<P> {
             });
         }
 
+        // --- BFS to filter out disconnected pools ---
+        let mut adj_list: HashMap<Address, Vec<Address>> = HashMap::new();
+        for pool in &pools {
+            let meta = pool.metadata();
+            adj_list.entry(meta.token0).or_default().push(meta.token1);
+            adj_list.entry(meta.token1).or_default().push(meta.token0);
+        }
+
+        let mut reachable: HashSet<Address> = HashSet::new();
+        let mut queue: VecDeque<Address> = VecDeque::new();
+
+        reachable.insert(profit_token);
+        queue.push_back(profit_token);
+
+        while let Some(current) = queue.pop_front() {
+            if let Some(neighbors) = adj_list.get(&current) {
+                for &neighbor in neighbors {
+                    if !reachable.contains(&neighbor) {
+                        reachable.insert(neighbor);
+                        queue.push_back(neighbor);
+                    }
+                }
+            }
+        }
+
+        pools.retain(|pool| {
+            let meta = pool.metadata();
+            reachable.contains(&meta.token0) && reachable.contains(&meta.token1)
+        });
+
+        tracing::info!("pools after BFS filter: {}", pools.len());
+        tracing::info!("reachable tokens: {}", reachable.len());
+
+        if pools.is_empty() {
+            return Ok(RouteReport {
+                instructions: vec![],
+                profit_token,
+                estimated_net_profit: U256::ZERO,
+            });
+        }
+        // --------------------------------------------
+
         // 2. Refresh all pools to get the latest reserves/state.
         self.enumerator.refresh_pools(&mut pools).await?;
 
         // 3. Initialize the Solver with the refreshed pools.
         let solver = Solver::new(pools)?;
 
+        tracing::info!("solver initialized with {} tokens", solver.tokens.len());
+        for &token in solver.tokens.iter().take(5) {
+            tracing::info!("  token: {:?}", token);
+        }
+
         // 4. Fetch initial log-prices with on-chain fallback (V3 TWAP → Chainlink → zero-init)
         // and execute Newton-Raphson.
         let config = SolverConfig::default();
         
-        // Build a mapping of tokens to their Chainlink price feeds.
-        // In a real implementation, this would be dynamically configured based on network/tokens.
-        // For now, use an empty map to exercise the zero-init fallback.
-        let chainlink_feeds: HashMap<Address, Address> = HashMap::new();
+        // Use Chainlink Feed Registry (mainnet) for dynamic base/quote resolution.
+        let chainlink_registry = Solver::get_default_chainlink_feed_registry();
+        tracing::info!("using chainlink feed registry: {:?}", chainlink_registry);
 
         let initial_log_prices_opt = match solver
-            .fetch_initial_log_prices_with_fallback(provider, &chainlink_feeds, profit_token)
+            .fetch_initial_log_prices_with_fallback(provider, chainlink_registry, profit_token)
             .await
         {
             Ok(v) => Some(v),
@@ -127,6 +179,11 @@ impl<P: Provider> Engine<P> {
 
         // 5. Extract trade instructions.
         let instructions = solver.extract_arbitrage(&prices);
+
+        if instructions.is_empty() {
+            tracing::info!("no arbitrage instructions extracted for profit token {:?}", profit_token);
+            return Err(ArlandaError::NoArbitrageFound);
+        }
 
         // 6. Optionally simulate instructions (eth_call semantics) using local pool quotes.
         // This intentionally does not send transactions — it only simulates outcomes.

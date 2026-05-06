@@ -1,6 +1,7 @@
 use alloy::primitives::{Address, U256};
 use alloy::sol;
 use alloy::providers::Provider;
+use crate::engine::Chain;
 use crate::pool::{Pool, PoolMetadata, DexType, PoolType, QuoteResponse};
 use crate::errors::ArlandaError;
 
@@ -13,6 +14,7 @@ sol! {
 
 #[derive(Debug, Clone)]
 pub struct IdentityPool {
+    pub chain: Chain,
     pub id: Address,
     pub token0: Address,
     pub token1: Address,
@@ -22,15 +24,45 @@ pub struct IdentityPool {
 }
 
 impl IdentityPool {
-    pub fn new(id: Address, token0: Address, token1: Address, balance0: U256, balance1: U256) -> Self {
-        Self { id, token0, token1, balance0, balance1, stale: false }
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, balance0: U256, balance1: U256) -> Self {
+        Self { chain, id, token0, token1, balance0, balance1, stale: false }
     }
+
+    pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
+        if pools.is_empty() {
+            return Ok(())
+        }
+
+        let multicall = pools.iter().fold(provider.multicall().dynamic(), |multicall, pool| {
+            multicall
+                .add_dynamic(IERC20::new(pool.token0, provider).balanceOf(pool.id))
+                .add_dynamic(IERC20::new(pool.token1, provider).balanceOf(pool.id))
+        });
+
+        let balances = multicall.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+
+        for (pool, chunk) in pools.iter_mut().zip(balances.chunks_exact(2)) {
+            let pool = &mut **pool;
+            pool.balance0 = chunk[0];
+            pool.balance1 = chunk[1];
+            pool.stale = false;
+        }
+
+        Ok(())
+    }
+
     pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
-        let erc20_0 = IERC20::new(self.token0, provider);
-        let erc20_1 = IERC20::new(self.token1, provider);
-        let b0 = erc20_0.balanceOf(self.id).call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-        let b1 = erc20_1.balanceOf(self.id).call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-        self.balance0 = b0; self.balance1 = b1; self.stale = false; Ok(())
+        let (b0, b1) = provider
+            .multicall()
+            .add(IERC20::new(self.token0, provider).balanceOf(self.id))
+            .add(IERC20::new(self.token1, provider).balanceOf(self.id))
+            .aggregate()
+            .await
+            .map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+        self.balance0 = b0;
+        self.balance1 = b1;
+        self.stale = false;
+        Ok(())
     }
     pub async fn balance_of<P: Provider>(&self, provider: &P, token: Address) -> Result<U256, ArlandaError> {
         let erc20 = IERC20::new(token, provider);

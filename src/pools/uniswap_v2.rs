@@ -1,6 +1,7 @@
 use alloy::primitives::{Address, U256};
 use alloy::sol;
 use alloy::providers::Provider;
+use crate::engine::Chain;
 use crate::pool::{Pool, PoolMetadata, DexType, PoolType, QuoteResponse};
 use crate::errors::ArlandaError;
 
@@ -15,6 +16,7 @@ sol! {
 
 #[derive(Debug, Clone)]
 pub struct UniswapV2Pool {
+    pub chain: Chain,
     pub id: Address,
     pub token0: Address,
     pub token1: Address,
@@ -23,13 +25,43 @@ pub struct UniswapV2Pool {
     pub stale: bool,
 }
 
+const MULTICALL_BATCH_SIZE: usize = 128;
+
 impl UniswapV2Pool {
-    pub fn new(id: Address, token0: Address, token1: Address, reserve0: U256, reserve1: U256) -> Self {
-        Self { id, token0, token1, reserve0, reserve1, stale: false }
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, reserve0: U256, reserve1: U256) -> Self {
+        Self { chain, id, token0, token1, reserve0, reserve1, stale: false }
     }
+
+    pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
+        if pools.is_empty() {
+            return Ok(());
+        }
+
+        for batch in pools.chunks_mut(MULTICALL_BATCH_SIZE) {
+            let multicall = batch.iter().fold(provider.multicall().dynamic(), |multicall, pool| {
+                multicall.add_dynamic(IUniswapV2Pair::new(pool.id, provider).getReserves())
+            });
+
+            let reserves = multicall.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+
+            for (pool, res) in batch.iter_mut().zip(reserves) {
+                let pool = &mut **pool;
+                pool.reserve0 = U256::from(res.reserve0);
+                pool.reserve1 = U256::from(res.reserve1);
+                pool.stale = false;
+            }
+        }
+
+        Ok(())
+    }
+
     pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
-        let pair = IUniswapV2Pair::new(self.id, provider);
-        let res = pair.getReserves().call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+        let (res,) = provider
+            .multicall()
+            .add(IUniswapV2Pair::new(self.id, provider).getReserves())
+            .aggregate()
+            .await
+            .map_err(|e| ArlandaError::RpcError(e.to_string()))?;
         self.reserve0 = U256::from(res.reserve0);
         self.reserve1 = U256::from(res.reserve1);
         self.stale = false;
