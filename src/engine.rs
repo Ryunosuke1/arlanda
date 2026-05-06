@@ -242,33 +242,12 @@ impl<P: Provider> Engine<P> {
         // reconstructed estimate (no on-chain send). Fall back to the solver's
         // internal model if reconstruction produced no composite.
         if estimated_net_profit_u256.is_zero() {
+            let mut net_profit = 0.0;
             let output_vector = solver.compute_output(&prices)?;
-            
-            // Log normalized flows for debugging
-            for (i, &val) in output_vector.iter().enumerate() {
-                let token = solver.tokens[i];
-                // Simple decimal map for key tokens
-                let decimals = match token.to_string().to_lowercase().as_str() {
-                    t if t.contains("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48") => 6, // USDC
-                    t if t.contains("0xdac17f958d2ee523a2206206994597c13d831ec7") => 6, // USDT
-                    t if t.contains("0x2260fac5e5542a773aa44fbcfedf7c193bc2c599") => 8, // WBTC
-                    _ => 18,
-                };
-                let normalized = val / 10f64.powi(decimals);
-                if normalized.abs() > 0.01 {
-                    let price = prices.get(i).copied().unwrap_or(0.0);
-                    tracing::info!("Token Flow: {:?} -> {:.4} tokens (price: {:.6e} USD)", token, normalized, price);
-                }
-            }
-
             if let Some(&idx) = solver.token_to_idx.get(&profit_token) {
-                let raw_profit = output_vector[idx];
-                let decimals = if profit_token.to_string().to_lowercase().contains("0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48") { 6 } else { 18 };
-                let profit_f = raw_profit / 10f64.powi(decimals);
-                let profit_usd = profit_f * prices[idx];
-                tracing::info!("Total Estimated Profit: {:.6} tokens (~{:.2} USD)", profit_f, profit_usd);
-                estimated_net_profit_u256 = U256::from(raw_profit.max(0.0) as u128);
+                net_profit = output_vector[idx];
             }
+            estimated_net_profit_u256 = U256::from(net_profit.max(0.0) as u128);
         }
 
         Ok(RouteReport {
