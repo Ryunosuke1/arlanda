@@ -7,11 +7,9 @@ use crate::pool::AnyPool;
 use crate::pools::SkyPool;
 use super::PoolDiscovery;
 
-const RAY: u128 = 1_000_000_000_000_000_000_000_000_000u128;
+use crate::constants;
 
-const USDS: &str = "0xdc035d45d973E3EC169d22766439399F43e44331";
-const USDC: &str = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
-const SUSDS: &str = "0xa3931d71877C0E7a3148CB7Eb4463524FEc27fbD";
+const RAY: u128 = 1_000_000_000_000_000_000_000_000_000u128;
 
 
 pub struct SkyDiscovery {
@@ -22,12 +20,13 @@ pub struct SkyDiscovery {
 }
 
 impl SkyDiscovery {
-    pub fn new(subgraph_url: &str) -> Self {
+    pub fn new(subgraph_url: &str, chain: Chain) -> Self {
+        let config = constants::get_config(chain);
         Self {
             subgraph_url: subgraph_url.to_string(),
-            usds_address: USDS.parse().ok(),
-            usdc_address: USDC.parse().ok(),
-            susds_address: SUSDS.parse().ok(),
+            usds_address: config.usds,
+            usdc_address: Some(config.usdc),
+            susds_address: config.susds,
         }
     }
 
