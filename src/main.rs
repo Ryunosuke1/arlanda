@@ -80,8 +80,13 @@ async fn main() {
 
     match engine.find_best_route(chain, profit_token).await {
         Ok(report) => {
-            println!("Engine route found. instructions={} estimated_profit={}", report.instructions.len(), report.estimated_net_profit);
-            println!("Instructions: {:#?}", report.instructions);
+            println!("Engine route found. cycles={} estimated_profit={}", report.instructions.len(), report.estimated_net_profit);
+            for (i, cycle) in report.instructions.iter().enumerate() {
+                println!("Cycle {}: steps={}", i, cycle.len());
+                for step in cycle {
+                    println!("  - {:?} ({} -> {}) amount_in={} amount_out={}", step.pool_id, step.token_in, step.token_out, step.amount_in, step.amount_out);
+                }
+            }
         }
         Err(arlanda::ArlandaError::NoArbitrageFound) => {
             println!("No arbitrage route found for profit token {:?}", profit_token);

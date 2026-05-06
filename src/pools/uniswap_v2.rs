@@ -95,6 +95,9 @@ impl Pool for UniswapV2Pool {
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
         let r0 = crate::pool::u256_to_f64(self.reserve0);
         let r1 = crate::pool::u256_to_f64(self.reserve1);
+        if r0 > 1e30 || r1 > 1e30 {
+            tracing::warn!("Extreme reserves in pool {:?}: r0={:.2e}, r1={:.2e}", self.id, r0, r1);
+        }
         if r0 == 0.0 || r1 == 0.0 { return (0.0, 0.0); }
         let target = p0 / p1;
         let current = r1 / r0;
