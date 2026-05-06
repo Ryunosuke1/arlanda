@@ -39,6 +39,10 @@ use crate::discovery::AnyDiscovery;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chain {
     Ethereum,
+    Arbitrum,
+    Optimism,
+    Base,
+    Polygon,
 }
 
 /// Results of a successful route optimization.
@@ -149,7 +153,7 @@ impl<P: Provider> Engine<P> {
         self.enumerator.refresh_pools(&mut pools).await?;
 
         // 3. Initialize the Solver with the refreshed pools.
-        let mut solver = Solver::new(pools)?;
+        let mut solver = Solver::new(pools, _chain)?;
 
         // Enable WGPU acceleration if we have a significant number of pools.
         if solver.pools.len() > 100 {

@@ -14,6 +14,7 @@ use crate::pool::AnyPool;
 use crate::errors::ArlandaError;
 use crate::accelerator::wgpu_backend::WgpuAccelerator;
 use crate::accelerator::GpuPool;
+use crate::constants;
 
 // ABI for Chainlink Feed Registry
 sol! {
@@ -61,13 +62,13 @@ pub struct TradeInstruction {
     pub amount_in: U256,
     pub amount_out: U256,
 }
-
 pub struct Solver {
     pub pools: Vec<AnyPool>,
     pub tokens: Vec<Address>,
     pub token_to_idx: HashMap<Address, usize>,
     pub scales: Vec<f64>,
     pub accelerator: Option<WgpuAccelerator>,
+    pub chain: crate::engine::Chain,
 }
 
 #[derive(Debug, Clone)]
@@ -96,21 +97,15 @@ impl Default for SolverConfig {
 impl Solver {
     /// Get default Chainlink Feed Registry contract address for Ethereum mainnet.
     pub fn get_default_chainlink_feed_registry() -> Address {
-        // Chainlink Feed Registry (Ethereum mainnet)
-        "0x47Fb2585D2C56Fe188D0E6ec628a38b74fCeeeDf"
-            .parse()
-            .unwrap_or(Address::ZERO)
+        constants::CHAINLINK_FEED_REGISTRY
     }
 
     /// Get Chainlink USD quote denomination address used by Feed Registry.
     pub fn get_chainlink_usd_quote_address() -> Address {
-        // Denominations.USD in Chainlink Feed Registry
-        "0x0000000000000000000000000000000000000348"
-            .parse()
-            .unwrap_or(Address::ZERO)
+        constants::CHAINLINK_USD_QUOTE
     }
 
-    pub fn new(pools: Vec<AnyPool>) -> Result<Self, ArlandaError> {
+    pub fn new(pools: Vec<AnyPool>, chain: crate::engine::Chain) -> Result<Self, ArlandaError> {
         if pools.is_empty() {
             return Err(ArlandaError::SolverError("pool list cannot be empty".to_string()));
         }
@@ -147,6 +142,7 @@ impl Solver {
             token_to_idx,
             scales,
             accelerator: None,
+            chain,
         })
     }
 
@@ -369,9 +365,8 @@ impl Solver {
         let mut final_prices: HashMap<Address, f64> = HashMap::new();
 
         // Stage 1: Try V3 TWAP
-        let usdc_token: Address = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
-            .parse()
-            .unwrap_or(Address::ZERO);
+        let config = constants::get_config(self.chain);
+        let usdc_token = config.usdc;
         match self.fetch_twap_from_uniswap_v3(provider, usdc_token).await {
             Ok(v3_prices) => {
                 for (&token, price) in &v3_prices {
