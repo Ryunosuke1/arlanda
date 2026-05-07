@@ -208,13 +208,21 @@ impl Solver {
 
             let (delta0, delta1) = pool.compute_delta(p0, p1);
 
-            if delta0.abs() > 1e35 || delta1.abs() > 1e35 {
-                tracing::debug!("Pool produced extreme delta: id={:?}, d0={:.4e}, d1={:.4e}, p0={:.4e}, p1={:.4e}", 
-                    meta.id, delta0, delta1, p0, p1);
+            // Cap delta to reserves to prevent numerical explosion during Newton iterations
+            let (r0, r1) = pool.reserves();
+            let r0_f = crate::pool::u256_to_f64(r0);
+            let r1_f = crate::pool::u256_to_f64(r1);
+            
+            let d0_capped = delta0.max(-r0_f * 0.99).min(r0_f * 10.0);
+            let d1_capped = delta1.max(-r1_f * 0.99).min(r1_f * 10.0);
+
+            if delta0.abs() > r0_f * 2.0 || delta1.abs() > r1_f * 2.0 {
+                tracing::debug!("Pool produced extreme delta (capped): id={:?}, d0={:.4e}, d1={:.4e}, p0={:.4e}, p1={:.4e}", 
+                    meta.id, d0_capped, d1_capped, p0, p1);
             }
 
-            total_output[idx0] += delta0;
-            total_output[idx1] += delta1;
+            total_output[idx0] += d0_capped;
+            total_output[idx1] += d1_capped;
         }
 
         Ok(total_output)
@@ -829,6 +837,15 @@ impl Solver {
             let (delta0, delta1) = pool.compute_delta(p0, p1);
 
             if !delta0.is_finite() || !delta1.is_finite() || (delta0 <= 0.0 && delta1 <= 0.0) {
+                continue;
+            }
+
+            // Sanity check: if delta is larger than 90% of reserves, it's likely a numerical artifact from a non-converged solver
+            let (r0, r1) = pool.reserves();
+            let r0_f = crate::pool::u256_to_f64(r0);
+            let r1_f = crate::pool::u256_to_f64(r1);
+            
+            if delta0 > r0_f * 0.9 || delta1 > r1_f * 0.9 {
                 continue;
             }
 
