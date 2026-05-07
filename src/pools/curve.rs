@@ -281,3 +281,47 @@ impl Pool for CurvePool {
         (delta0, delta1)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Chain;
+    use alloy::primitives::address;
+
+    #[test]
+    fn test_curve_quote_swap() {
+        let t0 = crate::constants::USDC_ADDRESS;
+        let t1 = address!("dAC17F958D2ee523a2206206994597C13D831ec7"); // USDT
+        let pool = CurvePool::new(
+            Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
+            U256::from(1000) * U256::from(10u128.pow(18)),
+            U256::from(1000) * U256::from(10u128.pow(18)),
+            100, // amp
+            4 // 4 bps fee
+        );
+
+        let amount_in = U256::from(10u128.pow(18));
+        let res = pool.quote_swap(t0, t1, amount_in).unwrap();
+        println!("Curve amount_out: {}", res.amount_out);
+
+        // Stableswap should have very low slippage near 1:1
+        assert!(res.amount_out > U256::from(990) * U256::from(10u128.pow(15)));
+    }
+
+    #[test]
+    fn test_curve_compute_delta() {
+        let t0 = crate::constants::USDC_ADDRESS;
+        let t1 = address!("dAC17F958D2ee523a2206206994597C13D831ec7"); // USDT
+        let pool = CurvePool::new(
+            Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
+            U256::from(1000) * U256::from(10u128.pow(18)),
+            U256::from(1000) * U256::from(10u128.pow(18)),
+            100,
+            4
+        );
+
+        let (d0, d1) = pool.compute_delta(1.001, 1.0);
+        assert!(d0 < 0.0);
+        assert!(d1 > 0.0);
+    }
+}

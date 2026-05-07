@@ -115,3 +115,67 @@ impl Pool for UniswapV2Pool {
         } else { (0.0, 0.0) }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Chain;
+    use alloy::primitives::address;
+
+    #[test]
+    fn test_uniswap_v2_quote_swap() {
+        let t0 = crate::constants::WETH_ADDRESS;
+        let t1 = crate::constants::USDC_ADDRESS;
+        let pool = UniswapV2Pool::new(
+            Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
+            U256::from(1000) * U256::from(10u128.pow(18)),
+            U256::from(1000) * U256::from(10u128.pow(18))
+        );
+
+        // Swap 1 token (1e18)
+        let amount_in = U256::from(10u128.pow(18));
+        let res = pool.quote_swap(t0, t1, amount_in).unwrap();
+
+        // Output should be approx 0.997 / (1000 + 0.997) * 1000 = 0.996003...
+        assert!(res.amount_out > U256::from(990) * U256::from(10u128.pow(15)));
+        assert!(res.amount_out < amount_in);
+    }
+
+    #[test]
+    fn test_uniswap_v2_compute_delta() {
+        let t0 = crate::constants::WETH_ADDRESS;
+        let t1 = crate::constants::USDC_ADDRESS;
+        let pool = UniswapV2Pool::new(
+            Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
+            U256::from(1000) * U256::from(10u128.pow(18)),
+            U256::from(1000) * U256::from(10u128.pow(18))
+        );
+
+        // Current price ratio is 1.0. Target is 1.1 (token0 is 10% more valuable).
+        // We should buy token0 (provide token1).
+        let (d0, d1) = pool.compute_delta(1.1, 1.0);
+        assert!(d0 < 0.0); // token0 flow out
+        assert!(d1 > 0.0); // token1 flow in
+    }
+
+    #[test]
+    fn test_uniswap_v2_shitcoin() {
+        let t0 = crate::constants::WETH_ADDRESS;
+        let t1 = address!("6982508145454ce325ddbe47a25d4ec3d2311933"); // PEPE
+
+        // Very low liquidity shitcoin pool
+        let pool = UniswapV2Pool::new(
+            Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
+            U256::from(10) * U256::from(10u128.pow(18)), // 10 Token0
+            U256::from(1_000_000) * U256::from(10u128.pow(18)) // 1M Shitcoin
+        );
+
+        // Buying a lot of shitcoin should have massive price impact
+        let amount_in = U256::from(10u128.pow(18)); // 1 Token0
+        let res = pool.quote_swap(t0, t1, amount_in).unwrap();
+
+        // Ideal price is 100k per 1. With 10% pool size in, we expect less than 100k.
+        assert!(res.amount_out < U256::from(100_000) * U256::from(10u128.pow(18)));
+        assert!(res.amount_out > U256::from(80_000) * U256::from(10u128.pow(18)));
+    }
+}
