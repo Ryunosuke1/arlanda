@@ -130,8 +130,17 @@ impl Pool for UniswapV3Pool {
     fn is_stale(&self) -> bool { self.stale }
     fn reserves(&self) -> (U256, U256) {
         let sqrt_p = crate::pool::u256_to_f64(self.sqrt_price_x96) / (2.0f64.powi(96));
-        let x_virt = self.liquidity as f64 / sqrt_p;
-        let y_virt = self.liquidity as f64 * sqrt_p;
+        if sqrt_p == 0.0 { return (U256::ZERO, U256::ZERO); }
+        
+        // V3 reserves are concentrated. The "virtual" reserves x_virt = L / sqrt_p 
+        // and y_virt = L * sqrt_p represent the total liquidity available if the 
+        // price were to move from current to 0 or infinity. 
+        // While not perfectly accurate for V3's tick-based liquidity, it's the standard
+        // way to represent V3 liquidity in a V2-compatible solver.
+        // We keep this but ensure it doesn't overflow u128.
+        let x_virt = (self.liquidity as f64 / sqrt_p).min(u128::MAX as f64);
+        let y_virt = (self.liquidity as f64 * sqrt_p).min(u128::MAX as f64);
+        
         (U256::from(x_virt as u128), U256::from(y_virt as u128))
     }
 

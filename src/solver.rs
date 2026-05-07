@@ -213,8 +213,8 @@ impl Solver {
             let r0_f = crate::pool::u256_to_f64(r0);
             let r1_f = crate::pool::u256_to_f64(r1);
             
-            let d0_capped = delta0.max(-r0_f * 0.99).min(r0_f * 10.0);
-            let d1_capped = delta1.max(-r1_f * 0.99).min(r1_f * 10.0);
+            let d0_capped = delta0.max(-r0_f * 0.9).min(r0_f * 2.0);
+            let d1_capped = delta1.max(-r1_f * 0.9).min(r1_f * 2.0);
 
             if delta0.abs() > r0_f * 2.0 || delta1.abs() > r1_f * 2.0 {
                 tracing::debug!("Pool produced extreme delta (capped): id={:?}, d0={:.4e}, d1={:.4e}, p0={:.4e}, p1={:.4e}", 
