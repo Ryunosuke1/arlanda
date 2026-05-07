@@ -204,12 +204,14 @@ impl Pool for SkyPool {
         if !p0.is_finite() || !p1.is_finite() || p1 <= 0.0 { return (0.0, 0.0); }
         let current_rate = p0 / p1;
         
-        // Use a moderate virtual liquidity (e.g., 1,000 tokens) to model the fixed rate.
-        // 1,000,000 was too high and caused numerical instability in large networks.
-        let virtual_liquidity = 1_000.0 * 10.0f64.powi(self.token0_decimals as i32); 
+        // SkyPool is a fixed-rate bridge. Modeling it as an AMM with finite liquidity
+        // helps the solver converge, but it must be small enough to avoid unrealistic trades.
+        // We use a small virtual liquidity (e.g., 10 tokens) to ensure it stays near the target rate.
+        let virtual_liquidity = 10.0 * 10.0f64.powi(self.token0_decimals as i32); 
         
         let ratio = target_rate / current_rate;
-        let delta_x = virtual_liquidity * (ratio.sqrt() - 1.0);
+        // Use a linear approximation for small deviations to improve stability
+        let delta_x = virtual_liquidity * (ratio - 1.0);
         let delta_y = -delta_x * target_rate;
 
         if delta_x.abs() > 1e25 {

@@ -232,17 +232,11 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         }
 
         // 7. Calculate net profit for the bot's decision making. Prefer the simulated
-        // reconstructed estimate (no on-chain send). Fall back to the solver's
-        // internal model if reconstruction produced no composite.
-        if estimated_net_profit_u256.is_zero() {
-            let mut net_profit_val = 0.0;
-            let output_vector = solver.compute_output(&prices)?;
-            if let Some(&idx) = solver.token_to_idx.get(&profit_token) {
-                // Profit is negative net flow to the market (we receive tokens)
-                net_profit_val = -output_vector[idx];
-            }
-            tracing::info!("fallback estimated profit: {}", net_profit_val);
-            estimated_net_profit_u256 = U256::from(net_profit_val.max(0.0) as u128);
+        // reconstructed estimate (no on-chain send). 
+        // We REMOVE the fallback to solver's internal model because it can be highly unrealistic
+        // when the solver hasn't converged or when compute_delta and quote_swap diverge.
+        if final_reconstructed_cycles.is_empty() {
+            return Err(ArlandaError::NoArbitrageFound);
         }
 
         Ok(RouteReport {
