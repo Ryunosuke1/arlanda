@@ -870,7 +870,7 @@ mod tests {
     async fn test_oracle_prices() {
         let _ = tracing_subscriber::fmt::try_init();
         let rpc_url = "https://eth.drpc.org".to_string();
-        let provider = ProviderBuilder::new().on_http(rpc_url.parse().unwrap());
+        let provider = ProviderBuilder::new().connect_http(rpc_url.parse().unwrap());
         
         let weth = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
         let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
@@ -903,6 +903,117 @@ mod tests {
             println!("WETH Price (Chainlink): {:.2} USD", p);
             assert!(p > 1000.0 && p < 10000.0);
         }
+    }
+
+    #[tokio::test]
+    async fn test_solver_convergence_simple() {
+        use crate::pools::UniswapV2Pool;
+
+        let token_a = address!("0000000000000000000000000000000000000001");
+        let token_b = address!("0000000000000000000000000000000000000002");
+
+        // Pool 1: A/B, 1000 A : 1000 B
+        let p1 = AnyPool::UniswapV2(UniswapV2Pool::new(
+            Chain::Ethereum, address!("1001000000000000000000000000000000000001"),
+            token_a, token_b, 18, 18,
+            U256::from(1000) * U256::from(10u128.pow(18)),
+            U256::from(1000) * U256::from(10u128.pow(18))
+        ));
+
+        // Pool 2: A/B, 1000 A : 1100 B (Arbitrage opportunity!)
+        let p2 = AnyPool::UniswapV2(UniswapV2Pool::new(
+            Chain::Ethereum, address!("1001000000000000000000000000000000000002"),
+            token_a, token_b, 18, 18,
+            U256::from(1000) * U256::from(10u128.pow(18)),
+            U256::from(1100) * U256::from(10u128.pow(18))
+        ));
+
+        let mut solver = Solver::new(vec![p1, p2], Chain::Ethereum).unwrap();
+        let mut config = SolverConfig::default();
+        config.tolerance = 1e-8;
+
+        let prices = solver.newton_raphson(token_a, config, None).await.unwrap();
+        assert_eq!(prices.len(), 1); // 2 tokens - 1 target = 1 log-price
+
+        let final_full_prices = solver.get_full_prices(&prices, 0);
+        let output = solver.compute_output(&final_full_prices).unwrap();
+
+        // Residuals should be near zero relative to scales
+        let rel_res = output[1].abs() / solver.scales[1];
+        assert!(rel_res < 1e-7, "Relative residual too high: {}", rel_res);
+
+        let instructions = solver.extract_arbitrage(&final_full_prices);
+        assert!(!instructions.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_solver_extreme_prices() {
+        use crate::pools::UniswapV2Pool;
+
+        let token_a = address!("0000000000000000000000000000000000000001");
+        let token_b = address!("0000000000000000000000000000000000000002");
+
+        // Pool 1: A/B, 1 A : 1,000,000 B (Extreme price)
+        let p1 = AnyPool::UniswapV2(UniswapV2Pool::new(
+            Chain::Ethereum, address!("1001000000000000000000000000000000000001"),
+            token_a, token_b, 18, 18,
+            U256::from(100) * U256::from(10u128.pow(18)),
+            U256::from(100_000_000) * U256::from(10u128.pow(18))
+        ));
+
+        // Pool 2: A/B, 1 A : 1,100,000 B
+        let p2 = AnyPool::UniswapV2(UniswapV2Pool::new(
+            Chain::Ethereum, address!("1001000000000000000000000000000000000002"),
+            token_a, token_b, 18, 18,
+            U256::from(100) * U256::from(10u128.pow(18)),
+            U256::from(110_000_000) * U256::from(10u128.pow(18))
+        ));
+
+        let mut solver = Solver::new(vec![p1, p2], Chain::Ethereum).unwrap();
+        let mut config = SolverConfig::default();
+        config.max_iterations = 1000;
+
+        // Newton-Raphson works better when initial log-prices are closer.
+        // If 1 A = 1,000,000 B, then price of B in terms of A is 1e-6.
+        // ln(1e-6) is approx -13.8
+        let init_log_prices = DVector::from_vec(vec![-13.8]);
+
+        let prices = solver.newton_raphson(token_a, config, Some(&init_log_prices)).await.unwrap();
+        let final_full_prices = solver.get_full_prices(&prices, 0);
+        let output = solver.compute_output(&final_full_prices).unwrap();
+
+        let rel_res = output[1].abs() / solver.scales[1];
+        assert!(rel_res < 1e-7);
+    }
+
+    #[test]
+    fn test_extract_arbitrage() {
+        use crate::pools::UniswapV2Pool;
+
+        let token_a = address!("0000000000000000000000000000000000000001");
+        let token_b = address!("0000000000000000000000000000000000000002");
+
+        let p1 = AnyPool::UniswapV2(UniswapV2Pool::new(
+            Chain::Ethereum, address!("1001000000000000000000000000000000000001"),
+            token_a, token_b, 18, 18,
+            U256::from(1000) * U256::from(10u128.pow(18)),
+            U256::from(1000) * U256::from(10u128.pow(18))
+        ));
+
+        let solver = Solver::new(vec![p1], Chain::Ethereum).unwrap();
+
+        // If price of B is 0.9 A, then price of A is 1.0, B is 0.9.
+        // Pool is 1:1, so it's more profitable to sell B to the pool for A.
+        // We should send B to the pool and get A.
+        let prices = DVector::from_vec(vec![0.9f64.ln()]);
+        let full_prices = solver.get_full_prices(&prices, 0);
+
+        let instructions = solver.extract_arbitrage(&full_prices);
+        assert_eq!(instructions.len(), 1);
+        assert_eq!(instructions[0].token_in, token_b);
+        assert_eq!(instructions[0].token_out, token_a);
+        assert!(instructions[0].amount_in > U256::ZERO);
+        assert!(instructions[0].amount_out > U256::ZERO);
     }
 }
 

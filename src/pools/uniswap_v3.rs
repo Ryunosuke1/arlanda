@@ -117,3 +117,51 @@ impl Pool for UniswapV3Pool {
         (delta_x, delta_y)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Chain;
+    use alloy::primitives::address;
+
+    #[test]
+    fn test_uniswap_v3_quote_swap() {
+        let t0 = address!("0000000000000000000000000000000000000001");
+        let t1 = address!("0000000000000000000000000000000000000002");
+
+        // sqrtPriceX96 for 1:1 price is 2^96
+        let sqrt_p_96 = U256::from(1) << 96;
+
+        let pool = UniswapV3Pool::new(
+            Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
+            sqrt_p_96,
+            1000 * 10u128.pow(18), // 1000 units of liquidity
+            0,
+            3000
+        );
+
+        let amount_in = U256::from(10u128.pow(18));
+        let res = pool.quote_swap(t0, t1, amount_in).unwrap();
+        assert!(res.amount_out > U256::ZERO);
+        assert!(res.amount_out < amount_in);
+    }
+
+    #[test]
+    fn test_uniswap_v3_compute_delta() {
+        let t0 = address!("0000000000000000000000000000000000000001");
+        let t1 = address!("0000000000000000000000000000000000000002");
+        let sqrt_p_96 = U256::from(1) << 96;
+        let pool = UniswapV3Pool::new(
+            Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
+            sqrt_p_96,
+            1000 * 10u128.pow(18),
+            0,
+            3000
+        );
+
+        // Price ratio 1.1 (token0 more valuable)
+        let (d0, d1) = pool.compute_delta(1.1, 1.0);
+        assert!(d0 < 0.0);
+        assert!(d1 > 0.0);
+    }
+}

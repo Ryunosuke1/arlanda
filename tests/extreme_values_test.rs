@@ -55,7 +55,7 @@ async fn test_extreme_values_decomposition() {
     ));
 
     let pools = vec![p1, p2, p3];
-    let solver = Solver::new(pools.clone(), Chain::Ethereum).unwrap();
+    let mut solver = Solver::new(pools.clone(), Chain::Ethereum).unwrap();
 
     // Target token is A
     let config = SolverConfig::default();
