@@ -16,7 +16,7 @@ pub struct PoolEnumerator<P: Provider> {
     pub provider: P,
 }
 
-impl<P: Provider> PoolEnumerator<P> {
+impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
     /// Create a new PoolEnumerator with the given provider.
     ///
     /// For endpoint failover support, construct the provider using `ProviderBuilder`
@@ -56,9 +56,10 @@ impl<P: Provider> PoolEnumerator<P> {
         }
 
         if !uniswap_v3.is_empty() {
-            for pool in uniswap_v3 {
-                pool.refresh(&self.provider).await?;
-            }
+            let mut batch = uniswap_v3;
+            timeout(Duration::from_secs(30), crate::pools::UniswapV3Pool::refresh_many(&self.provider, batch.as_mut_slice()))
+                .await
+                .map_err(|_| ArlandaError::RpcError("RPC timeout during UniswapV3 pool refresh".to_string()))??;
         }
 
         if !curve.is_empty() {

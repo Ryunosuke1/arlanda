@@ -57,12 +57,12 @@ pub struct RouteReport {
 }
 
 /// The main execution engine that orchestrates the discovery and optimization flow.
-pub struct Engine<P: Provider> {
+pub struct Engine<P: Provider + Clone + 'static> {
     pub enumerator: PoolEnumerator<P>,
     pub discovery_targets: Vec<AnyDiscovery>,
 }
 
-impl<P: Provider> Engine<P> {
+impl<P: Provider + Clone + 'static> Engine<P> {
     /// Create a new Engine with the provided JSON-RPC provider.
     pub fn new(provider: P) -> Self {
         Self {

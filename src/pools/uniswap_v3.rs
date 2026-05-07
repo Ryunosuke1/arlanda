@@ -1,5 +1,6 @@
 use alloy::primitives::{Address, U256};
 use alloy::sol;
+use alloy::sol_types::SolCall;
 use alloy::providers::Provider;
 use crate::engine::Chain;
 use crate::pool::{Pool, PoolMetadata, DexType, PoolType, QuoteResponse};
@@ -33,6 +34,41 @@ pub struct UniswapV3Pool {
 impl UniswapV3Pool {
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, sqrt_price_x96: U256, liquidity: u128, tick: i32, fee_bps: u32) -> Self {
         Self { chain, id, token0, token1, token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_bps, stale: false }
+    }
+
+    pub async fn refresh_many<P: Provider + Clone + 'static>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
+        if pools.is_empty() {
+            return Ok(());
+        }
+
+        use futures::stream::{StreamExt, FuturesUnordered};
+
+        let mut futures = FuturesUnordered::new();
+        for pool in pools.iter_mut() {
+            let provider = provider.clone();
+            let pool_id = pool.id;
+            futures.push(async move {
+                let p = IUniswapV3Pool::new(pool_id, provider);
+                let slot0_res = p.slot0().call().await;
+                let liq_res = p.liquidity().call().await;
+                (slot0_res, liq_res)
+            });
+        }
+
+        let mut idx = 0;
+        while let Some((slot0_res, liq_res)) = futures.next().await {
+            let slot0 = slot0_res.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+            let liq = liq_res.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+            
+            let pool = &mut *pools[idx];
+            pool.sqrt_price_x96 = U256::from(slot0.sqrtPriceX96);
+            pool.tick = slot0.tick.as_i32();
+            pool.liquidity = liq;
+            pool.stale = false;
+            idx += 1;
+        }
+
+        Ok(())
     }
 
     pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
