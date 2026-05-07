@@ -220,6 +220,7 @@ impl Pool for CurvePool {
     }
 
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
+        if !p0.is_finite() || !p1.is_finite() || p1 <= 0.0 { return (0.0, 0.0); }
         // Normalize reserves to 18 decimals
         let r0 = crate::pool::u256_to_f64(self.reserve0) * 10.0f64.powi(18 - self.token0_decimals as i32);
         let r1 = crate::pool::u256_to_f64(self.reserve1) * 10.0f64.powi(18 - self.token1_decimals as i32);
@@ -230,6 +231,7 @@ impl Pool for CurvePool {
 
         // Target price ratio (adjusted for decimals)
         let target_ratio = (p0 / p1) * 10.0f64.powi(self.token1_decimals as i32 - self.token0_decimals as i32);
+        if !target_ratio.is_finite() || target_ratio <= 0.0 { return (0.0, 0.0); }
 
         // For stableswap, we seek a reserve configuration that minimizes slippage
         // while moving toward the target price ratio.
