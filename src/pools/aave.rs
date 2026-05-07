@@ -138,10 +138,12 @@ impl Pool for AavePool {
     }
 
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
+        if !p0.is_finite() || !p1.is_finite() || p1 <= 0.0 { return (0.0, 0.0); }
         let r0 = crate::pool::u256_to_f64(self.reserve0);
         let r1 = crate::pool::u256_to_f64(self.reserve1);
         if r0 == 0.0 || r1 == 0.0 { return (0.0, 0.0); }
         let target = (p0 / p1) * 10.0f64.powi(self.token1_decimals as i32 - self.token0_decimals as i32);
+        if !target.is_finite() || target <= 0.0 { return (0.0, 0.0); }
         let current = r1 / r0;
         let gamma = 1.0 - (self.fee_bps as f64 / 10000.0);
         if target < gamma * current {
