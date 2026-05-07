@@ -1,4 +1,4 @@
-use arlanda::{Chain, Engine, SkyDiscovery, UniswapV2Discovery, constants};
+use arlanda::{Chain, Engine, SkyDiscovery, UniswapV2Discovery, UniswapV3Discovery, constants};
 use arlanda::discovery::AnyDiscovery;
 use arlanda::solver::{Solver, SolverConfig};
 use arlanda::pools::UniswapV2Pool;
@@ -21,7 +21,7 @@ async fn legacy_solver_demo() {
     let p3 = arlanda::pool::AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(12), addr(1), addr(2), 18, 18, U256::from(1000000u64), U256::from(1050000u64)));
     let p4 = arlanda::pool::AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(13), addr(1), addr(2), 18, 18, U256::from(1000000u64), U256::from(1080000u64)));
 
-    let solver = Solver::new(vec![p1, p2, p3, p4], Chain::Ethereum).unwrap();
+    let mut solver = Solver::new(vec![p1, p2, p3, p4], Chain::Ethereum).unwrap();
     let prices = solver.newton_raphson(addr(1), SolverConfig::default(), None).await.unwrap();
 
     println!("[legacy] Optimal prices: {:?}", prices);
@@ -66,6 +66,12 @@ async fn main() {
             .map(|id| constants::build_subgraph_url(id, "REDACTED"))
             .unwrap_or_else(|| constants::UNISWAP_V2_SUBGRAPH_URL.to_string())
     });
+
+    let v3_subgraph_url = std::env::var("V3_SUBGRAPH_URL").unwrap_or_else(|_| {
+        config.uniswap_v3_subgraph_id
+            .map(|id| constants::build_subgraph_url(id, "REDACTED"))
+            .unwrap_or_else(|| constants::UNISWAP_V3_SUBGRAPH_URL.to_string())
+    });
     
     let weth_address = config.weth;
     
@@ -76,7 +82,8 @@ async fn main() {
 
     let mut engine = Engine::new(provider);
     engine.add_discovery(AnyDiscovery::UniswapV2(UniswapV2Discovery::new(&subgraph_url)));
-    engine.add_discovery(AnyDiscovery::Sky(SkyDiscovery::new(chain)));
+    engine.add_discovery(AnyDiscovery::UniswapV3(UniswapV3Discovery::new(&v3_subgraph_url)));
+    engine.add_discovery(AnyDiscovery::Sky(arlanda::SkyDiscovery::new(chain)));
 
     match engine.find_best_route(chain, profit_token).await {
         Ok(report) => {

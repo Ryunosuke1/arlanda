@@ -61,7 +61,7 @@ impl PoolDiscovery for UniswapV2Discovery {
 
         loop {
             let query = format!(r#"{{
-                pairs(first: {}, skip: {}, orderBy: reserveUSD, orderDirection: desc, where: {{ reserveUSD_gt: 100000 }}) {{
+                pairs(first: {}, skip: {}, orderBy: reserveUSD, orderDirection: desc, where: {{ reserveUSD_gt: 1000000 }}) {{
                     id
                     token0 {{ id decimals }}
                     token1 {{ id decimals }}

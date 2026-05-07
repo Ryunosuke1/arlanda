@@ -22,6 +22,7 @@ wgpu = "22.1.0"
 bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.3"
 once_cell = "1"
+rayon = "1.10"
 
 [dev-dependencies]
 tokio-test = "0.4"
