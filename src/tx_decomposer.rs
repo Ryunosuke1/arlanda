@@ -214,24 +214,32 @@ pub fn find_cycles_from_instructions(instructions: &[TradeInstruction], max_len:
         adj: &std::collections::HashMap<Address, Vec<(Address, Address)>>,
         path: &mut Vec<(Address, Address, Address)>,
         cycles: &mut Vec<Vec<TradeInstruction>>,
+        seen_cycles: &mut std::collections::HashSet<Vec<(Address, Address, Address)>>,
         max_len: usize,
     ) {
-        if path.len() > max_len { return; }
+        if path.len() > max_len || cycles.len() > 1000 { return; }
         if let Some(edges) = adj.get(&current) {
             for (pool_id, next) in edges {
                 // avoid immediate back-edge duplicates
                 if path.iter().any(|(_, pid, _)| pid == pool_id) { continue; }
                 path.push((current, *pool_id, *next));
                 if *next == start {
-                    // build TradeInstruction cycle (amounts set to zero)
-                    let cycle = path.iter().map(|(t_in, pid, t_out)| TradeInstruction {
-                        pool_id: *pid,
-                        token_in: *t_in,
-                        token_out: *t_out,
-                        amount_in: U256::ZERO,
-                        amount_out: U256::ZERO,
-                    }).collect();
-                    cycles.push(cycle);
+                    // Normalize cycle to avoid permutations using the full edge identity
+                    let mut edge_path = path.clone();
+                    let min_idx = edge_path.iter().enumerate().min_by_key(|&(_, e)| e).unwrap().0;
+                    edge_path.rotate_left(min_idx);
+
+                    if seen_cycles.insert(edge_path) {
+                        // build TradeInstruction cycle (amounts set to zero)
+                        let cycle = path.iter().map(|(t_in, pid, t_out)| TradeInstruction {
+                            pool_id: *pid,
+                            token_in: *t_in,
+                            token_out: *t_out,
+                            amount_in: U256::ZERO,
+                            amount_out: U256::ZERO,
+                        }).collect();
+                        cycles.push(cycle);
+                    }
                     path.pop();
                     continue;
                 }
@@ -240,16 +248,17 @@ pub fn find_cycles_from_instructions(instructions: &[TradeInstruction], max_len:
                     path.pop();
                     continue;
                 }
-                dfs(start, *next, adj, path, cycles, max_len);
+                dfs(start, *next, adj, path, cycles, seen_cycles, max_len);
                 path.pop();
             }
         }
     }
 
+    let mut seen_cycles = std::collections::HashSet::new();
     let keys: Vec<Address> = adj.keys().cloned().collect();
     for start in keys {
         let mut path: Vec<(Address, Address, Address)> = Vec::new();
-        dfs(start, start, &adj, &mut path, &mut cycles, max_len);
+        dfs(start, start, &adj, &mut path, &mut cycles, &mut seen_cycles, max_len);
     }
 
     cycles
@@ -388,27 +397,53 @@ pub fn reconstruct_instruction_nnls(
     pools: &[AnyPool],
     max_iters: usize,
 ) -> Result<Vec<Vec<TradeInstruction>>, ArlandaError> {
-    if cycles.is_empty() { return Ok(vec![]); }
+    if cycles.is_empty() {
+        tracing::debug!("reconstruct_instruction_nnls: cycles is empty");
+        return Ok(vec![]);
+    }
 
     // build multiplier vector c_j = out_per_unit_input for cycle j
     let mut c: Vec<f64> = Vec::with_capacity(cycles.len());
+    let mut rotated_cycles: Vec<Vec<TradeInstruction>> = Vec::with_capacity(cycles.len());
+    let mut valid_cycles = 0;
+
     for cycle in cycles {
-        // choose a probe proportional to instruction size to avoid rounding-to-zero
+        // Find if this cycle contains instruction.token_in and rotate it to start there
+        let mut rotated = cycle.clone();
+        let maybe_idx = cycle.iter().position(|leg| leg.token_in == instruction.token_in);
+
+        if let Some(idx) = maybe_idx {
+            rotated.rotate_left(idx);
+        }
+        // If not found, we still keep it and probe it (it might still be useful via NNLS if it's a closed cycle)
+
+        // Choose a probe that is large enough to avoid being eaten by fees/dust,
+        // but small enough to avoid extreme slippage in low-liquidity pools.
+        // We use min(1% of amount_in, 10^15) as a heuristic.
         let probe_units = if instruction.amount_in > U256::from(100u64) {
-            // use 1% of available input as probe, minimum 1
             let p = instruction.amount_in / U256::from(100u64);
-            if p.is_zero() { U256::from(1u64) } else { p }
+            let limit = U256::from(1_000_000_000_000_000u128); // 10^15
+            if p > limit { limit } else if p.is_zero() { U256::from(1u64) } else { p }
         } else {
             U256::from(1u64)
         };
-        match simulate_cycle_amount(probe_units, cycle, pools) {
+
+        match simulate_cycle_amount(probe_units, &rotated, pools) {
             Ok((out, _)) if out > U256::ZERO => {
                 let mult = crate::pool::u256_to_f64(out) / crate::pool::u256_to_f64(probe_units);
                 c.push(mult);
+                valid_cycles += 1;
             }
-            _ => { c.push(0.0); }
+            Ok(_) => { c.push(0.0); }
+            Err(e) => {
+                tracing::debug!("Cycle simulation failed during probe: {}", e);
+                c.push(0.0);
+            }
         }
+        rotated_cycles.push(rotated);
     }
+
+    tracing::debug!("NNLS: valid_cycles={}/{}", valid_cycles, cycles.len());
 
     let b = crate::pool::u256_to_f64(instruction.amount_out);
     let s = crate::pool::u256_to_f64(instruction.amount_in);
@@ -447,15 +482,27 @@ pub fn reconstruct_instruction_nnls(
     let mut result_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
     for (j, &xj) in x.iter().enumerate() {
         if xj <= 1e-6 { continue; } // ignore tiny allocations
-        let input_u = if xj.is_finite() && xj >= 1.0 {
-            U256::from(xj as u128)
+
+        let input_u = if xj.is_finite() {
+            if xj >= (u128::MAX as f64) {
+                U256::from(u128::MAX)
+            } else if xj >= 1.0 {
+                U256::from(xj as u128)
+            } else {
+                U256::from(1u64)
+            }
         } else {
-            U256::from(1u64)
+            continue;
         };
+
         // simulate to get exact chained amounts
-        let (out, legs) = simulate_cycle_amount(input_u, &cycles[j], pools)?;
-        if out > U256::ZERO {
-            result_cycles.push(legs);
+        match simulate_cycle_amount(input_u, &rotated_cycles[j], pools) {
+            Ok((out, legs)) if out > U256::ZERO => {
+                result_cycles.push(legs);
+            }
+            _ => {
+                tracing::debug!("NNLS: skipping cycle {} due to zero output in simulation", j);
+            }
         }
     }
 
