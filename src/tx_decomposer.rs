@@ -577,7 +577,7 @@ pub fn reconstruct_instruction_nnls(
     for (j, &xj) in x.iter().enumerate() {
         if xj <= 1e-6 { continue; } // ignore tiny allocations
 
-        let input_u = if xj.is_finite() {
+        let input_u = if xj.is_finite() && xj > 0.0 {
             if xj >= (u128::MAX as f64) {
                 U256::from(u128::MAX)
             } else if xj >= 1.0 {
