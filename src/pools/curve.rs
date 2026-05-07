@@ -290,8 +290,8 @@ mod tests {
 
     #[test]
     fn test_curve_quote_swap() {
-        let t0 = address!("0000000000000000000000000000000000000001");
-        let t1 = address!("0000000000000000000000000000000000000002");
+        let t0 = crate::constants::USDC_ADDRESS;
+        let t1 = address!("dAC17F958D2ee523a2206206994597C13D831ec7"); // USDT
         let pool = CurvePool::new(
             Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
             U256::from(1000) * U256::from(10u128.pow(18)),
@@ -310,8 +310,8 @@ mod tests {
 
     #[test]
     fn test_curve_compute_delta() {
-        let t0 = address!("0000000000000000000000000000000000000001");
-        let t1 = address!("0000000000000000000000000000000000000002");
+        let t0 = crate::constants::USDC_ADDRESS;
+        let t1 = address!("dAC17F958D2ee523a2206206994597C13D831ec7"); // USDT
         let pool = CurvePool::new(
             Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
             U256::from(1000) * U256::from(10u128.pow(18)),

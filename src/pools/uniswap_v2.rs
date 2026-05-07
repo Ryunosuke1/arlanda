@@ -124,8 +124,8 @@ mod tests {
 
     #[test]
     fn test_uniswap_v2_quote_swap() {
-        let t0 = address!("0000000000000000000000000000000000000001");
-        let t1 = address!("0000000000000000000000000000000000000002");
+        let t0 = crate::constants::WETH_ADDRESS;
+        let t1 = crate::constants::USDC_ADDRESS;
         let pool = UniswapV2Pool::new(
             Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
             U256::from(1000) * U256::from(10u128.pow(18)),
@@ -143,8 +143,8 @@ mod tests {
 
     #[test]
     fn test_uniswap_v2_compute_delta() {
-        let t0 = address!("0000000000000000000000000000000000000001");
-        let t1 = address!("0000000000000000000000000000000000000002");
+        let t0 = crate::constants::WETH_ADDRESS;
+        let t1 = crate::constants::USDC_ADDRESS;
         let pool = UniswapV2Pool::new(
             Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
             U256::from(1000) * U256::from(10u128.pow(18)),
@@ -160,8 +160,8 @@ mod tests {
 
     #[test]
     fn test_uniswap_v2_shitcoin() {
-        let t0 = address!("0000000000000000000000000000000000000001"); // Normal
-        let t1 = address!("0000000000000000000000000000000000000002"); // Shitcoin
+        let t0 = crate::constants::WETH_ADDRESS;
+        let t1 = address!("6982508145454ce325ddbe47a25d4ec3d2311933"); // PEPE
 
         // Very low liquidity shitcoin pool
         let pool = UniswapV2Pool::new(

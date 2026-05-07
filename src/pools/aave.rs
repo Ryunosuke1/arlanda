@@ -168,8 +168,8 @@ mod tests {
 
     #[test]
     fn test_aave_quote_swap() {
-        let t0 = address!("0000000000000000000000000000000000000001");
-        let t1 = address!("0000000000000000000000000000000000000002");
+        let t0 = crate::constants::WETH_ADDRESS;
+        let t1 = crate::constants::USDC_ADDRESS;
         let pool = AavePool::new(
             Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
             U256::from(1000) * U256::from(10u128.pow(18)),
