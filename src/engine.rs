@@ -155,7 +155,7 @@ impl<P: Provider> Engine<P> {
         // 3. Initialize the Solver with the refreshed pools.
         let mut solver = Solver::new(pools, _chain)?;
 
-        // Enable WGPU acceleration if we have a significant number of pools.
+        /* Enable WGPU acceleration if we have a significant number of pools.
         if solver.pools.len() > 100 {
             if let Err(e) = solver.enable_acceleration().await {
                 tracing::warn!("failed to enable GPU acceleration: {}. Falling back to CPU.", e);
@@ -163,6 +163,7 @@ impl<P: Provider> Engine<P> {
                 tracing::info!("GPU acceleration enabled via WGPU");
             }
         }
+        */
 
         tracing::info!("solver initialized with {} tokens", solver.tokens.len());
         for &token in solver.tokens.iter().take(5) {
@@ -171,7 +172,8 @@ impl<P: Provider> Engine<P> {
 
         // 4. Fetch initial log-prices with on-chain fallback (V3 TWAP → Chainlink → zero-init)
         // and execute Newton-Raphson.
-        let config = SolverConfig::default();
+        let mut config = SolverConfig::default();
+        config.tolerance = 1e-10; // Tighten tolerance significantly for unitless residuals
         
         // Use Chainlink Feed Registry (mainnet) for dynamic base/quote resolution.
         let chainlink_registry = Solver::get_default_chainlink_feed_registry();
@@ -207,47 +209,26 @@ impl<P: Provider> Engine<P> {
         // 6b. Reconstruct each instruction as a non-negative combination of cycles
         // and simulate the composed (reconstructed) set to obtain an on-simulator
         // estimate of net profit without broadcasting transactions.
-        let cycles = tx_decomposer::find_cycles_from_instructions(&instructions, 16);
-        tracing::info!("found {} possible cycles from instructions", cycles.len());
+        // 6b. Decompose the aggregate flow into atomic cycles using the peeling method.
+        let reconstructed_cycles = tx_decomposer::decompose_flow(&instructions);
+        tracing::info!("decomposed flow into {} atomic cycles", reconstructed_cycles.len());
 
-        let mut reconstructed_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
-        for (i, instr) in instructions.iter().enumerate() {
-            match tx_decomposer::reconstruct_instruction_nnls(instr, &cycles, &solver.pools, 500) {
-                Ok(mut legs_list) => {
-                    if !legs_list.is_empty() {
-                        tracing::debug!("reconstructed instruction {} into {} cycles", i, legs_list.len());
-                        reconstructed_cycles.append(&mut legs_list);
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("failed to reconstruct instruction {}: {}", i, e);
+        let mut final_reconstructed_cycles = Vec::new();
+        let mut estimated_net_profit_u256 = U256::ZERO;
+
+        for cycle in reconstructed_cycles {
+            // Re-simulate each cycle to get exact chained amounts (accounting for slippage/fees)
+            if let Ok((final_out, simulated_legs)) = tx_decomposer::simulate_cycle_amount(cycle[0].amount_in, &cycle, &solver.pools) {
+                if final_out > cycle[0].amount_in {
+                    let profit = final_out - cycle[0].amount_in;
+                    estimated_net_profit_u256 = estimated_net_profit_u256.saturating_add(profit);
+                    final_reconstructed_cycles.push(simulated_legs);
                 }
             }
         }
 
-        let reconstructed_flat: Vec<TradeInstruction> = reconstructed_cycles.iter().flatten().cloned().collect();
-
-        let mut estimated_net_profit_u256 = U256::ZERO;
-        if !reconstructed_flat.is_empty() {
-            let recon_results = tx_decomposer::simulate_calls(provider, &reconstructed_flat, &solver.pools).await?;
-            // sum net change in `profit_token` across reconstructed legs
-            let mut total_out = U256::ZERO;
-            let mut total_in = U256::ZERO;
-            for (leg, res) in reconstructed_flat.iter().zip(recon_results.iter()) {
-                if leg.token_out == profit_token {
-                    if res.success {
-                        if let Some(aout) = res.amount_out { 
-                            total_out = total_out.saturating_add(aout); 
-                        }
-                    }
-                }
-                if leg.token_in == profit_token {
-                    total_in = total_in.saturating_add(leg.amount_in);
-                }
-            }
-            if total_out > total_in {
-                estimated_net_profit_u256 = total_out - total_in;
-            }
+        if !final_reconstructed_cycles.is_empty() {
+            tracing::info!("estimated profit from simulated cycles: {}", estimated_net_profit_u256);
         }
 
         // 7. Calculate net profit for the bot's decision making. Prefer the simulated
@@ -265,7 +246,7 @@ impl<P: Provider> Engine<P> {
         }
 
         Ok(RouteReport {
-            instructions: reconstructed_cycles,
+            instructions: final_reconstructed_cycles,
             profit_token,
             estimated_net_profit: estimated_net_profit_u256,
         })

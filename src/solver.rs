@@ -13,6 +13,8 @@ use crate::errors::ArlandaError;
 use crate::accelerator::wgpu_backend::WgpuAccelerator;
 use crate::accelerator::GpuPool;
 use crate::constants;
+use rayon::prelude::*;
+use alloy::sol_types::SolCall;
 
 // ABI for Chainlink Feed Registry
 sol! {
@@ -29,7 +31,7 @@ sol! {
     }
 }
 
-// ABI for Uniswap V3 Pool
+// ABI for Uniswap V3 Pool and Factory
 sol! {
     #[sol(rpc)]
     interface IUniswapV3Pool {
@@ -37,18 +39,13 @@ sol! {
             external
             view
             returns (int56[] memory tickCumulatives, uint160[] memory secondsPerLiquidityCumulativeX128s);
-        function slot0()
-            external
-            view
-            returns (
-                uint160 sqrtPriceX96,
-                int24 tick,
-                uint16 observationIndex,
-                uint16 observationCardinality,
-                uint16 observationCardinalityNext,
-                uint8 feeProtocol,
-                bool unlocked
-            );
+        function token0() external view returns (address);
+        function token1() external view returns (address);
+    }
+
+    #[sol(rpc)]
+    interface IUniswapV3Factory {
+        function getPool(address tokenA, address tokenB, uint24 fee) external view returns (address);
     }
 }
 
@@ -103,8 +100,8 @@ impl Default for SolverConfig {
     fn default() -> Self {
         Self {
             max_iterations: 500,
-            tolerance: 1e-3,
-            learning_rate: 0.8,
+            tolerance: 1e-10,
+            learning_rate: 0.5, // More conservative default
         }
     }
 }
@@ -137,19 +134,19 @@ impl Solver {
 
         let token_to_idx: HashMap<Address, usize> = tokens.iter().enumerate().map(|(i, &t)| (t, i)).collect();
 
-        let mut scales = vec![1.0; tokens.len()];
+        let mut scales = vec![0.0; tokens.len()];
         for pool in &pools {
             let meta = pool.metadata();
             let idx0 = token_to_idx[&meta.token0];
             let idx1 = token_to_idx[&meta.token1];
 
             let (r0, r1) = pool.reserves();
-            
-            let r0_f64 = crate::pool::u256_to_f64(r0);
-            let r1_f64 = crate::pool::u256_to_f64(r1);
-
-            scales[idx0] += r0_f64;
-            scales[idx1] += r1_f64;
+            scales[idx0] += crate::pool::u256_to_f64(r0);
+            scales[idx1] += crate::pool::u256_to_f64(r1);
+        }
+        
+        for s in scales.iter_mut() {
+            if *s < 1.0 { *s = 1.0; }
         }
 
         Ok(Self {
@@ -211,6 +208,11 @@ impl Solver {
 
             let (delta0, delta1) = pool.compute_delta(p0, p1);
 
+            if delta0.abs() > 1e25 || delta1.abs() > 1e25 {
+                tracing::warn!("Pool produced extreme delta: id={:?}, d0={:.4e}, d1={:.4e}, p0={:.4e}, p1={:.4e}", 
+                    meta.id, delta0, delta1, p0, p1);
+            }
+
             total_output[idx0] += delta0;
             total_output[idx1] += delta1;
         }
@@ -244,17 +246,20 @@ impl Solver {
             return Ok(results);
         }
 
-        // CPU Fallback: sequential using sync compute_output
-        let mut results = Vec::with_capacity(price_vectors.len());
-        for pv in price_vectors {
-            let output = self.compute_output(pv)?;
-            let mut residuals = Vec::with_capacity(self.tokens.len() - 1);
-            for i in 0..self.tokens.len() {
-                if i == target_token_idx { continue; }
-                residuals.push(output[i] / self.scales[i]);
-            }
-            results.push(DVector::from_vec(residuals));
-        }
+        // CPU Parallel Fallback: Use Rayon for parallelizing across price vectors
+        let results: Vec<DVector<f64>> = price_vectors
+            .par_iter()
+            .map(|pv| {
+                let output = self.compute_output(pv).unwrap_or_else(|_| DVector::zeros(self.tokens.len()));
+                let mut residuals = Vec::with_capacity(self.tokens.len() - 1);
+                for i in 0..self.tokens.len() {
+                    if i == target_token_idx { continue; }
+                    residuals.push(output[i] / self.scales[i]);
+                }
+                DVector::from_vec(residuals)
+            })
+            .collect();
+
         Ok(results)
     }
 
@@ -272,7 +277,7 @@ impl Solver {
         let mut h_values = Vec::with_capacity(n);
 
         for j in 0..n {
-            let h = 1e-6 * (1.0 + log_prices[j].abs());
+            let h = 1e-4 * (1.0 + log_prices[j].abs()); // Increased h for better sensitivity
             h_values.push(h);
 
             let mut lp_plus = log_prices.clone();
@@ -299,7 +304,7 @@ impl Solver {
         }
 
         for i in 0..n {
-            jacobian[(i, i)] += 1e-7; // Regularization
+            jacobian[(i, i)] += 1e-3; // Increased regularization for large networks
         }
 
         Ok(jacobian)
@@ -328,27 +333,90 @@ impl Solver {
     /// If a token cannot be queried, it is skipped (per-token error handling).
     async fn fetch_twap_from_uniswap_v3<P: Provider>(
         &self,
-        _provider: &P,
+        provider: &P,
         usdc_token: Address,
     ) -> Result<HashMap<Address, f64>, ArlandaError> {
         let mut prices: HashMap<Address, f64> = HashMap::new();
-
-        // Example USDC price: 1.0 (by definition)
         prices.insert(usdc_token, 1.0);
 
-        // For each token, attempt to find a USDC pair and query observe()
+        let factory_address: Address = "0x1F98431c8aD98523631AE4a59f267346ea31F984".parse().unwrap();
+        let multicall_address: Address = "0xcA11bde05977b3631167028862bE2a173976CA11".parse().unwrap();
+        let multicall = IMulticall3::new(multicall_address, provider);
+
+        // Stage 1: Find pool addresses (Token-USDC) using multiple fee tiers
+        let mut get_pool_calls = Vec::new();
+        let mut tokens_to_query = Vec::new();
+        let tiers = vec![500u32, 3000u32, 10000u32];
+
         for &token in &self.tokens {
-            if token == usdc_token {
-                continue;
+            if token == usdc_token { continue; }
+            for &fee in &tiers {
+                tokens_to_query.push((token, fee));
+                get_pool_calls.push(IMulticall3::Call3 {
+                    target: factory_address,
+                    allowFailure: true,
+                    callData: IUniswapV3Factory::getPoolCall { tokenA: token, tokenB: usdc_token, fee: fee.try_into().unwrap() }.abi_encode().into(),
+                });
+            }
+        }
+
+        if get_pool_calls.is_empty() { return Ok(prices); }
+
+        let pool_results = multicall.aggregate3(get_pool_calls).call().await
+            .map_err(|e| ArlandaError::RpcError(format!("V3 Factory Multicall failed: {}", e)))?;
+
+        // Stage 2: Call observe([1800, 0]) on found pools
+        let mut observe_calls = Vec::new();
+        let mut pool_info = Vec::new();
+
+        for (i, res) in pool_results.iter().enumerate() {
+            if !res.success || res.returnData.len() < 32 { continue; }
+            let pool_addr = Address::from_slice(&res.returnData[12..32]);
+            if pool_addr.is_zero() { continue; }
+
+            let (token, _fee) = tokens_to_query[i];
+            // We need to know token decimals to normalize the price later
+            // For now, we'll try to find decimals in our pool list or use 18 as default
+            let mut decimals = 18u8;
+            for pool in &self.pools {
+                let meta = pool.metadata();
+                if meta.token0 == token { decimals = meta.token0_decimals; break; }
+                if meta.token1 == token { decimals = meta.token1_decimals; break; }
             }
 
-            // In a real implementation, we would:
-            // 1. Query factory to find USDC-token pool
-            // 2. Call pool.observe([1800, 0]) to get 30-min and current ticks
-            // 3. Compute TWAP from tick deltas
-            // For now, return a zero price that will be caught by Chainlink fallback
-            // This ensures we gracefully skip unpaired tokens.
-            let _ = token; // suppress unused warning
+            pool_info.push((token, token < usdc_token, decimals));
+            observe_calls.push(IMulticall3::Call3 {
+                target: pool_addr,
+                allowFailure: true,
+                callData: IUniswapV3Pool::observeCall { secondsAgos: vec![1800, 0] }.abi_encode().into(),
+            });
+        }
+
+        if observe_calls.is_empty() { return Ok(prices); }
+
+        let twap_results = multicall.aggregate3(observe_calls).call().await
+            .map_err(|e| ArlandaError::RpcError(format!("V3 Observe Multicall failed: {}", e)))?;
+
+        for (i, res) in twap_results.iter().enumerate() {
+            if !res.success { continue; }
+            if let Ok(obs) = IUniswapV3Pool::observeCall::abi_decode_returns(&res.returnData) {
+                let tick_0 = i128::try_from(obs.tickCumulatives[0]).unwrap_or(0);
+                let tick_1 = i128::try_from(obs.tickCumulatives[1]).unwrap_or(0);
+                let tick_diff = (tick_1 - tick_0) / 1800;
+                let price_0_to_1 = 1.0001_f64.powi(tick_diff as i32);
+                
+                let (token, is_token0, decimals) = pool_info[i];
+                let mut price = if is_token0 { price_0_to_1 } else { 1.0 / price_0_to_1 };
+                
+                // Normalize for decimals: human_price = raw_price * 10^(token_decimals - usdc_decimals)
+                // where usdc_decimals = 6.
+                let usdc_decimals = 6i32;
+                price *= 10.0f64.powi(decimals as i32 - usdc_decimals);
+
+                if price.is_finite() && price > 0.0 {
+                    prices.insert(token, price);
+                }
+            }
         }
 
         Ok(prices)
@@ -430,7 +498,7 @@ impl Solver {
     /// This method is per-token resilient: if one token fails at stage N,
     /// it tries stage N+1 for that token only. Other tokens proceed independently.
     pub async fn fetch_initial_log_prices_with_fallback<P: Provider>(
-        &self,
+        &mut self,
         provider: &P,
         chainlink_registry: Address,
         target_token: Address,
@@ -448,10 +516,12 @@ impl Solver {
                     }
                 }
             }
-            Err(_) => {
-                // V3 unavailable or query failed; proceed to stage 2
+            Err(e) => {
+                tracing::warn!("V3 TWAP fetch failed: {:?}", e);
             }
         }
+        
+        tracing::info!("Target token {:?} price after V3 TWAP: {:?}", target_token, final_prices.get(&target_token));
 
         // Stage 2: For any token still missing, try Chainlink
         let tokens_to_fetch: Vec<Address> = self
@@ -479,47 +549,155 @@ impl Solver {
                         }
                     }
                 }
-                Err(_) => {
-                    // Chainlink also unavailable; proceed to stage 3
+                Err(e) => {
+                    tracing::warn!("Chainlink fetch failed: {:?}", e);
+                }
+            }
+        }
+        
+        tracing::info!("Target token {:?} price after Chainlink: {:?}", target_token, final_prices.get(&target_token));
+
+        // Final sanity check for target token price
+        if final_prices.get(&target_token).copied().unwrap_or(0.0) <= 0.0 {
+            let weth = constants::get_config(self.chain).weth;
+            if target_token == weth {
+                tracing::warn!("WETH price not found or 0.0! Using fallback 2500.0 USD");
+                final_prices.insert(weth, 2500.0);
+            } else if target_token == usdc_token {
+                final_prices.insert(usdc_token, 1.0);
+            } else {
+                tracing::error!("CRITICAL: Target token {:?} price still 0.0 after all stages!", target_token);
+                final_prices.insert(target_token, 1.0); // Extreme fallback
+            }
+        }
+
+        // Stage 3: Uniswap V2 Spot Price Fallback
+        // If a token still lacks a price, look for the largest V2 pool in our discovery set
+        let usdc_token = constants::get_config(self.chain).usdc;
+        for &token in &self.tokens {
+            if final_prices.contains_key(&token) || token == usdc_token {
+                continue;
+            }
+
+            let mut best_v2_pool = None;
+            let mut max_reserve = alloy::primitives::U256::ZERO;
+
+            for pool in &self.pools {
+                let meta = pool.metadata();
+                if meta.dex_type == crate::pool::DexType::UniswapV2 && (meta.token0 == token || meta.token1 == token) {
+                    let other = if meta.token0 == token { meta.token1 } else { meta.token0 };
+                    if let Some(&other_price) = final_prices.get(&other) {
+                        let (r0, r1) = pool.reserves();
+                        let reserve = if meta.token0 == token { r0 } else { r1 };
+                        if reserve > max_reserve {
+                            max_reserve = reserve;
+                            best_v2_pool = Some((pool, other_price));
+                        }
+                    }
+                }
+            }
+
+            if let Some((pool, other_price)) = best_v2_pool {
+                let (r0, r1) = pool.reserves();
+                let meta = pool.metadata();
+                let r_token = if meta.token0 == token { crate::pool::u256_to_f64(r0) } else { crate::pool::u256_to_f64(r1) };
+                let r_other = if meta.token0 == token { crate::pool::u256_to_f64(r1) } else { crate::pool::u256_to_f64(r0) };
+                
+                if r_token > 0.0 {
+                    let spot_price_relative = r_other / r_token;
+                    let price_usd = spot_price_relative * other_price;
+                    tracing::info!("V2 Spot fallback for {:?}: {:.4e} USD (via {:?})", token, price_usd, meta.id);
+                    final_prices.insert(token, price_usd);
                 }
             }
         }
 
-        // Stage 3: For any token still missing, use zero initialization
-        for &token in &self.tokens {
-            final_prices.entry(token).or_insert(0.0001); // Small non-zero to avoid log(0)
+        // Stage 4: Exclude tokens that don't have a price and remove their associated pools
+        let unpriced_tokens: std::collections::HashSet<Address> = self.tokens.iter()
+            .filter(|&&t| !final_prices.contains_key(&t))
+            .copied()
+            .collect();
+        
+        if !unpriced_tokens.is_empty() {
+            tracing::info!("Excluding {} tokens without oracle prices", unpriced_tokens.len());
+            for t in &unpriced_tokens {
+                tracing::debug!("  Excluded token: {:?}", t);
+            }
+            
+            // Filter pools: keep only pools where both tokens have prices
+            let original_pool_count = self.pools.len();
+            self.pools.retain(|pool| {
+                let meta = pool.metadata();
+                !unpriced_tokens.contains(&meta.token0) && !unpriced_tokens.contains(&meta.token1)
+            });
+            tracing::info!("Filtered pools: {} -> {}", original_pool_count, self.pools.len());
+            
+            // Re-collect remaining tokens and re-calculate scales
+            let mut remaining_tokens: std::collections::HashSet<Address> = std::collections::HashSet::new();
+            for pool in &self.pools {
+                let meta = pool.metadata();
+                remaining_tokens.insert(meta.token0);
+                remaining_tokens.insert(meta.token1);
+            }
+            
+            let mut new_tokens: Vec<Address> = remaining_tokens.into_iter().collect();
+            new_tokens.sort(); // Consistent ordering
+            self.tokens = new_tokens;
+            
+            // Re-calculate token_to_idx for the new token set
+            self.token_to_idx = self.tokens.iter().enumerate().map(|(i, &t)| (t, i)).collect();
+            
+            // Re-calculate scales for the new token set
+            self.scales = vec![1e-6; self.tokens.len()];
+            let token_to_idx_local = &self.token_to_idx;
+            for pool in &self.pools {
+                let (r0, r1) = pool.reserves();
+                let meta = pool.metadata();
+                if let Some(&idx0) = token_to_idx_local.get(&meta.token0) {
+                    self.scales[idx0] = self.scales[idx0].max(crate::pool::u256_to_f64(r0));
+                }
+                if let Some(&idx1) = token_to_idx_local.get(&meta.token1) {
+                    self.scales[idx1] = self.scales[idx1].max(crate::pool::u256_to_f64(r1));
+                }
+            }
         }
 
         // Convert to log-price vector (relative to target token)
-        let target_price = final_prices
-            .get(&target_token)
-            .copied()
-            .unwrap_or(1.0);
-
-        let eps = 1e-12_f64;
-        let mut log_vec: Vec<f64> = Vec::with_capacity(self.tokens.len() - 1);
+        let target_price_usd = final_prices.get(&target_token).copied().unwrap_or(1.0);
+        tracing::info!("Normalizing initial prices relative to target token {:?} (price: {:.4} USD)", target_token, target_price_usd);
+        
+        let mut log_prices_vec = Vec::with_capacity(self.tokens.len() - 1);
+        if self.tokens.len() < 2 {
+            return Ok(DVector::zeros(0));
+        }
 
         for &token in &self.tokens {
             if token == target_token {
                 continue;
             }
 
-            let raw = *final_prices.get(&token).unwrap_or(&eps);
-            let p = raw.max(eps);
-            let v = (p / target_price).ln();
-            // Clip to avoid extreme values
-            let v = v.max(-50.0).min(50.0);
-            log_vec.push(v);
+            // price_relative = price_usd / target_price_usd
+            let price_usd = final_prices.get(&token).copied().unwrap_or(1e-12);
+            let price_rel = (price_usd / target_price_usd).max(1e-12);
+            let v = price_rel.ln().max(-50.0).min(50.0);
+            log_prices_vec.push(v);
         }
 
-        Ok(DVector::from_vec(log_vec))
+        let initial_log_vec = DVector::from_vec(log_prices_vec);
+        tracing::info!("Initial log-prices calculated. First 5: {:?}", initial_log_vec.iter().take(5).collect::<Vec<_>>());
+        Ok(initial_log_vec)
     }
 
     /// Solve for arbitrage-free prices using Newton-Raphson.
     ///
     /// The `learning_rate` (damping factor) is used to improve stability on levered curves.
     /// A value of 0.5 is a conservative default as suggested in Section 4.2.
-    pub async fn newton_raphson(&self, target_token: Address, config: SolverConfig, initial_log_prices: Option<&DVector<f64>>) -> Result<DVector<f64>, ArlandaError> {
+    pub async fn newton_raphson(
+        &mut self,
+        target_token: Address,
+        config: SolverConfig,
+        initial_log_prices: Option<&DVector<f64>>,
+    ) -> Result<DVector<f64>, ArlandaError> {
         let target_idx = *self.token_to_idx.get(&target_token).ok_or_else(|| ArlandaError::Internal("target token not found".to_string()))?;
         let n = self.tokens.len() - 1;
         if n == 0 {
@@ -537,21 +715,83 @@ impl Solver {
         let mut converged = false;
         let mut full_prices = self.get_full_prices(&log_prices, target_idx);
 
-        for iter in 0..config.max_iterations {
-            full_prices = self.get_full_prices(&log_prices, target_idx);
-            let residuals = self.compute_residuals(&full_prices, target_idx).await?;
-            let norm = residuals.norm();
-            tracing::info!("Newton iteration {}: residual norm = {:.6e}", iter, norm);
+        let mut current_residuals = self.compute_residuals(&full_prices, target_idx).await?;
+        let mut current_norm = current_residuals.norm();
 
-            if norm < config.tolerance {
-                converged = true;
-                break;
+        for iter in 0..config.max_iterations {
+            tracing::info!("Newton iteration {}: residual norm = {:.6e}", iter, current_norm);
+
+            // Diagnostic: Log top 5 residuals to identify problematic tokens
+            let mut res_pairs: Vec<(usize, f64)> = current_residuals.iter().enumerate()
+                .map(|(i, &v)| (i, v.abs()))
+                .collect();
+            res_pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            
+            for (i, val) in res_pairs.iter().take(5) {
+                let actual_idx = if *i < target_idx { *i } else { *i + 1 };
+                let token = self.tokens[actual_idx];
+                let scale = self.scales[actual_idx];
+                let price = full_prices[actual_idx];
+                // Output raw residual as well for debugging
+                let raw_res = val * scale;
+                tracing::info!("    - token: {:?}, rel_res: {:.4e}, raw_res: {:.4e}, scale: {:.4e}, price: {:.4e}", token, val, raw_res, scale, price);
+            }
+
+            // Convergence check using RMS of weighted residuals
+            let rms_norm = (current_norm * current_norm / (self.tokens.len() - 1) as f64).sqrt();
+            if rms_norm < config.tolerance {
+                tracing::info!("Solver converged in {} iterations (RMS norm: {:.4e})", iter, rms_norm);
+                return Ok(log_prices);
             }
 
             let jacobian = self.compute_jacobian(&log_prices, target_idx).await?;
-            let step = jacobian.lu().solve(&residuals).ok_or_else(|| ArlandaError::SolverError("singular jacobian".to_string()))?;
+            let mut step = jacobian.lu().solve(&current_residuals).ok_or_else(|| ArlandaError::SolverError("singular jacobian".to_string()))?;
+            let step_norm = step.norm();
 
-            log_prices -= step * config.learning_rate;
+            // Step Clipping: Limit the maximum change in log-price to prevent exponential explosion
+            const MAX_STEP_SIZE: f64 = 2.0; // ~7.4x max price change per step
+            let max_delta = step.iter().map(|v| v.abs()).fold(0.0, f64::max);
+            if max_delta > MAX_STEP_SIZE {
+                let scale = MAX_STEP_SIZE / max_delta;
+                step *= scale;
+                tracing::info!("Step clipped (original_norm={:.2e}, max_delta={:.2}, scale={:.4})", step_norm, max_delta, scale);
+            } else {
+                tracing::info!("Newton step norm: {:.2e}", step_norm);
+            }
+
+            // Backtracking Line Search (Adaptive Learning Rate)
+            let mut lr = config.learning_rate;
+            let mut accepted = false;
+            
+            for backtrack in 0..8 {
+                let trial_log_prices = &log_prices - &step * lr;
+                let trial_full_prices = self.get_full_prices(&trial_log_prices, target_idx);
+                let trial_residuals = self.compute_residuals(&trial_full_prices, target_idx).await?;
+                let trial_norm = trial_residuals.norm();
+
+                if trial_norm < current_norm && trial_norm.is_finite() {
+                    tracing::info!("  Step accepted at backtrack {}: norm {:.4e} -> {:.4e} (lr: {:.4})", 
+                        backtrack, current_norm, trial_norm, lr);
+                    
+                    // Clamp log_prices to prevent explosion
+                    log_prices = trial_log_prices.map(|v| v.max(-30.0).min(30.0));
+                    full_prices = self.get_full_prices(&log_prices, target_idx);
+                    current_residuals = trial_residuals;
+                    current_norm = trial_norm;
+                    accepted = true;
+                    break;
+                }
+                tracing::debug!("  Backtrack {} rejected: trial_norm {:.4e}, lr {:.4}", backtrack, trial_norm, lr);
+                lr *= 0.5;
+            }
+
+            if !accepted {
+                tracing::warn!("  No improving step found at iteration {}. Attempting tiny fallback step.", iter);
+                log_prices -= &step * 0.01;
+                full_prices = self.get_full_prices(&log_prices, target_idx);
+                current_residuals = self.compute_residuals(&full_prices, target_idx).await?;
+                current_norm = current_residuals.norm();
+            }
         }
 
         if converged {
@@ -592,20 +832,22 @@ impl Solver {
                 continue;
             }
 
-            // Safe clamping and casting
+            // Ignore tiny deltas that are likely numerical noise or dust
+            let dust_threshold = 1000.0; // 1000 wei or similar small unit
+
             let to_u128 = |v: f64| -> u128 {
                 if v <= 0.0 { 0 }
                 else if v >= u128::MAX as f64 { u128::MAX }
                 else { v as u128 }
             };
 
-            if delta0 > 1.0 && delta1 < -1.0 {
+            if delta0 > dust_threshold && delta1 < -dust_threshold {
                 instructions.push(TradeInstruction {
                     pool_id: meta.id, token_in: meta.token0, token_out: meta.token1,
                     amount_in: U256::from(to_u128(delta0)),
                     amount_out: U256::from(to_u128(-delta1)),
                 });
-            } else if delta1 > 1.0 && delta0 < -1.0 {
+            } else if delta1 > dust_threshold && delta0 < -dust_threshold {
                 instructions.push(TradeInstruction {
                     pool_id: meta.id, token_in: meta.token1, token_out: meta.token0,
                     amount_in: U256::from(to_u128(delta1)),
@@ -616,3 +858,51 @@ impl Solver {
         instructions
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::providers::ProviderBuilder;
+    use crate::engine::Chain;
+    use alloy::primitives::address;
+
+    #[tokio::test]
+    async fn test_oracle_prices() {
+        let _ = tracing_subscriber::fmt::try_init();
+        let rpc_url = "https://eth.drpc.org".to_string();
+        let provider = ProviderBuilder::new().on_http(rpc_url.parse().unwrap());
+        
+        let weth = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+        let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        
+        let solver = Solver {
+            pools: vec![],
+            tokens: vec![weth, usdc],
+            token_to_idx: vec![(weth, 0), (usdc, 1)].into_iter().collect(),
+            scales: vec![1.0; 2],
+            accelerator: None,
+            chain: Chain::Ethereum,
+        };
+
+        println!("Testing V3 TWAP...");
+        let v3_prices = solver.fetch_twap_from_uniswap_v3(&provider, usdc).await.unwrap();
+        println!("V3 Prices: {:?}", v3_prices);
+        
+        if let Some(&p) = v3_prices.get(&weth) {
+            println!("WETH Price (V3): {:.2} USD", p);
+            assert!(p > 1000.0 && p < 10000.0);
+        }
+
+        println!("Testing Fallback Registry...");
+        let registry = Solver::get_default_chainlink_feed_registry();
+        let usd_quote = Solver::get_chainlink_usd_quote_address();
+        let cl_prices = solver.fetch_price_from_chainlink_registry(&provider, registry, usd_quote, &[weth]).await.unwrap();
+        println!("Chainlink Prices: {:?}", cl_prices);
+        
+        if let Some(&p) = cl_prices.get(&weth) {
+            println!("WETH Price (Chainlink): {:.2} USD", p);
+            assert!(p > 1000.0 && p < 10000.0);
+        }
+    }
+}
+

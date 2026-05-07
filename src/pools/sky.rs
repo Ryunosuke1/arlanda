@@ -193,27 +193,30 @@ impl Pool for SkyPool {
     }
 
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
-        // For 1:1 or fixed rate pools, we can use a very high liquidity AMM-like delta or just a simple linear model.
-        // If p0/p1 != target_rate, we want to swap.
         let target_rate = if let Some(rate) = self.rate {
             // sUSDS/USDS. rate is assets per share in RAY.
-            // p_share / p_asset should be rate / 1e27
             crate::pool::u256_to_f64(rate) / (RAY as f64)
         } else {
             // USDS/USDC. 1:1 in terms of "human" units.
-            // p0/p1 should be 10^(token1_dec - token0_dec)
             10.0f64.powi(self.token1_decimals as i32 - self.token0_decimals as i32)
         };
 
+        if !p0.is_finite() || !p1.is_finite() || p1 <= 0.0 { return (0.0, 0.0); }
         let current_rate = p0 / p1;
-        if current_rate > target_rate {
-            // p0 is too expensive. Sell p0, buy p1.
-            (-1000.0, 1000.0 * target_rate)
-        } else if current_rate < target_rate {
-            // p1 is too expensive. Sell p1, buy p0.
-            (1000.0, -1000.0 / target_rate)
-        } else {
-            (0.0, 0.0)
+        
+        // Use a moderate virtual liquidity (e.g., 1,000 tokens) to model the fixed rate.
+        // 1,000,000 was too high and caused numerical instability in large networks.
+        let virtual_liquidity = 1_000.0 * 10.0f64.powi(self.token0_decimals as i32); 
+        
+        let ratio = target_rate / current_rate;
+        let delta_x = virtual_liquidity * (ratio.sqrt() - 1.0);
+        let delta_y = -delta_x * target_rate;
+
+        if delta_x.abs() > 1e25 {
+            tracing::warn!("SkyPool extreme delta: id={:?}, p0={:.4e}, p1={:.4e}, target={:.4e}, dx={:.4e}, dy={:.4e}", 
+                self.id, p0, p1, target_rate, delta_x, delta_y);
         }
+
+        (delta_x, delta_y)
     }
 }
