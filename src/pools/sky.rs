@@ -229,8 +229,8 @@ mod tests {
 
     #[test]
     fn test_sky_usds_usdc_quote() {
-        let usds = address!("0000000000000000000000000000000000000001");
-        let usdc = address!("0000000000000000000000000000000000000002");
+        let usds = crate::constants::USDS_ADDRESS;
+        let usdc = crate::constants::USDC_ADDRESS;
         let pool = SkyPool::usds_usdc_pair(Chain::Ethereum, usds, usdc, 18, 6);
 
         // 1 USDS (18 dec) -> USDC (6 dec)
@@ -246,8 +246,8 @@ mod tests {
 
     #[test]
     fn test_sky_susds_usds_quote() {
-        let susds = address!("0000000000000000000000000000000000000003");
-        let usds = address!("0000000000000000000000000000000000000001");
+        let susds = crate::constants::SUSDS_ADDRESS;
+        let usds = crate::constants::USDS_ADDRESS;
 
         // Rate: 1.1 USDS per sUSDS
         let rate = U256::from(11) * U256::from(RAY) / U256::from(10);

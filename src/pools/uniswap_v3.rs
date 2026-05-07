@@ -126,8 +126,8 @@ mod tests {
 
     #[test]
     fn test_uniswap_v3_quote_swap() {
-        let t0 = address!("0000000000000000000000000000000000000001");
-        let t1 = address!("0000000000000000000000000000000000000002");
+        let t0 = crate::constants::WETH_ADDRESS;
+        let t1 = crate::constants::USDC_ADDRESS;
 
         // sqrtPriceX96 for 1:1 price is 2^96
         let sqrt_p_96 = U256::from(1) << 96;
@@ -148,8 +148,8 @@ mod tests {
 
     #[test]
     fn test_uniswap_v3_compute_delta() {
-        let t0 = address!("0000000000000000000000000000000000000001");
-        let t1 = address!("0000000000000000000000000000000000000002");
+        let t0 = crate::constants::WETH_ADDRESS;
+        let t1 = crate::constants::USDC_ADDRESS;
         let sqrt_p_96 = U256::from(1) << 96;
         let pool = UniswapV3Pool::new(
             Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,

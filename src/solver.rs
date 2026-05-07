@@ -310,7 +310,7 @@ impl Solver {
         Ok(jacobian)
     }
 
-    fn get_full_prices(&self, log_prices: &DVector<f64>, target_token_idx: usize) -> DVector<f64> {
+    pub fn get_full_prices(&self, log_prices: &DVector<f64>, target_token_idx: usize) -> DVector<f64> {
         let mut full_prices = DVector::zeros(self.tokens.len());
         let mut k = 0;
         for i in 0..self.tokens.len() {
@@ -741,7 +741,8 @@ impl Solver {
             let rms_norm = (current_norm * current_norm / (self.tokens.len() - 1) as f64).sqrt();
             if rms_norm < config.tolerance {
                 tracing::info!("Solver converged in {} iterations (RMS norm: {:.4e})", iter, rms_norm);
-                return Ok(log_prices);
+                converged = true;
+                break;
             }
 
             let jacobian = self.compute_jacobian(&log_prices, target_idx).await?;
@@ -795,7 +796,7 @@ impl Solver {
         }
 
         if converged {
-            Ok(full_prices)
+            Ok(log_prices)
         } else {
             Err(ArlandaError::SolverError("did not converge after max iterations".to_string()))
         }
@@ -869,11 +870,11 @@ mod tests {
     #[tokio::test]
     async fn test_oracle_prices() {
         let _ = tracing_subscriber::fmt::try_init();
-        let rpc_url = "https://eth.drpc.org".to_string();
+        let rpc_url = crate::constants::DEFAULT_RPC_ENDPOINTS[0].to_string();
         let provider = ProviderBuilder::new().connect_http(rpc_url.parse().unwrap());
         
-        let weth = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
-        let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let weth = crate::constants::WETH_ADDRESS;
+        let usdc = crate::constants::USDC_ADDRESS;
         
         let solver = Solver {
             pools: vec![],

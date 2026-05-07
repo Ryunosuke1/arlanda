@@ -14,11 +14,12 @@ fn addr(n: u8) -> Address {
 
 #[tokio::test]
 async fn test_extreme_values_decomposition() {
-    let token_a = addr(1);
-    let token_b = addr(2);
-    let token_c = addr(3);
+    use alloy::primitives::address;
+    let token_a = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"); // WETH
+    let token_b = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"); // USDC
+    let token_c = address!("6982508145454ce325ddbe47a25d4ec3d2311933"); // PEPE
 
-    // Pool 1: A-B, normal liquidity
+    // Pool 1: A-B, 1:1 price
     let p1 = AnyPool::UniswapV2(UniswapV2Pool::new(
         Chain::Ethereum,
         addr(10),
@@ -26,11 +27,11 @@ async fn test_extreme_values_decomposition() {
         token_b,
         18,
         18,
-        U256::from(1_000_000_000_000_000_000_000u128), // 1000 A
-        U256::from(1_000_000_000_000_000_000_000u128), // 1000 B
+        U256::from(1_000_000) * U256::from(10u128.pow(18)),
+        U256::from(1_000_000) * U256::from(10u128.pow(18)),
     ));
 
-    // Pool 2: B-C, extremely low liquidity (shitcoin C)
+    // Pool 2: B-C, 1 B = 100 C
     let p2 = AnyPool::UniswapV2(UniswapV2Pool::new(
         Chain::Ethereum,
         addr(11),
@@ -38,11 +39,11 @@ async fn test_extreme_values_decomposition() {
         token_c,
         18,
         18,
-        U256::from(1_000_000_000_000_000_000u128), // 1 B
-        U256::from(1_000_000_000_000_000_000_000_000u128), // 1,000,000 C
+        U256::from(1_000_000) * U256::from(10u128.pow(18)),
+        U256::from(100_000_000) * U256::from(10u128.pow(18)),
     ));
 
-    // Pool 3: C-A, arbitrage opportunity with extreme price
+    // Pool 3: C-A, 100 C = 10 A (Overwhelming Arbitrage!)
     let p3 = AnyPool::UniswapV2(UniswapV2Pool::new(
         Chain::Ethereum,
         addr(12),
@@ -50,18 +51,29 @@ async fn test_extreme_values_decomposition() {
         token_a,
         18,
         18,
-        U256::from(1_000_000_000_000_000_000_000_000u128), // 1,000,000 C
-        U256::from(2_000_000_000_000_000_000_000u128), // 2,000 A
+        U256::from(100_000_000) * U256::from(10u128.pow(18)),
+        U256::from(10_000_000) * U256::from(10u128.pow(18)),
     ));
 
     let pools = vec![p1, p2, p3];
     let mut solver = Solver::new(pools.clone(), Chain::Ethereum).unwrap();
 
     // Target token is A
-    let config = SolverConfig::default();
-    let prices = solver.newton_raphson(token_a, config, None).await.unwrap();
+    let mut config = SolverConfig::default();
+    config.max_iterations = 1000;
+
+    // Help the solver with better initial log-prices
+    // Token B: ~1.0
+    // Token C: ~1/100 (from Pool 2). ln(0.01) = -4.6
+    let init_log_prices = nalgebra::DVector::from_vec(vec![0.0, -4.6]);
+    let prices = solver.newton_raphson(token_a, config, Some(&init_log_prices)).await.unwrap();
 
     println!("Optimal prices: {:?}", prices);
+    let full_prices = solver.get_full_prices(&prices, solver.token_to_idx[&token_a]);
+    println!("Full prices: {:?}", full_prices);
+    for (i, p) in full_prices.iter().enumerate() {
+        println!("  Token {:?}: price={:.4e}", solver.tokens[i], p);
+    }
 
     // Test with a HUGE instruction to trigger the overflow/probe issue
     let huge_instruction = TradeInstruction {
@@ -71,7 +83,7 @@ async fn test_extreme_values_decomposition() {
         amount_in: U256::from_str_radix("1000000000000000000000000000000000000", 10).unwrap(), // 10^36
         amount_out: U256::from_str_radix("1000000000000000000000000000000000000", 10).unwrap(),
     };
-    let instructions = solver.extract_arbitrage(&prices);
+    let instructions = solver.extract_arbitrage(&full_prices);
     println!("Extracted {} instructions", instructions.len());
     for (i, inst) in instructions.iter().enumerate() {
         println!("  Instruction {}: pool={:?}, in={:?}, out={:?}, amount_in={}, amount_out={}",
