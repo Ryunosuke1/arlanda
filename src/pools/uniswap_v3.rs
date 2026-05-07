@@ -130,34 +130,48 @@ impl Pool for UniswapV3Pool {
     fn is_stale(&self) -> bool { self.stale }
     fn reserves(&self) -> (U256, U256) {
         let sqrt_p = crate::pool::u256_to_f64(self.sqrt_price_x96) / (2.0f64.powi(96));
-        if sqrt_p == 0.0 { return (U256::ZERO, U256::ZERO); }
+        if sqrt_p == 0.0 || self.liquidity == 0 { return (U256::ZERO, U256::ZERO); }
         
-        // V3 reserves are concentrated. The "virtual" reserves x_virt = L / sqrt_p 
-        // and y_virt = L * sqrt_p represent the total liquidity available if the 
-        // price were to move from current to 0 or infinity. 
-        // While not perfectly accurate for V3's tick-based liquidity, it's the standard
-        // way to represent V3 liquidity in a V2-compatible solver.
-        // We keep this but ensure it doesn't overflow u128.
-        let x_virt = (self.liquidity as f64 / sqrt_p).min(u128::MAX as f64);
-        let y_virt = (self.liquidity as f64 * sqrt_p).min(u128::MAX as f64);
+        // Uniswap V3 concentrated liquidity:
+        // Instead of using the full virtual reserves (which assume liquidity exists from 0 to infinity),
+        // we use "effective reserves" that represent the liquidity available within a reasonable price range
+        // around the current price (e.g., +/- 10%). This better models the concentration.
+        // x_eff = L * (1/sqrt(P_current) - 1/sqrt(P_upper))
+        // y_eff = L * (sqrt(P_current) - sqrt(P_lower))
+        // For a +/- 10% range:
+        let range_factor: f64 = 1.1; 
+        let sqrt_p_upper = sqrt_p * range_factor.sqrt();
+        let sqrt_p_lower = sqrt_p / range_factor.sqrt();
         
-        (U256::from(x_virt as u128), U256::from(y_virt as u128))
+        let x_eff = (self.liquidity as f64 * (1.0 / sqrt_p - 1.0 / sqrt_p_upper)).max(0.0);
+        let y_eff = (self.liquidity as f64 * (sqrt_p - sqrt_p_lower)).max(0.0);
+        
+        (U256::from(x_eff as u128), U256::from(y_eff as u128))
     }
 
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
         if !p0.is_finite() || !p1.is_finite() || p1 <= 0.0 { return (0.0, 0.0); }
         let target_price = (p0 / p1) * 10.0f64.powi(self.token1_decimals as i32 - self.token0_decimals as i32);
         if !target_price.is_finite() || target_price <= 0.0 { return (0.0, 0.0); }
-        let current_price = (crate::pool::u256_to_f64(self.sqrt_price_x96) / (2.0f64.powi(96))).powi(2);
+        let current_sqrt_p = crate::pool::u256_to_f64(self.sqrt_price_x96) / (2.0f64.powi(96));
         let liq = self.liquidity as f64;
 
-        if liq == 0.0 { return (0.0, 0.0); }
+        if liq == 0.0 || current_sqrt_p == 0.0 { return (0.0, 0.0); }
 
         let target_sqrt_p = target_price.sqrt();
-        let current_sqrt_p = current_price.sqrt();
 
-        let delta_x = liq * (1.0 / target_sqrt_p - 1.0 / current_sqrt_p);
-        let delta_y = liq * (target_sqrt_p - current_sqrt_p);
+        // In V3, liquidity is only valid within a certain price range (Tick).
+        // Without full tick data, we model this by damping the delta as the price moves
+        // away from the current price, simulating the effect of "running out of liquidity".
+        let price_ratio = target_price / current_sqrt_p.powi(2);
+        let damping = if price_ratio > 1.0 {
+            (1.0 / price_ratio).powf(0.5) // Damp as price increases (selling token1)
+        } else {
+            price_ratio.powf(0.5) // Damp as price decreases (selling token0)
+        };
+
+        let delta_x = liq * (1.0 / target_sqrt_p - 1.0 / current_sqrt_p) * damping;
+        let delta_y = liq * (target_sqrt_p - current_sqrt_p) * damping;
 
         (delta_x, delta_y)
     }
