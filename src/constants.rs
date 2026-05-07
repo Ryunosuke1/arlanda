@@ -123,6 +123,7 @@ pub const CHAINLINK_FEED_REGISTRY: Address = ETHEREUM_CONFIG.chainlink_feed_regi
 pub const CHAINLINK_USD_QUOTE: Address = address!("0000000000000000000000000000000000000348");
 pub const DEFAULT_RPC_ENDPOINTS: &[&str] = ETHEREUM_CONFIG.default_rpc_endpoints;
 pub const UNISWAP_V2_SUBGRAPH_URL: &str = "https://gateway.thegraph.com/api/1002e50af6d7c36e73dd4025908b89b7/subgraphs/id/A3Np3RQbaBA6oKJgiwDJeo5T3zrYfGHPWFYayMwtNDum";
+pub const UNISWAP_V3_SUBGRAPH_URL: &str = "https://gateway.thegraph.com/api/1002e50af6d7c36e73dd4025908b89b7/subgraphs/id/5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV";
 
 /// Helper to build a Subgraph URL from an ID and an API key.
 pub fn build_subgraph_url(id: &str, api_key: &str) -> String {
