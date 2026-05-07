@@ -469,15 +469,27 @@ pub fn reconstruct_instruction_nnls(
     let mut result_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
     for (j, &xj) in x.iter().enumerate() {
         if xj <= 1e-6 { continue; } // ignore tiny allocations
-        let input_u = if xj.is_finite() && xj >= 1.0 {
-            U256::from(xj as u128)
+
+        let input_u = if xj.is_finite() {
+            if xj >= (u128::MAX as f64) {
+                U256::from(u128::MAX)
+            } else if xj >= 1.0 {
+                U256::from(xj as u128)
+            } else {
+                U256::from(1u64)
+            }
         } else {
-            U256::from(1u64)
+            continue;
         };
+
         // simulate to get exact chained amounts
-        let (out, legs) = simulate_cycle_amount(input_u, &cycles[j], pools)?;
-        if out > U256::ZERO {
-            result_cycles.push(legs);
+        match simulate_cycle_amount(input_u, &cycles[j], pools) {
+            Ok((out, legs)) if out > U256::ZERO => {
+                result_cycles.push(legs);
+            }
+            _ => {
+                tracing::debug!("NNLS: skipping cycle {} due to zero output in simulation", j);
+            }
         }
     }
 
