@@ -100,7 +100,9 @@ impl Pool for UniswapV3Pool {
     }
 
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
+        if !p0.is_finite() || !p1.is_finite() || p1 <= 0.0 { return (0.0, 0.0); }
         let target_price = (p0 / p1) * 10.0f64.powi(self.token1_decimals as i32 - self.token0_decimals as i32);
+        if !target_price.is_finite() || target_price <= 0.0 { return (0.0, 0.0); }
         let current_price = (crate::pool::u256_to_f64(self.sqrt_price_x96) / (2.0f64.powi(96))).powi(2);
         let liq = self.liquidity as f64;
 
