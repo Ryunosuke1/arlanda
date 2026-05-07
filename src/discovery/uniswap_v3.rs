@@ -1,0 +1,129 @@
+use alloy::primitives::{Address, U256};
+use alloy::providers::Provider;
+use serde::{Deserialize, Serialize};
+use crate::errors::ArlandaError;
+use crate::engine::Chain;
+use crate::pool::AnyPool;
+use crate::pools::UniswapV3Pool;
+use super::PoolDiscovery;
+
+pub struct UniswapV3Discovery {
+    pub subgraph_url: String,
+}
+
+impl UniswapV3Discovery {
+    pub fn new(subgraph_url: &str) -> Self {
+        Self {
+            subgraph_url: subgraph_url.to_string(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct GraphQLQuery {
+    query: String,
+}
+
+#[derive(Deserialize)]
+struct SubgraphResponse {
+    data: SubgraphData,
+}
+
+#[derive(Deserialize)]
+struct SubgraphData {
+    pools: Vec<SubgraphPool>,
+}
+
+#[derive(Deserialize)]
+struct SubgraphPool {
+    id: String,
+    token0: SubgraphToken,
+    token1: SubgraphToken,
+    #[serde(rename = "sqrtPrice")]
+    sqrt_price: Option<String>,
+    liquidity: Option<String>,
+    tick: Option<String>,
+    #[serde(rename = "feeTier")]
+    fee_tier: String,
+}
+
+#[derive(Deserialize)]
+struct SubgraphToken {
+    id: String,
+    decimals: String,
+}
+
+impl PoolDiscovery for UniswapV3Discovery {
+    async fn discover<P: Provider>(&self, _provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
+        let client = reqwest::Client::new();
+        
+        let mut pools: Vec<AnyPool> = Vec::new();
+        let mut skip = 0;
+        let limit = 1000;
+
+        loop {
+            let query = format!(r#"{{
+                pools(first: {}, skip: {}, orderBy: totalValueLockedUSD, orderDirection: desc, where: {{ totalValueLockedUSD_gt: 1000000 }}) {{
+                    id
+                    token0 {{ id decimals }}
+                    token1 {{ id decimals }}
+                    sqrtPrice
+                    liquidity
+                    tick
+                    feeTier
+                }}
+            }}"#, limit, skip);
+
+            let response = client
+                .post(&self.subgraph_url)
+                .json(&GraphQLQuery { query: query.to_string() })
+                .send()
+                .await
+                .map_err(|e| ArlandaError::RpcError(format!("The Graph request failed: {}", e)))?;
+
+            let response_text = response
+                .text()
+                .await
+                .map_err(|e| ArlandaError::RpcError(format!("Failed to get Subgraph response text: {}", e)))?;
+
+            // tracing::debug!("Subgraph raw response: {}", response_text);
+
+            let data: SubgraphResponse = serde_json::from_str(&response_text)
+                .map_err(|e| {
+                    tracing::error!("JSON Decode Error: {}. Raw: {}", e, response_text);
+                    ArlandaError::RpcError(format!("Failed to parse Subgraph response: {}", e))
+                })?;
+
+            let len = data.data.pools.len();
+
+            for pool in data.data.pools {
+                let id = pool.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid pool address from subgraph".to_string()))?;
+                let token0 = pool.token0.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token0 address from subgraph".to_string()))?;
+                let token1 = pool.token1.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token1 address from subgraph".to_string()))?;
+                let token0_decimals = pool.token0.decimals.parse::<u8>().unwrap_or(18);
+                let token1_decimals = pool.token1.decimals.parse::<u8>().unwrap_or(18);
+                let fee_bps = pool.fee_tier.parse::<u32>().unwrap_or(3000);
+
+                pools.push(AnyPool::UniswapV3(UniswapV3Pool::new(
+                    chain,
+                    id,
+                    token0,
+                    token1,
+                    token0_decimals,
+                    token1_decimals,
+                    U256::ZERO, // Will be updated by refresh
+                    0,          // Will be updated by refresh
+                    0,          // Will be updated by refresh
+                    fee_bps,
+                )));
+            }
+
+            if len < limit || skip + limit >= 1000 {
+                break;
+            }
+            skip += limit;
+        }
+
+        Ok(pools)
+    }
+}

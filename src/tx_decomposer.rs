@@ -389,6 +389,100 @@ fn project_onto_nonneg_simplex_inplace(v: &mut [f64], s: f64, u: &mut [f64]) {
     for x in v.iter_mut() { *x = (*x - theta).max(0.0); }
 }
 
+/// Decompose a set of trade instructions into atomic cycles using the peeling method.
+///
+/// This algorithm treats the set of instructions as a circulation and extracts simple
+/// cycles one by one until no significant flow remains.
+pub fn decompose_flow(
+    instructions: &[TradeInstruction],
+) -> Vec<Vec<TradeInstruction>> {
+    use std::collections::HashMap;
+
+    // 1. Build a residual graph of flows
+    // Key: (pool_id, token_in, token_out) -> amount_in
+    let mut residual_flow: HashMap<(Address, Address, Address), f64> = HashMap::new();
+    for i in instructions {
+        let key = (i.pool_id, i.token_in, i.token_out);
+        *residual_flow.entry(key).or_default() += crate::pool::u256_to_f64(i.amount_in);
+    }
+
+    let mut decomposed_cycles = Vec::new();
+    let dust_threshold = 1000.0; 
+
+    // We continue as long as there is an edge with significant flow
+    loop {
+        let start_edge = residual_flow.iter().find(|&(_, &f)| f > dust_threshold);
+        let (&(p_init, t_in_init, t_out_init), _) = match start_edge {
+            Some(e) => e,
+            None => break,
+        };
+
+        // 2. Find a cycle using DFS
+        let mut path = vec![(p_init, t_in_init, t_out_init)];
+        let mut visited_tokens = HashMap::new();
+        visited_tokens.insert(t_in_init, 0);
+
+        let mut current_token = t_out_init;
+        let mut found_cycle = None;
+
+        while !visited_tokens.contains_key(&current_token) {
+            visited_tokens.insert(current_token, path.len());
+            
+            let next_edge = residual_flow.iter().find(|&(&(p, tin, _tout), &f)| {
+                tin == current_token && f > dust_threshold
+            });
+
+            if let Some((&(p, tin, tout), _)) = next_edge {
+                path.push((p, tin, tout));
+                current_token = tout;
+            } else {
+                // Dead end / Imbalance: eliminate this flow to avoid infinite loop
+                for edge in &path {
+                    residual_flow.insert(*edge, 0.0);
+                }
+                break;
+            }
+
+            if let Some(&start_idx) = visited_tokens.get(&current_token) {
+                found_cycle = Some(path[start_idx..].to_vec());
+                break;
+            }
+        }
+
+        if let Some(cycle_edges) = found_cycle {
+            // 3. Find bottleneck
+            let mut bottleneck = f64::INFINITY;
+            for edge in &cycle_edges {
+                bottleneck = bottleneck.min(*residual_flow.get(edge).unwrap_or(&0.0));
+            }
+
+            if bottleneck > dust_threshold {
+                let mut cycle_instructions = Vec::with_capacity(cycle_edges.len());
+                for edge in cycle_edges {
+                    let (pid, tin, tout) = edge;
+                    *residual_flow.get_mut(&edge).unwrap() -= bottleneck;
+
+                    cycle_instructions.push(TradeInstruction {
+                        pool_id: pid,
+                        token_in: tin,
+                        token_out: tout,
+                        amount_in: U256::from(bottleneck as u128),
+                        amount_out: U256::ZERO, 
+                    });
+                }
+                decomposed_cycles.push(cycle_instructions);
+            } else {
+                for edge in path { residual_flow.insert(edge, 0.0); }
+            }
+        } else {
+            // If we didn't find a cycle but still had edges, they must be part of an incomplete path
+            for edge in path { residual_flow.insert(edge, 0.0); }
+        }
+    }
+
+    decomposed_cycles
+}
+
 /// Reconstruct instruction using NNLS (projected gradient on non-neg orthant
 /// with sum constraint <= amount_in). Returns expanded TradeInstruction legs.
 pub fn reconstruct_instruction_nnls(
@@ -507,4 +601,39 @@ pub fn reconstruct_instruction_nnls(
     }
 
     Ok(result_cycles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(n: u8) -> Address {
+        let mut bytes = [0u8; 20];
+        bytes[19] = n;
+        Address::from(bytes)
+    }
+
+    #[test]
+    fn test_find_cycles() {
+        let instr = vec![
+            TradeInstruction {
+                pool_id: addr(101),
+                token_in: addr(1),
+                token_out: addr(2),
+                amount_in: U256::from(100),
+                amount_out: U256::from(90),
+            },
+            TradeInstruction {
+                pool_id: addr(102),
+                token_in: addr(2),
+                token_out: addr(1),
+                amount_in: U256::from(90),
+                amount_out: U256::from(110),
+            },
+        ];
+
+        let cycles = find_cycles_from_instructions(&instr, 10);
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0].len(), 2);
+    }
 }
