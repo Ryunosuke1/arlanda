@@ -95,13 +95,8 @@ async fn main() {
                 }
             }
         }
-        Err(arlanda::ArlandaError::NoArbitrageFound) => {
-            println!("No arbitrage route found for profit token {:?}", profit_token);
-        }
         Err(e) => {
-            eprintln!("engine flow failed: {}", e);
-            eprintln!("falling back to legacy solver demo...");
-            legacy_solver_demo().await;
+            eprintln!("Engine flow failed: {}", e);
         }
     }
 }

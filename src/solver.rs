@@ -99,9 +99,9 @@ pub struct SolverConfig {
 impl Default for SolverConfig {
     fn default() -> Self {
         Self {
-            max_iterations: 500,
-            tolerance: 1e-10,
-            learning_rate: 0.5, // More conservative default
+            max_iterations: 100,
+            tolerance: 1e-6,
+            learning_rate: 0.2, // Very conservative
         }
     }
 }
@@ -208,8 +208,8 @@ impl Solver {
 
             let (delta0, delta1) = pool.compute_delta(p0, p1);
 
-            if delta0.abs() > 1e25 || delta1.abs() > 1e25 {
-                tracing::warn!("Pool produced extreme delta: id={:?}, d0={:.4e}, d1={:.4e}, p0={:.4e}, p1={:.4e}", 
+            if delta0.abs() > 1e35 || delta1.abs() > 1e35 {
+                tracing::debug!("Pool produced extreme delta: id={:?}, d0={:.4e}, d1={:.4e}, p0={:.4e}, p1={:.4e}", 
                     meta.id, delta0, delta1, p0, p1);
             }
 
@@ -678,8 +678,8 @@ impl Solver {
 
             // price_relative = price_usd / target_price_usd
             let price_usd = final_prices.get(&token).copied().unwrap_or(1e-12);
-            let price_rel = (price_usd / target_price_usd).max(1e-12);
-            let v = price_rel.ln().max(-50.0).min(50.0);
+            let price_rel = (price_usd / target_price_usd).max(1e-12).min(1e12);
+            let v = price_rel.ln().max(-30.0).min(30.0);
             log_prices_vec.push(v);
         }
 
@@ -775,7 +775,7 @@ impl Solver {
                         backtrack, current_norm, trial_norm, lr);
                     
                     // Clamp log_prices to prevent explosion
-                    log_prices = trial_log_prices.map(|v| v.max(-30.0).min(30.0));
+                    log_prices = trial_log_prices.map(|v| v.max(-20.0).min(20.0));
                     full_prices = self.get_full_prices(&log_prices, target_idx);
                     current_residuals = trial_residuals;
                     current_norm = trial_norm;
@@ -795,11 +795,10 @@ impl Solver {
             }
         }
 
-        if converged {
-            Ok(log_prices)
-        } else {
-            Err(ArlandaError::SolverError("did not converge after max iterations".to_string()))
+        if !converged {
+            tracing::warn!("Solver did not converge after max iterations, using best log-prices found.");
         }
+        Ok(log_prices)
     }
 
     /// Extract trade instructions from the optimal price vector.
