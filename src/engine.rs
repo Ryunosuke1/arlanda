@@ -208,10 +208,20 @@ impl<P: Provider> Engine<P> {
         // and simulate the composed (reconstructed) set to obtain an on-simulator
         // estimate of net profit without broadcasting transactions.
         let cycles = tx_decomposer::find_cycles_from_instructions(&instructions, 16);
+        tracing::info!("found {} possible cycles from instructions", cycles.len());
+
         let mut reconstructed_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
-        for instr in &instructions {
-            if let Ok(mut legs_list) = tx_decomposer::reconstruct_instruction_nnls(instr, &cycles, &solver.pools, 500) {
-                reconstructed_cycles.append(&mut legs_list);
+        for (i, instr) in instructions.iter().enumerate() {
+            match tx_decomposer::reconstruct_instruction_nnls(instr, &cycles, &solver.pools, 500) {
+                Ok(mut legs_list) => {
+                    if !legs_list.is_empty() {
+                        tracing::debug!("reconstructed instruction {} into {} cycles", i, legs_list.len());
+                        reconstructed_cycles.append(&mut legs_list);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("failed to reconstruct instruction {}: {}", i, e);
+                }
             }
         }
 
@@ -244,12 +254,14 @@ impl<P: Provider> Engine<P> {
         // reconstructed estimate (no on-chain send). Fall back to the solver's
         // internal model if reconstruction produced no composite.
         if estimated_net_profit_u256.is_zero() {
-            let mut net_profit = 0.0;
+            let mut net_profit_val = 0.0;
             let output_vector = solver.compute_output(&prices)?;
             if let Some(&idx) = solver.token_to_idx.get(&profit_token) {
-                net_profit = output_vector[idx];
+                // Profit is negative net flow to the market (we receive tokens)
+                net_profit_val = -output_vector[idx];
             }
-            estimated_net_profit_u256 = U256::from(net_profit.max(0.0) as u128);
+            tracing::info!("fallback estimated profit: {}", net_profit_val);
+            estimated_net_profit_u256 = U256::from(net_profit_val.max(0.0) as u128);
         }
 
         Ok(RouteReport {
