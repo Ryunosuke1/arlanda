@@ -214,7 +214,7 @@ pub fn find_cycles_from_instructions(instructions: &[TradeInstruction], max_len:
         adj: &std::collections::HashMap<Address, Vec<(Address, Address)>>,
         path: &mut Vec<(Address, Address, Address)>,
         cycles: &mut Vec<Vec<TradeInstruction>>,
-        seen_cycles: &mut std::collections::HashSet<Vec<Address>>,
+        seen_cycles: &mut std::collections::HashSet<Vec<(Address, Address, Address)>>,
         max_len: usize,
     ) {
         if path.len() > max_len || cycles.len() > 1000 { return; }
@@ -224,12 +224,12 @@ pub fn find_cycles_from_instructions(instructions: &[TradeInstruction], max_len:
                 if path.iter().any(|(_, pid, _)| pid == pool_id) { continue; }
                 path.push((current, *pool_id, *next));
                 if *next == start {
-                    // Normalize cycle to avoid permutations
-                    let mut nodes: Vec<Address> = path.iter().map(|(t_in, _, _)| *t_in).collect();
-                    let min_idx = nodes.iter().enumerate().min_by_key(|&(_, &addr)| addr).unwrap().0;
-                    nodes.rotate_left(min_idx);
+                    // Normalize cycle to avoid permutations using the full edge identity
+                    let mut edge_path = path.clone();
+                    let min_idx = edge_path.iter().enumerate().min_by_key(|&(_, e)| e).unwrap().0;
+                    edge_path.rotate_left(min_idx);
 
-                    if seen_cycles.insert(nodes) {
+                    if seen_cycles.insert(edge_path) {
                         // build TradeInstruction cycle (amounts set to zero)
                         let cycle = path.iter().map(|(t_in, pid, t_out)| TradeInstruction {
                             pool_id: *pid,
@@ -404,8 +404,19 @@ pub fn reconstruct_instruction_nnls(
 
     // build multiplier vector c_j = out_per_unit_input for cycle j
     let mut c: Vec<f64> = Vec::with_capacity(cycles.len());
+    let mut rotated_cycles: Vec<Vec<TradeInstruction>> = Vec::with_capacity(cycles.len());
     let mut valid_cycles = 0;
+
     for cycle in cycles {
+        // Find if this cycle contains instruction.token_in and rotate it to start there
+        let mut rotated = cycle.clone();
+        let maybe_idx = cycle.iter().position(|leg| leg.token_in == instruction.token_in);
+
+        if let Some(idx) = maybe_idx {
+            rotated.rotate_left(idx);
+        }
+        // If not found, we still keep it and probe it (it might still be useful via NNLS if it's a closed cycle)
+
         // Choose a probe that is large enough to avoid being eaten by fees/dust,
         // but small enough to avoid extreme slippage in low-liquidity pools.
         // We use min(1% of amount_in, 10^15) as a heuristic.
@@ -416,7 +427,8 @@ pub fn reconstruct_instruction_nnls(
         } else {
             U256::from(1u64)
         };
-        match simulate_cycle_amount(probe_units, cycle, pools) {
+
+        match simulate_cycle_amount(probe_units, &rotated, pools) {
             Ok((out, _)) if out > U256::ZERO => {
                 let mult = crate::pool::u256_to_f64(out) / crate::pool::u256_to_f64(probe_units);
                 c.push(mult);
@@ -428,6 +440,7 @@ pub fn reconstruct_instruction_nnls(
                 c.push(0.0);
             }
         }
+        rotated_cycles.push(rotated);
     }
 
     tracing::debug!("NNLS: valid_cycles={}/{}", valid_cycles, cycles.len());
@@ -483,7 +496,7 @@ pub fn reconstruct_instruction_nnls(
         };
 
         // simulate to get exact chained amounts
-        match simulate_cycle_amount(input_u, &cycles[j], pools) {
+        match simulate_cycle_amount(input_u, &rotated_cycles[j], pools) {
             Ok((out, legs)) if out > U256::ZERO => {
                 result_cycles.push(legs);
             }
