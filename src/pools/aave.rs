@@ -159,3 +159,27 @@ impl Pool for AavePool {
         } else { (0.0, 0.0) }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Chain;
+    use alloy::primitives::address;
+
+    #[test]
+    fn test_aave_quote_swap() {
+        let t0 = crate::constants::WETH_ADDRESS;
+        let t1 = crate::constants::USDC_ADDRESS;
+        let pool = AavePool::new(
+            Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
+            U256::from(1000) * U256::from(10u128.pow(18)),
+            U256::from(1000) * U256::from(10u128.pow(18)),
+            25 // 25 bps fee
+        );
+
+        let amount_in = U256::from(10u128.pow(18));
+        let res = pool.quote_swap(t0, t1, amount_in).unwrap();
+        assert!(res.amount_out > U256::ZERO);
+        assert!(res.amount_out < amount_in);
+    }
+}

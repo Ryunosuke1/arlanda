@@ -220,3 +220,42 @@ impl Pool for SkyPool {
         (delta_x, delta_y)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Chain;
+    use alloy::primitives::address;
+
+    #[test]
+    fn test_sky_usds_usdc_quote() {
+        let usds = crate::constants::USDS_ADDRESS;
+        let usdc = crate::constants::USDC_ADDRESS;
+        let pool = SkyPool::usds_usdc_pair(Chain::Ethereum, usds, usdc, 18, 6);
+
+        // 1 USDS (18 dec) -> USDC (6 dec)
+        let amount_in = U256::from(10u128.pow(18));
+        let res = pool.quote_swap(usds, usdc, amount_in).unwrap();
+        assert_eq!(res.amount_out, U256::from(10u128.pow(6)));
+
+        // 1 USDC (6 dec) -> USDS (18 dec)
+        let amount_in_2 = U256::from(10u128.pow(6));
+        let res_2 = pool.quote_swap(usdc, usds, amount_in_2).unwrap();
+        assert_eq!(res_2.amount_out, U256::from(10u128.pow(18)));
+    }
+
+    #[test]
+    fn test_sky_susds_usds_quote() {
+        let susds = crate::constants::SUSDS_ADDRESS;
+        let usds = crate::constants::USDS_ADDRESS;
+
+        // Rate: 1.1 USDS per sUSDS
+        let rate = U256::from(11) * U256::from(RAY) / U256::from(10);
+        let pool = SkyPool::susds_usds_pair(Chain::Ethereum, susds, usds, 18, 18, rate);
+
+        // 1 sUSDS -> 1.1 USDS
+        let amount_in = U256::from(10u128.pow(18));
+        let res = pool.quote_swap(susds, usds, amount_in).unwrap();
+        assert_eq!(res.amount_out, U256::from(11) * U256::from(10u128.pow(17)));
+    }
+}

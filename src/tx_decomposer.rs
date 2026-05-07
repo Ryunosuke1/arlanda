@@ -636,4 +636,143 @@ mod tests {
         assert_eq!(cycles.len(), 1);
         assert_eq!(cycles[0].len(), 2);
     }
+
+    #[test]
+    fn test_split_instruction() {
+        let instr = TradeInstruction {
+            pool_id: Address::ZERO,
+            token_in: addr(1),
+            token_out: addr(2),
+            amount_in: U256::from(1000),
+            amount_out: U256::from(900),
+        };
+
+        let targets = vec![
+            SplitTarget { pool_id: addr(101), bps: 3000 },
+            SplitTarget { pool_id: addr(102), bps: 7000 },
+        ];
+
+        let legs = split_instruction(&instr, &targets).unwrap();
+        assert_eq!(legs.len(), 2);
+        assert_eq!(legs[0].amount_in, U256::from(300));
+        assert_eq!(legs[0].amount_out, U256::from(270));
+        assert_eq!(legs[1].amount_in, U256::from(700));
+        assert_eq!(legs[1].amount_out, U256::from(630));
+
+        // Test rounding
+        let targets2 = vec![
+            SplitTarget { pool_id: addr(101), bps: 3333 },
+            SplitTarget { pool_id: addr(102), bps: 6667 },
+        ];
+        let legs2 = split_instruction(&instr, &targets2).unwrap();
+        assert_eq!(legs2[0].amount_in, U256::from(333));
+        assert_eq!(legs2[1].amount_in, U256::from(667));
+        assert_eq!(legs2[0].amount_in + legs2[1].amount_in, U256::from(1000));
+    }
+
+    #[test]
+    fn test_decompose_flow_simple() {
+        let instr = vec![
+            TradeInstruction {
+                pool_id: addr(101),
+                token_in: addr(1),
+                token_out: addr(2),
+                amount_in: U256::from(1000000),
+                amount_out: U256::ZERO,
+            },
+            TradeInstruction {
+                pool_id: addr(102),
+                token_in: addr(2),
+                token_out: addr(1),
+                amount_in: U256::from(1000000),
+                amount_out: U256::ZERO,
+            },
+        ];
+
+        let cycles = decompose_flow(&instr);
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0].len(), 2);
+        assert_eq!(cycles[0][0].amount_in, U256::from(1000000));
+        assert_eq!(cycles[0][1].amount_in, U256::from(1000000));
+    }
+
+    #[test]
+    fn test_decompose_flow_complex() {
+        // 1 -> 2 -> 3 -> 1 (10000)
+        // 1 -> 4 -> 1 (5000)
+        let instr = vec![
+            TradeInstruction { pool_id: addr(101), token_in: addr(1), token_out: addr(2), amount_in: U256::from(10000), amount_out: U256::ZERO },
+            TradeInstruction { pool_id: addr(102), token_in: addr(2), token_out: addr(3), amount_in: U256::from(10000), amount_out: U256::ZERO },
+            TradeInstruction { pool_id: addr(103), token_in: addr(3), token_out: addr(1), amount_in: U256::from(10000), amount_out: U256::ZERO },
+            TradeInstruction { pool_id: addr(104), token_in: addr(1), token_out: addr(4), amount_in: U256::from(5000), amount_out: U256::ZERO },
+            TradeInstruction { pool_id: addr(105), token_in: addr(4), token_out: addr(1), amount_in: U256::from(5000), amount_out: U256::ZERO },
+        ];
+
+        let cycles = decompose_flow(&instr);
+        assert_eq!(cycles.len(), 2);
+
+        let total_legs: usize = cycles.iter().map(|c| c.len()).sum();
+        assert_eq!(total_legs, 5);
+    }
+
+    #[test]
+    fn test_simulate_cycle_amount() {
+        use crate::pools::UniswapV2Pool;
+        use crate::engine::Chain;
+
+        let token1 = addr(1);
+        let token2 = addr(2);
+
+        // Mock pools: 1:1 ratio
+        let pool1 = AnyPool::UniswapV2(UniswapV2Pool::new(
+            Chain::Ethereum, addr(101), token1, token2, 18, 18,
+            U256::from(1000000), U256::from(1000000)
+        ));
+        let pool2 = AnyPool::UniswapV2(UniswapV2Pool::new(
+            Chain::Ethereum, addr(102), token2, token1, 18, 18,
+            U256::from(1000000), U256::from(1000000)
+        ));
+
+        let cycle = vec![
+            TradeInstruction { pool_id: addr(101), token_in: token1, token_out: token2, amount_in: U256::ZERO, amount_out: U256::ZERO },
+            TradeInstruction { pool_id: addr(102), token_in: token2, token_out: token1, amount_in: U256::ZERO, amount_out: U256::ZERO },
+        ];
+
+        let (out, simulated) = simulate_cycle_amount(U256::from(1000), &cycle, &[pool1, pool2]).unwrap();
+        assert!(out < U256::from(1000)); // Due to fees
+        assert_eq!(simulated.len(), 2);
+        assert_eq!(simulated[0].amount_in, U256::from(1000));
+        assert!(simulated[0].amount_out > U256::ZERO);
+        assert_eq!(simulated[1].amount_in, simulated[0].amount_out);
+    }
+
+    #[test]
+    fn test_reconstruct_nnls() {
+        use crate::pools::UniswapV2Pool;
+        use crate::engine::Chain;
+
+        let t1 = addr(1);
+        let t2 = addr(2);
+
+        // Cycle 1: 1 -> 2 -> 1 (Very efficient)
+        let p1 = AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(101), t1, t2, 18, 18, U256::from(10000000), U256::from(10000000)));
+        let p2 = AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(102), t2, t1, 18, 18, U256::from(10000000), U256::from(10000000)));
+
+        let cycle1 = vec![
+            TradeInstruction { pool_id: addr(101), token_in: t1, token_out: t2, amount_in: U256::ZERO, amount_out: U256::ZERO },
+            TradeInstruction { pool_id: addr(102), token_in: t2, token_out: t1, amount_in: U256::ZERO, amount_out: U256::ZERO },
+        ];
+
+        let instr = TradeInstruction {
+            pool_id: Address::ZERO,
+            token_in: t1,
+            token_out: t1,
+            amount_in: U256::from(1000),
+            amount_out: U256::from(500), // Want 500 profit
+        };
+
+        let result = reconstruct_instruction_nnls(&instr, &[cycle1], &[p1, p2], 100).unwrap();
+        assert!(!result.is_empty());
+        assert!(result[0][0].amount_in > U256::ZERO);
+    }
 }
