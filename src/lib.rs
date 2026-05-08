@@ -6,6 +6,7 @@ pub mod solver;
 pub mod engine;
 pub mod discovery;
 pub mod tx_decomposer;
+pub mod topology;
 pub mod accelerator;
 pub mod constants;
 
