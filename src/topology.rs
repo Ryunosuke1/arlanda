@@ -4,6 +4,8 @@ use alloy::primitives::{Address, U256};
 
 use crate::pool::{u256_to_f64, AnyPool};
 
+const PROBE_DIVISOR: u64 = 1_000_000;
+
 #[derive(Debug, Clone)]
 pub struct TopologyConfig {
     pub max_candidates: usize,
@@ -61,6 +63,9 @@ pub struct TopologyReport {
 }
 
 pub fn marginal_weight(rate: f64, fee_bps: u32) -> Option<(f64, f64)> {
+    if fee_bps > 10_000 {
+        return None;
+    }
     if !rate.is_finite() || rate <= 0.0 {
         return None;
     }
@@ -213,6 +218,10 @@ pub fn discover_candidates(graph: &PoolGraph, config: &TopologyConfig) -> (Vec<C
         }
     }
 
+    if raw_cycles.is_empty() && !budget_exhausted && iterations < config.search_budget {
+        raw_cycles = enumerate_negative_cycles_dfs(graph, config, config.search_budget.saturating_sub(iterations), &mut iterations);
+    }
+
     report.raw_cycle_count = raw_cycles.len();
     report.search_iterations = iterations;
     report.budget_exhausted = budget_exhausted;
@@ -226,8 +235,121 @@ pub fn discover_candidates(graph: &PoolGraph, config: &TopologyConfig) -> (Vec<C
     (selected, report)
 }
 
+fn enumerate_negative_cycles_dfs(
+    graph: &PoolGraph,
+    config: &TopologyConfig,
+    mut remaining_budget: usize,
+    iterations: &mut usize,
+) -> Vec<CandidateCycle> {
+    let mut by_from: HashMap<Address, Vec<usize>> = HashMap::new();
+    for (i, e) in graph.edges.iter().enumerate() {
+        by_from.entry(e.from).or_default().push(i);
+    }
+
+    let mut out = Vec::new();
+    for &start in &graph.tokens {
+        let mut visited = HashSet::new();
+        visited.insert(start);
+        let mut path_edges: Vec<usize> = Vec::new();
+        dfs_cycles(
+            graph,
+            &by_from,
+            start,
+            start,
+            &mut visited,
+            &mut path_edges,
+            0.0,
+            config.max_hops,
+            &mut remaining_budget,
+            iterations,
+            &mut out,
+        );
+        if remaining_budget == 0 {
+            break;
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dfs_cycles(
+    graph: &PoolGraph,
+    by_from: &HashMap<Address, Vec<usize>>,
+    start: Address,
+    current: Address,
+    visited: &mut HashSet<Address>,
+    path_edges: &mut Vec<usize>,
+    total_weight: f64,
+    max_hops: usize,
+    remaining_budget: &mut usize,
+    iterations: &mut usize,
+    out: &mut Vec<CandidateCycle>,
+) {
+    if *remaining_budget == 0 || path_edges.len() >= max_hops {
+        return;
+    }
+    let Some(next_edges) = by_from.get(&current) else { return };
+
+    for &ei in next_edges {
+        if *remaining_budget == 0 {
+            return;
+        }
+        *remaining_budget -= 1;
+        *iterations += 1;
+        let e = &graph.edges[ei];
+        let next_weight = total_weight + e.weight;
+
+        if e.to == start && !path_edges.is_empty() {
+            let mut token_path = Vec::with_capacity(path_edges.len() + 2);
+            let mut pool_path = Vec::with_capacity(path_edges.len() + 1);
+            token_path.push(start);
+            for &pei in path_edges.iter() {
+                let pe = &graph.edges[pei];
+                pool_path.push(pe.pool_id);
+                token_path.push(pe.to);
+            }
+            pool_path.push(e.pool_id);
+            token_path.push(start);
+
+            if next_weight < 0.0 {
+                out.push(CandidateCycle {
+                    token_path,
+                    pool_path,
+                    total_weight: next_weight,
+                    estimated_multiplier: (-next_weight).exp(),
+                    hop_count: path_edges.len() + 1,
+                });
+            }
+            continue;
+        }
+
+        if visited.contains(&e.to) {
+            continue;
+        }
+
+        visited.insert(e.to);
+        path_edges.push(ei);
+        dfs_cycles(
+            graph,
+            by_from,
+            start,
+            e.to,
+            visited,
+            path_edges,
+            next_weight,
+            max_hops,
+            remaining_budget,
+            iterations,
+            out,
+        );
+        path_edges.pop();
+        visited.remove(&e.to);
+    }
+}
+
 fn default_probe(reserve: U256) -> U256 {
-    let p = reserve / U256::from(1_000_000u64);
+    // Use ~0.0001% of reserve as a marginal probe size for edge-rate estimation.
+    let p = reserve / U256::from(PROBE_DIVISOR);
     if p.is_zero() { U256::from(1u64) } else { p }
 }
 
@@ -359,6 +481,8 @@ fn pool_overlap_ratio(a: &[Address], b: &[Address]) -> f64 {
     let sa: HashSet<Address> = a.iter().copied().collect();
     let sb: HashSet<Address> = b.iter().copied().collect();
     let inter = sa.intersection(&sb).count() as f64;
+    // Intentionally divide by min(|A|,|B|) to suppress near-subset cycles.
+    // If almost all of the shorter cycle overlaps, we consider it non-diverse.
     let denom = sa.len().min(sb.len()) as f64;
     if denom == 0.0 { 0.0 } else { inter / denom }
 }

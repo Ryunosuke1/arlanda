@@ -18,6 +18,9 @@ use crate::tx_decomposer;
 use rayon::prelude::*;
 use alloy::sol_types::SolCall;
 
+const MAX_TRADE_FRACTION: u64 = 20;
+const PROBE_FRACTIONS: &[u64] = &[512, 256, 128, 64, 32, 16, 8, 4, 2, 1];
+
 // ABI for Chainlink Feed Registry
 sol! {
     #[sol(rpc)]
@@ -915,7 +918,8 @@ impl Solver {
             let (r0, r1) = pool.reserves();
             let meta = pool.metadata();
             let reserve_in = if leg.token_in == meta.token0 { r0 } else { r1 };
-            let cap = reserve_in / U256::from(20u64);
+            // Cap candidate-cycle trade size to 1/20 (5%) of each leg reserve.
+            let cap = reserve_in / U256::from(MAX_TRADE_FRACTION);
             if cap < max_input {
                 max_input = cap;
             }
@@ -932,18 +936,11 @@ impl Solver {
 
         let mut best_profit = U256::ZERO;
         let mut best_legs = Vec::new();
-        let mut probes = vec![
-            max_input / U256::from(512u64),
-            max_input / U256::from(256u64),
-            max_input / U256::from(128u64),
-            max_input / U256::from(64u64),
-            max_input / U256::from(32u64),
-            max_input / U256::from(16u64),
-            max_input / U256::from(8u64),
-            max_input / U256::from(4u64),
-            max_input / U256::from(2u64),
-            max_input,
-        ];
+        // Binary-like probe schedule from very small to full capped input.
+        let mut probes: Vec<U256> = PROBE_FRACTIONS
+            .iter()
+            .map(|d| max_input / U256::from(*d))
+            .collect();
         probes.retain(|p| *p > U256::ZERO);
         probes.sort();
         probes.dedup();

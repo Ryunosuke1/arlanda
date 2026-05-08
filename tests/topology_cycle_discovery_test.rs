@@ -10,6 +10,10 @@ fn addr(n: u8) -> Address {
     Address::from(bytes)
 }
 
+fn units(v: u64) -> U256 {
+    U256::from(v) * U256::from(10u128.pow(18))
+}
+
 #[test]
 fn test_marginal_weight_fee_aware() {
     let (_, eff_no_fee) = marginal_weight(1.01, 0).unwrap();
@@ -25,15 +29,15 @@ fn test_negative_cycle_discovery_and_max_hops() {
 
     let p_ab = AnyPool::UniswapV2(UniswapV2Pool::new(
         Chain::Ethereum, addr(11), t_a, t_b, 18, 18,
-        U256::from(1_000_000u64), U256::from(1_000_000u64),
+        units(1_000_000u64), units(1_000_000u64),
     ));
     let p_bc = AnyPool::UniswapV2(UniswapV2Pool::new(
         Chain::Ethereum, addr(12), t_b, t_c, 18, 18,
-        U256::from(1_000_000u64), U256::from(2_000_000u64),
+        units(1_000_000u64), units(3_000_000u64),
     ));
     let p_ca = AnyPool::UniswapV2(UniswapV2Pool::new(
         Chain::Ethereum, addr(13), t_c, t_a, 18, 18,
-        U256::from(1_000_000u64), U256::from(600_000u64),
+        units(1_000_000u64), units(800_000u64),
     ));
 
     let graph = build_graph(&[p_ab, p_bc, p_ca]);
@@ -61,23 +65,23 @@ fn test_topk_limit_and_dedup() {
     let pools = vec![
         AnyPool::UniswapV2(UniswapV2Pool::new(
             Chain::Ethereum, addr(21), t_a, t_b, 18, 18,
-            U256::from(1_000_000u64), U256::from(1_400_000u64),
+            units(1_000_000u64), units(1_400_000u64),
         )),
         AnyPool::UniswapV2(UniswapV2Pool::new(
             Chain::Ethereum, addr(22), t_b, t_c, 18, 18,
-            U256::from(1_000_000u64), U256::from(1_500_000u64),
+            units(1_000_000u64), units(1_500_000u64),
         )),
         AnyPool::UniswapV2(UniswapV2Pool::new(
             Chain::Ethereum, addr(23), t_c, t_a, 18, 18,
-            U256::from(1_000_000u64), U256::from(700_000u64),
+            units(1_000_000u64), units(700_000u64),
         )),
         AnyPool::UniswapV2(UniswapV2Pool::new(
             Chain::Ethereum, addr(24), t_a, t_d, 18, 18,
-            U256::from(1_000_000u64), U256::from(1_300_000u64),
+            units(1_000_000u64), units(1_300_000u64),
         )),
         AnyPool::UniswapV2(UniswapV2Pool::new(
             Chain::Ethereum, addr(25), t_d, t_c, 18, 18,
-            U256::from(1_000_000u64), U256::from(1_300_000u64),
+            units(1_000_000u64), units(1_300_000u64),
         )),
     ];
 
@@ -102,15 +106,15 @@ fn test_search_budget_can_early_stop() {
     let pools = vec![
         AnyPool::UniswapV2(UniswapV2Pool::new(
             Chain::Ethereum, addr(31), t_a, t_b, 18, 18,
-            U256::from(1_000_000u64), U256::from(1_100_000u64),
+            units(1_000_000u64), units(1_100_000u64),
         )),
         AnyPool::UniswapV2(UniswapV2Pool::new(
             Chain::Ethereum, addr(32), t_b, t_c, 18, 18,
-            U256::from(1_000_000u64), U256::from(1_100_000u64),
+            units(1_000_000u64), units(1_100_000u64),
         )),
         AnyPool::UniswapV2(UniswapV2Pool::new(
             Chain::Ethereum, addr(33), t_c, t_a, 18, 18,
-            U256::from(1_000_000u64), U256::from(900_000u64),
+            units(1_000_000u64), units(900_000u64),
         )),
     ];
 
@@ -122,5 +126,8 @@ fn test_search_budget_can_early_stop() {
         overlap_threshold: 0.7,
     };
     let (_, report) = discover_candidates(&graph, &cfg);
-    assert!(report.search_iterations <= 1 || report.budget_exhausted);
+    assert!(report.search_iterations <= 1);
+    if report.search_iterations == 1 {
+        assert!(report.budget_exhausted);
+    }
 }
