@@ -154,7 +154,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         self.enumerator.refresh_pools(&mut pools).await?;
 
         // 3. Initialize the Solver with the refreshed pools.
-        let mut solver = Solver::new(pools, _chain)?;
+        let solver = Solver::new(pools, _chain)?;
 
         /* Enable WGPU acceleration if we have a significant number of pools.
         if solver.pools.len() > 100 {
@@ -242,6 +242,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         }
 
         profitable_cycles.sort_by(|a, b| b.0.cmp(&a.0));
+        // NOTE: This sum assumes cycle independence; overlapping pools can reduce realized
+        // profit if executed sequentially due to reserve state interactions.
         let estimated_net_profit_u256 = profitable_cycles.iter().fold(U256::ZERO, |acc, (p, _)| acc.saturating_add(*p));
         let final_reconstructed_cycles: Vec<Vec<TradeInstruction>> = profitable_cycles.into_iter().map(|(_, c)| c).collect();
 
