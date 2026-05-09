@@ -260,6 +260,7 @@ fn run_topology_first_pipeline(
 
 #[cfg(test)]
 mod tests {
+    use alloy::providers::ProviderBuilder;
     use super::*;
     use crate::pools::UniswapV2Pool;
     use crate::pool::AnyPool;
