@@ -13,8 +13,13 @@ use crate::errors::ArlandaError;
 use crate::accelerator::wgpu_backend::WgpuAccelerator;
 use crate::accelerator::GpuPool;
 use crate::constants;
+use crate::topology::CandidateCycle;
+use crate::tx_decomposer;
 use rayon::prelude::*;
 use alloy::sol_types::SolCall;
+
+const MAX_TRADE_FRACTION: u64 = 20;
+const PROBE_FRACTIONS: &[u64] = &[512, 256, 128, 64, 32, 16, 8, 4, 2, 1];
 
 // ABI for Chainlink Feed Registry
 sol! {
@@ -73,6 +78,15 @@ pub struct TradeInstruction {
     pub token_out: Address,
     pub amount_in: U256,
     pub amount_out: U256,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalOptimizationResult {
+    pub instructions: Vec<TradeInstruction>,
+    pub converged: bool,
+    pub residual_norm: f64,
+    pub iterations: usize,
+    pub estimated_profit: U256,
 }
 pub struct Solver {
     pub pools: Vec<AnyPool>,
@@ -874,6 +888,86 @@ impl Solver {
         }
         instructions
     }
+
+    pub fn optimize_candidate_cycle(
+        &self,
+        candidate: &CandidateCycle,
+    ) -> Result<LocalOptimizationResult, ArlandaError> {
+        if candidate.pool_path.is_empty() || candidate.token_path.len() < 2 {
+            return Err(ArlandaError::InvalidState("candidate cycle is empty".to_string()));
+        }
+        if candidate.token_path.first() != candidate.token_path.last() {
+            return Err(ArlandaError::InvalidState("candidate cycle must be closed".to_string()));
+        }
+
+        let mut template: Vec<TradeInstruction> = Vec::with_capacity(candidate.pool_path.len());
+        for i in 0..candidate.pool_path.len() {
+            template.push(TradeInstruction {
+                pool_id: candidate.pool_path[i],
+                token_in: candidate.token_path[i],
+                token_out: candidate.token_path[i + 1],
+                amount_in: U256::ZERO,
+                amount_out: U256::ZERO,
+            });
+        }
+
+        let mut max_input = U256::MAX;
+        for leg in &template {
+            let pool = self.pools.iter().find(|p| p.metadata().id == leg.pool_id)
+                .ok_or_else(|| ArlandaError::Internal("pool missing for local optimization".to_string()))?;
+            let (r0, r1) = pool.reserves();
+            let meta = pool.metadata();
+            let reserve_in = if leg.token_in == meta.token0 { r0 } else { r1 };
+            // Cap candidate-cycle trade size to 1/20 (5%) of each leg reserve.
+            let cap = reserve_in / U256::from(MAX_TRADE_FRACTION);
+            if cap < max_input {
+                max_input = cap;
+            }
+        }
+        if max_input.is_zero() {
+            return Ok(LocalOptimizationResult {
+                instructions: vec![],
+                converged: false,
+                residual_norm: 0.0,
+                iterations: 0,
+                estimated_profit: U256::ZERO,
+            });
+        }
+
+        let mut best_profit = U256::ZERO;
+        let mut best_legs = Vec::new();
+        // Binary-like probe schedule from very small to full capped input.
+        let mut probes: Vec<U256> = PROBE_FRACTIONS
+            .iter()
+            .map(|d| max_input / U256::from(*d))
+            .collect();
+        probes.retain(|p| *p > U256::ZERO);
+        probes.sort();
+        probes.dedup();
+
+        let mut iterations = 0usize;
+        for probe in probes {
+            iterations += 1;
+            match tx_decomposer::simulate_cycle_amount(probe, &template, &self.pools) {
+                Ok((final_out, simulated_legs)) if final_out > probe => {
+                    let profit = final_out - probe;
+                    if profit > best_profit {
+                        best_profit = profit;
+                        best_legs = simulated_legs;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        Ok(LocalOptimizationResult {
+            instructions: best_legs,
+            converged: best_profit > U256::ZERO,
+            residual_norm: if candidate.total_weight < 0.0 { 0.0 } else { candidate.total_weight.abs() },
+            iterations,
+            estimated_profit: best_profit,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1033,4 +1127,3 @@ mod tests {
         assert!(instructions[0].amount_out > U256::ZERO);
     }
 }
-
