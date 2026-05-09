@@ -16,6 +16,18 @@ pub struct TopologyConfig {
     pub allowed_tokens: Option<HashSet<Address>>,
 }
 
+impl TopologyConfig {
+    pub fn unfiltered() -> Self {
+        Self {
+            max_candidates: 16,
+            max_hops: 8,
+            search_budget: 10_000,
+            overlap_threshold: 0.7,
+            allowed_tokens: None,
+        }
+    }
+}
+
 impl Default for TopologyConfig {
     fn default() -> Self {
         Self {

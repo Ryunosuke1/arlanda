@@ -65,7 +65,13 @@ async fn test_extreme_values_decomposition() {
     // Help the solver with better initial log-prices
     // Token B: ~1.0
     // Token C: ~1/100 (from Pool 2). ln(0.01) = -4.6
-    let init_log_prices = nalgebra::DVector::from_vec(vec![0.0, -4.6]);
+    // Token order: PEPE (6982...), USDC (a0b8...), WETH (c02a...)
+    // Prices are relative to target (WETH).
+    // Expected USDC/WETH ~ 1.0 (ln 0.0), PEPE/USDC ~ 100 (so PEPE/WETH ~ 100, ln 100 ~ 4.6)
+    // Wait, the test says 1 B (USDC) = 100 C (PEPE). So PEPE price is 0.01 USDC.
+    // So PEPE/WETH ~ 0.01 (ln -4.6).
+    // Vector is [p_PEPE, p_USDC]. Correct guess is [-4.6, 0.0].
+    let init_log_prices = nalgebra::DVector::from_vec(vec![-4.6, 0.0]);
     let prices = solver.newton_raphson(token_a, config, Some(&init_log_prices)).await.unwrap();
 
     println!("Optimal prices: {:?}", prices);
