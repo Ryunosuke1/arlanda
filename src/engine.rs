@@ -8,7 +8,6 @@
 //! For production use with endpoint failover:
 //!
 //! ```ignore
-//! use alloy::providers::ProviderBuilder;
 //! 
 //! let endpoints = vec![
 //!     "https://eth-mainnet.alchemyapi.io/v2/KEY1".parse().unwrap(),
@@ -262,6 +261,7 @@ fn run_topology_first_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pools::UniswapV2Pool;
     use alloy::providers::ProviderBuilder;
     use crate::pool::AnyPool;
 
@@ -337,8 +337,8 @@ mod tests {
 #[cfg(test)]
 mod discovery_filter_tests {
     use super::*;
-    use alloy::providers::ProviderBuilder;
     use crate::pools::UniswapV2Pool;
+    use alloy::providers::ProviderBuilder;
 
     fn addr(n: u8) -> Address {
         let mut bytes = [0u8; 20];
