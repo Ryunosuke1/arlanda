@@ -29,8 +29,7 @@ sol! {
 pub struct AavePool {
     pub chain: Chain,
     pub id: Address,
-    pub token0: Address,
-    pub token1: Address,
+    pub tokens: [Address; 2],
     pub token0_decimals: u8,
     pub token1_decimals: u8,
     pub reserve0: U256,
@@ -41,7 +40,7 @@ pub struct AavePool {
 
 impl AavePool {
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, fee_bps: u32) -> Self {
-        Self { chain, id, token0, token1, token0_decimals, token1_decimals, reserve0, reserve1, fee_bps, stale: false }
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, fee_bps, stale: false }
     }
 
     pub async fn refresh_many<P: Provider>(_provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
@@ -66,13 +65,14 @@ impl AavePool {
     }
 
     pub async fn balance_of<P: Provider>(&self, _provider: &P, token: Address) -> Result<U256, ArlandaError> {
-        if token == self.token0 { Ok(self.reserve0) }
-        else if token == self.token1 { Ok(self.reserve1) }
+        if token == self.tokens[0] { Ok(self.reserve0) }
+        else if token == self.tokens[1] { Ok(self.reserve1) }
         else { Err(ArlandaError::UnsupportedPair(token, Address::ZERO)) }
     }
 }
 
 impl Pool for AavePool {
+    fn tokens(&self) -> &[Address] { &self.tokens }
     fn quote_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
         if !self.supports_pair(token_in, token_out) {
             return Err(ArlandaError::Internal("Token pair not supported in this pool".to_string()));
@@ -83,7 +83,7 @@ impl Pool for AavePool {
         let amount_after_fee = amount_in - fee;
 
         // Basic AMM formula: x * y = k
-        let (reserve_in, reserve_out) = if token_in == self.token0 {
+        let (reserve_in, reserve_out) = if token_in == self.tokens[0] {
             (self.reserve0, self.reserve1)
         } else {
             (self.reserve1, self.reserve0)
@@ -109,16 +109,15 @@ impl Pool for AavePool {
     }
 
     fn supports_pair(&self, token_in: Address, token_out: Address) -> bool {
-        (token_in == self.token0 && token_out == self.token1) ||
-        (token_in == self.token1 && token_out == self.token0)
+        (token_in == self.tokens[0] && token_out == self.tokens[1]) ||
+        (token_in == self.tokens[1] && token_out == self.tokens[0])
     }
 
     fn metadata(&self) -> PoolMetadata {
         PoolMetadata {
             id: self.id,
             dex_type: DexType::Aave,
-            token0: self.token0,
-            token1: self.token1,
+            tokens: [self.tokens[0], self.tokens[1]],
             token0_decimals: self.token0_decimals,
             token1_decimals: self.token1_decimals,
             fee_bps: self.fee_bps,
@@ -164,7 +163,6 @@ impl Pool for AavePool {
 mod tests {
     use super::*;
     use crate::engine::Chain;
-    use alloy::primitives::address;
 
     #[test]
     fn test_aave_quote_swap() {

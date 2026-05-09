@@ -40,13 +40,14 @@ fn test_negative_cycle_discovery_and_max_hops() {
         units(1_000_000u64), units(800_000u64),
     ));
 
-    let graph = build_graph(&[p_ab, p_bc, p_ca]);
+    let graph = build_graph(&[p_ab, p_bc, p_ca], &TopologyConfig::default());
     let cfg = TopologyConfig {
         max_candidates: 8,
         max_hops: 8,
         search_budget: 10_000,
         overlap_threshold: 0.7,
-    };
+        allowed_tokens: None,
+        };
     let (cycles, report) = discover_candidates(&graph, &cfg);
 
     assert!(report.raw_cycle_count >= report.topk_cycle_count);
@@ -85,13 +86,14 @@ fn test_topk_limit_and_dedup() {
         )),
     ];
 
-    let graph = build_graph(&pools);
+    let graph = build_graph(&pools, &TopologyConfig::default());
     let cfg = TopologyConfig {
         max_candidates: 1,
         max_hops: 8,
         search_budget: 10_000,
         overlap_threshold: 0.7,
-    };
+        allowed_tokens: None,
+        };
     let (cycles, report) = discover_candidates(&graph, &cfg);
     assert!(report.dedup_cycle_count >= report.topk_cycle_count);
     assert!(cycles.len() <= 1);
@@ -118,13 +120,14 @@ fn test_search_budget_can_early_stop() {
         )),
     ];
 
-    let graph = build_graph(&pools);
+    let graph = build_graph(&pools, &TopologyConfig::default());
     let cfg = TopologyConfig {
         max_candidates: 4,
         max_hops: 8,
         search_budget: 1,
         overlap_threshold: 0.7,
-    };
+        allowed_tokens: None,
+        };
     let (_, report) = discover_candidates(&graph, &cfg);
     assert!(report.search_iterations <= 1);
     if report.search_iterations == 1 {

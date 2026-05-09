@@ -12,6 +12,7 @@ pub struct TopologyConfig {
     pub max_hops: usize,
     pub search_budget: usize,
     pub overlap_threshold: f64,
+    pub allowed_tokens: Option<HashSet<Address>>,
 }
 
 impl Default for TopologyConfig {
@@ -21,6 +22,7 @@ impl Default for TopologyConfig {
             max_hops: 8,
             search_budget: 10_000,
             overlap_threshold: 0.7,
+            allowed_tokens: None,
         }
     }
 }
@@ -81,11 +83,16 @@ pub fn marginal_weight(rate: f64, fee_bps: u32) -> Option<(f64, f64)> {
     Some((w, effective_rate))
 }
 
-pub fn build_graph(pools: &[AnyPool]) -> PoolGraph {
+pub fn build_graph(pools: &[AnyPool], config: &TopologyConfig) -> PoolGraph {
     let mut edges = Vec::new();
     let mut token_set = HashSet::new();
 
     for pool in pools {
+        if let Some(allowed) = &config.allowed_tokens {
+            if !pool.tokens().iter().all(|t| allowed.contains(t)) {
+                continue;
+            }
+        }
         if pool.is_stale() {
             continue;
         }
@@ -95,18 +102,18 @@ pub fn build_graph(pools: &[AnyPool]) -> PoolGraph {
             continue;
         }
 
-        token_set.insert(meta.token0);
-        token_set.insert(meta.token1);
+        token_set.insert(meta.tokens[0]);
+        token_set.insert(meta.tokens[1]);
 
         let probe_0_to_1 = default_probe(r0);
-        if let Ok(q) = pool.quote_swap(meta.token0, meta.token1, probe_0_to_1) {
+        if let Ok(q) = pool.quote_swap(meta.tokens[0], meta.tokens[1], probe_0_to_1) {
             if q.amount_out > U256::ZERO {
                 let mut rate = u256_to_f64(q.amount_out) / u256_to_f64(probe_0_to_1);
                 rate *= 10.0f64.powi(meta.token0_decimals as i32 - meta.token1_decimals as i32);
                 if let Some((weight, effective_rate)) = marginal_weight(rate, meta.fee_bps) {
                     edges.push(GraphEdge {
-                        from: meta.token0,
-                        to: meta.token1,
+                        from: meta.tokens[0],
+                        to: meta.tokens[1],
                         pool_id: meta.id,
                         weight,
                         raw_rate: rate,
@@ -118,14 +125,14 @@ pub fn build_graph(pools: &[AnyPool]) -> PoolGraph {
         }
 
         let probe_1_to_0 = default_probe(r1);
-        if let Ok(q) = pool.quote_swap(meta.token1, meta.token0, probe_1_to_0) {
+        if let Ok(q) = pool.quote_swap(meta.tokens[1], meta.tokens[0], probe_1_to_0) {
             if q.amount_out > U256::ZERO {
                 let mut rate = u256_to_f64(q.amount_out) / u256_to_f64(probe_1_to_0);
                 rate *= 10.0f64.powi(meta.token1_decimals as i32 - meta.token0_decimals as i32);
                 if let Some((weight, effective_rate)) = marginal_weight(rate, meta.fee_bps) {
                     edges.push(GraphEdge {
-                        from: meta.token1,
-                        to: meta.token0,
+                        from: meta.tokens[1],
+                        to: meta.tokens[0],
                         pool_id: meta.id,
                         weight,
                         raw_rate: rate,

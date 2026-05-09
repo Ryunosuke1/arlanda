@@ -8,7 +8,6 @@
 //! For production use with endpoint failover:
 //!
 //! ```ignore
-//! use alloy::providers::ProviderBuilder;
 //! 
 //! let endpoints = vec![
 //!     "https://eth-mainnet.alchemyapi.io/v2/KEY1".parse().unwrap(),
@@ -34,9 +33,9 @@ use crate::solver::{Solver, TradeInstruction};
 use crate::topology::{self, TopologyConfig};
 use crate::tx_decomposer;
 use crate::pool::AnyPool;
-use crate::discovery::AnyDiscovery;
 
 /// Supported blockchain networks.
+use crate::discovery::{AnyDiscovery, DiscoveryConfig};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chain {
     Ethereum,
@@ -61,6 +60,8 @@ pub struct RouteReport {
 pub struct Engine<P: Provider + Clone + 'static> {
     pub enumerator: PoolEnumerator<P>,
     pub discovery_targets: Vec<AnyDiscovery>,
+    pub discovery_config: DiscoveryConfig,
+    pub topology_config: TopologyConfig,
 }
 
 impl<P: Provider + Clone + 'static> Engine<P> {
@@ -69,6 +70,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         Self {
             enumerator: PoolEnumerator::new(provider),
             discovery_targets: Vec::new(),
+            discovery_config: DiscoveryConfig::default(),
+            topology_config: TopologyConfig::default(),
         }
     }
 
@@ -90,14 +93,14 @@ impl<P: Provider + Clone + 'static> Engine<P> {
 
         // 1. Discover pools from all registered discovery targets.
         for discovery in &self.discovery_targets {
-            let discovered = discovery.discover(provider, _chain).await?;
+            let discovered = discovery.discover(provider, _chain, &self.discovery_config).await?;
             pools.extend(discovered);
         }
 
         tracing::info!("discovered pools: {}", pools.len());
         for (i, pool) in pools.iter().take(5).enumerate() {
             let meta = pool.metadata();
-            tracing::info!("  pool[{}]: id={:?}, token0={:?}, token1={:?}", i, meta.id, meta.token0, meta.token1);
+            tracing::info!("  pool[{}]: id={:?}, token0={:?}, token1={:?}", i, meta.id, meta.tokens[0], meta.tokens[1]);
         }
 
         if pools.is_empty() {
@@ -112,8 +115,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         let mut adj_list: HashMap<Address, Vec<Address>> = HashMap::new();
         for pool in &pools {
             let meta = pool.metadata();
-            adj_list.entry(meta.token0).or_default().push(meta.token1);
-            adj_list.entry(meta.token1).or_default().push(meta.token0);
+            adj_list.entry(meta.tokens[0]).or_default().push(meta.tokens[1]);
+            adj_list.entry(meta.tokens[1]).or_default().push(meta.tokens[0]);
         }
 
         let mut reachable: HashSet<Address> = HashSet::new();
@@ -135,7 +138,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
 
         pools.retain(|pool| {
             let meta = pool.metadata();
-            reachable.contains(&meta.token0) && reachable.contains(&meta.token1)
+            reachable.contains(&meta.tokens[0]) && reachable.contains(&meta.tokens[1])
         });
 
         tracing::info!("pools after BFS filter: {}", pools.len());
@@ -153,7 +156,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         // 2. Refresh all pools to get the latest reserves/state.
         self.enumerator.refresh_pools(&mut pools).await?;
 
-        run_topology_first_pipeline(pools, _chain, profit_token, TopologyConfig::default())
+        run_topology_first_pipeline(pools, _chain, profit_token, self.topology_config.clone())
     }
 }
 
@@ -172,7 +175,7 @@ fn run_topology_first_pipeline(
     }
 
     // 4. Build global marginal graph and discover candidate cycles (topology-first).
-    let graph = topology::build_graph(&solver.pools);
+    let graph = topology::build_graph(&solver.pools, &topo_config);
     tracing::info!(
         "topology graph built: nodes={}, edges={}",
         graph.tokens.len(),
@@ -258,9 +261,8 @@ fn run_topology_first_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloy::providers::ProviderBuilder;
-    use crate::pool::AnyPool;
     use crate::pools::UniswapV2Pool;
+    use crate::pool::AnyPool;
 
     fn addr(n: u8) -> Address {
         let mut bytes = [0u8; 20];
@@ -306,6 +308,7 @@ mod tests {
             max_hops: 8,
             search_budget: 10_000,
             overlap_threshold: 0.8,
+            allowed_tokens: None,
         };
 
         let report = run_topology_first_pipeline(pools, Chain::Ethereum, profit_token, cfg).unwrap();
@@ -322,9 +325,56 @@ mod tests {
             max_hops: 8,
             search_budget: 0,
             overlap_threshold: 0.8,
+            allowed_tokens: None,
         };
 
         let err = run_topology_first_pipeline(pools, Chain::Ethereum, profit_token, cfg).unwrap_err();
         assert!(matches!(err, ArlandaError::NoArbitrageFound));
+    }
+}
+
+#[cfg(test)]
+mod discovery_filter_tests {
+    use super::*;
+    use crate::pools::UniswapV2Pool;
+
+    fn addr(n: u8) -> Address {
+        let mut bytes = [0u8; 20];
+        bytes[19] = n;
+        Address::from(bytes)
+    }
+
+    fn units(v: u64) -> U256 {
+        U256::from(v) * U256::from(10u128.pow(18))
+    }
+
+    #[test]
+    fn test_topology_defensive_filter() {
+        let a = addr(1);
+        let b = addr(2);
+        let c = addr(3);
+
+        let pools = vec![
+            AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(21), a, b, 18, 18, units(1000), units(1000))),
+            AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(22), b, c, 18, 18, units(1000), units(1000))),
+        ];
+
+        // Only allow A and B. Pool B-C should be filtered out.
+        let mut allowed = HashSet::new();
+        allowed.insert(a);
+        allowed.insert(b);
+
+        let mut config = TopologyConfig::default();
+        config.allowed_tokens = Some(allowed);
+
+        let graph = topology::build_graph(&pools, &config);
+
+        // Token C should not be in the graph
+        assert!(graph.tokens.contains(&a));
+        assert!(graph.tokens.contains(&b));
+        assert!(!graph.tokens.contains(&c));
+
+        // Only 2 edges (A->B and B->A) should exist. B-C edges should be gone.
+        assert_eq!(graph.edges.len(), 2);
     }
 }
