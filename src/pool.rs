@@ -56,6 +56,7 @@ pub trait Pool: Send + Sync {
     fn is_stale(&self) -> bool;
     fn reserves(&self) -> (U256, U256);
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64);
+    fn tokens(&self) -> Vec<Address>;
 }
 
 use crate::pools::{UniswapV2Pool, UniswapV3Pool, CurvePool, IdentityPool, AavePool, SkyPool};
@@ -139,6 +140,17 @@ impl AnyPool {
             Self::Identity(p) => p.compute_delta(p0, p1),
             Self::Aave(p) => p.compute_delta(p0, p1),
             Self::Sky(p) => p.compute_delta(p0, p1),
+        }
+    }
+
+    pub fn tokens(&self) -> Vec<Address> {
+        match self {
+            Self::UniswapV2(p) => p.tokens(),
+            Self::UniswapV3(p) => p.tokens(),
+            Self::Curve(p) => p.tokens(),
+            Self::Identity(p) => p.tokens(),
+            Self::Aave(p) => p.tokens(),
+            Self::Sky(p) => p.tokens(),
         }
     }
 

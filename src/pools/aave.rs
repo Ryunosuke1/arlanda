@@ -73,6 +73,7 @@ impl AavePool {
 }
 
 impl Pool for AavePool {
+    fn tokens(&self) -> Vec<Address> { vec![self.token0, self.token1] }
     fn quote_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
         if !self.supports_pair(token_in, token_out) {
             return Err(ArlandaError::Internal("Token pair not supported in this pool".to_string()));

@@ -12,6 +12,7 @@ pub struct TopologyConfig {
     pub max_hops: usize,
     pub search_budget: usize,
     pub overlap_threshold: f64,
+    pub allowed_tokens: Option<HashSet<Address>>,
 }
 
 impl Default for TopologyConfig {
@@ -21,6 +22,7 @@ impl Default for TopologyConfig {
             max_hops: 8,
             search_budget: 10_000,
             overlap_threshold: 0.7,
+            allowed_tokens: None,
         }
     }
 }
@@ -81,11 +83,16 @@ pub fn marginal_weight(rate: f64, fee_bps: u32) -> Option<(f64, f64)> {
     Some((w, effective_rate))
 }
 
-pub fn build_graph(pools: &[AnyPool]) -> PoolGraph {
+pub fn build_graph(pools: &[AnyPool], config: &TopologyConfig) -> PoolGraph {
     let mut edges = Vec::new();
     let mut token_set = HashSet::new();
 
     for pool in pools {
+        if let Some(allowed) = &config.allowed_tokens {
+            if !pool.tokens().iter().all(|t| allowed.contains(t)) {
+                continue;
+            }
+        }
         if pool.is_stale() {
             continue;
         }
