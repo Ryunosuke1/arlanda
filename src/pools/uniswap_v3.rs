@@ -1,6 +1,5 @@
 use alloy::primitives::{Address, U256};
 use alloy::sol;
-use alloy::sol_types::SolCall;
 use alloy::providers::Provider;
 use crate::engine::Chain;
 use crate::pool::{Pool, PoolMetadata, DexType, PoolType, QuoteResponse};
@@ -20,8 +19,7 @@ sol! {
 pub struct UniswapV3Pool {
     pub chain: Chain,
     pub id: Address,
-    pub token0: Address,
-    pub token1: Address,
+    pub tokens: [Address; 2],
     pub token0_decimals: u8,
     pub token1_decimals: u8,
     pub sqrt_price_x96: U256,
@@ -33,7 +31,7 @@ pub struct UniswapV3Pool {
 
 impl UniswapV3Pool {
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, sqrt_price_x96: U256, liquidity: u128, tick: i32, fee_bps: u32) -> Self {
-        Self { chain, id, token0, token1, token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_bps, stale: false }
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_bps, stale: false }
     }
 
     pub async fn refresh_many<P: Provider + Clone + 'static>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
@@ -86,14 +84,14 @@ impl UniswapV3Pool {
     pub async fn balance_of<P: Provider>(&self, _provider: &P, token: Address) -> Result<U256, ArlandaError> {
         // V3 doesn't have reserves in the same way, but we return virtual balances for the solver
         let (r0, r1) = self.reserves();
-        if token == self.token0 { Ok(r0) }
-        else if token == self.token1 { Ok(r1) }
+        if token == self.tokens[0] { Ok(r0) }
+        else if token == self.tokens[1] { Ok(r1) }
         else { Err(ArlandaError::UnsupportedPair(token, Address::ZERO)) }
     }
 }
 
 impl Pool for UniswapV3Pool {
-    fn tokens(&self) -> Vec<Address> { vec![self.token0, self.token1] }
+    fn tokens(&self) -> &[Address] { &self.tokens }
     fn quote_swap(&self, token_in: Address, _token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
         let sqrt_p = crate::pool::u256_to_f64(self.sqrt_price_x96) / (2.0f64.powi(96));
         let liq = self.liquidity as f64;
@@ -101,7 +99,7 @@ impl Pool for UniswapV3Pool {
         let fee_factor = 1.0 - (self.fee_bps as f64 / 1000000.0);
         let amount_in_after_fee = amount_in_f * fee_factor;
 
-        let amount_out_f = if token_in == self.token0 {
+        let amount_out_f = if token_in == self.tokens[0] {
             let next_inv_sqrt_p = (1.0 / sqrt_p) + (amount_in_after_fee / liq);
             let next_sqrt_p = 1.0 / next_inv_sqrt_p;
             liq * (sqrt_p - next_sqrt_p)
@@ -120,11 +118,11 @@ impl Pool for UniswapV3Pool {
     }
 
     fn supports_pair(&self, token_in: Address, token_out: Address) -> bool {
-        (token_in == self.token0 && token_out == self.token1) || (token_in == self.token1 && token_out == self.token0)
+        (token_in == self.tokens[0] && token_out == self.tokens[1]) || (token_in == self.tokens[1] && token_out == self.tokens[0])
     }
 
     fn metadata(&self) -> PoolMetadata {
-        PoolMetadata { id: self.id, dex_type: DexType::UniswapV3, token0: self.token0, token1: self.token1, token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_bps: self.fee_bps }
+        PoolMetadata { id: self.id, dex_type: DexType::UniswapV3, tokens: [self.tokens[0], self.tokens[1]], token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_bps: self.fee_bps }
     }
 
     fn pool_type(&self) -> PoolType { PoolType::AMM }
@@ -182,7 +180,6 @@ impl Pool for UniswapV3Pool {
 mod tests {
     use super::*;
     use crate::engine::Chain;
-    use alloy::primitives::address;
 
     #[test]
     fn test_uniswap_v3_quote_swap() {

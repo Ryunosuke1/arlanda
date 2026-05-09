@@ -100,7 +100,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         tracing::info!("discovered pools: {}", pools.len());
         for (i, pool) in pools.iter().take(5).enumerate() {
             let meta = pool.metadata();
-            tracing::info!("  pool[{}]: id={:?}, token0={:?}, token1={:?}", i, meta.id, meta.token0, meta.token1);
+            tracing::info!("  pool[{}]: id={:?}, token0={:?}, token1={:?}", i, meta.id, meta.tokens[0], meta.tokens[1]);
         }
 
         if pools.is_empty() {
@@ -115,8 +115,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         let mut adj_list: HashMap<Address, Vec<Address>> = HashMap::new();
         for pool in &pools {
             let meta = pool.metadata();
-            adj_list.entry(meta.token0).or_default().push(meta.token1);
-            adj_list.entry(meta.token1).or_default().push(meta.token0);
+            adj_list.entry(meta.tokens[0]).or_default().push(meta.tokens[1]);
+            adj_list.entry(meta.tokens[1]).or_default().push(meta.tokens[0]);
         }
 
         let mut reachable: HashSet<Address> = HashSet::new();
@@ -138,7 +138,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
 
         pools.retain(|pool| {
             let meta = pool.metadata();
-            reachable.contains(&meta.token0) && reachable.contains(&meta.token1)
+            reachable.contains(&meta.tokens[0]) && reachable.contains(&meta.tokens[1])
         });
 
         tracing::info!("pools after BFS filter: {}", pools.len());
@@ -262,7 +262,6 @@ fn run_topology_first_pipeline(
 mod tests {
     use super::*;
     use crate::pools::UniswapV2Pool;
-    use alloy::providers::ProviderBuilder;
     use crate::pool::AnyPool;
 
     fn addr(n: u8) -> Address {
@@ -338,7 +337,6 @@ mod tests {
 mod discovery_filter_tests {
     use super::*;
     use crate::pools::UniswapV2Pool;
-    use alloy::providers::ProviderBuilder;
 
     fn addr(n: u8) -> Address {
         let mut bytes = [0u8; 20];
