@@ -13,6 +13,7 @@ pub mod constants;
 pub use errors::ArlandaError;
 pub use pool::{Pool, PoolMetadata, PoolType, DexType, QuoteResponse};
 pub use solver::{Solver, SolverConfig, TradeInstruction};
+pub use topology::TopologyConfig;
 pub use enumerator::PoolEnumerator;
 pub use engine::{Engine, Chain};
-pub use discovery::{PoolDiscovery, uniswap_v2::UniswapV2Discovery, uniswap_v3::UniswapV3Discovery, curve::CurveDiscovery, aave::AaveDiscovery, sky::SkyDiscovery};
+pub use discovery::{PoolDiscovery, DiscoveryConfig, uniswap_v2::UniswapV2Discovery, uniswap_v3::UniswapV3Discovery, curve::CurveDiscovery, aave::AaveDiscovery, sky::SkyDiscovery};
