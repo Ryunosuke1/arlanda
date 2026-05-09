@@ -40,7 +40,7 @@ fn test_negative_cycle_discovery_and_max_hops() {
         units(1_000_000u64), units(800_000u64),
     ));
 
-    let graph = build_graph(&[p_ab, p_bc, p_ca], &TopologyConfig::default());
+    let graph = build_graph(&[p_ab, p_bc, p_ca], &TopologyConfig::unfiltered());
     let cfg = TopologyConfig {
         max_candidates: 8,
         max_hops: 8,
@@ -86,7 +86,7 @@ fn test_topk_limit_and_dedup() {
         )),
     ];
 
-    let graph = build_graph(&pools, &TopologyConfig::default());
+    let graph = build_graph(&pools, &TopologyConfig::unfiltered());
     let cfg = TopologyConfig {
         max_candidates: 1,
         max_hops: 8,
@@ -120,7 +120,7 @@ fn test_search_budget_can_early_stop() {
         )),
     ];
 
-    let graph = build_graph(&pools, &TopologyConfig::default());
+    let graph = build_graph(&pools, &TopologyConfig::unfiltered());
     let cfg = TopologyConfig {
         max_candidates: 4,
         max_hops: 8,

@@ -18,6 +18,14 @@ pub struct DiscoveryConfig {
     pub allowed_tokens: Option<HashSet<Address>>,
 }
 
+impl DiscoveryConfig {
+    pub fn unfiltered() -> Self {
+        Self {
+            allowed_tokens: None,
+        }
+    }
+}
+
 impl Default for DiscoveryConfig {
     fn default() -> Self {
         Self {
