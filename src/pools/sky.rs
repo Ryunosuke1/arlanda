@@ -16,8 +16,7 @@ sol! {
 pub struct SkyPool {
     pub chain: Chain,
     pub id: Address,
-    pub token0: Address,
-    pub token1: Address,
+    pub tokens: [Address; 2],
     pub token0_decimals: u8,
     pub token1_decimals: u8,
     pub reserve0: U256,
@@ -33,16 +32,12 @@ const RAY: u128 = 1_000_000_000_000_000_000_000_000_000u128;
 
 impl SkyPool {
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, fee_bps: u32) -> Self {
-        Self { chain, id, token0, token1, token0_decimals, token1_decimals, reserve0, reserve1, fee_bps, stale: false, rate: None }
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, fee_bps, stale: false, rate: None }
     }
 
     /// Create a 1:1 USDS/USDC pair
     pub fn usds_usdc_pair(chain: Chain, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8) -> Self {
-        Self {
-            chain,
-            id: Address::ZERO,
-            token0,
-            token1,
+        Self { chain, id: Address::ZERO, tokens: [token0, token1],
             token0_decimals,
             token1_decimals,
             reserve0: U256::MAX,
@@ -58,8 +53,7 @@ impl SkyPool {
         Self {
             chain,
             id: Address::ZERO,
-            token0: susds,
-            token1: usds,
+            tokens: [susds, usds],
             token0_decimals: susds_decimals,
             token1_decimals: usds_decimals,
             reserve0: U256::MAX,
@@ -81,7 +75,7 @@ impl SkyPool {
         if self.rate.is_some() {
             // sUSDS/USDS variable rate swap
             // Use token0 (sUSDS) as the vault address
-            let sky = ISky::new(self.token0, provider);
+            let sky = ISky::new(self.tokens[0], provider);
             
             // Query 1.0 sUSDS (1e18) to get its value in USDS
             match sky.convertToAssets(U256::from(1_000_000_000_000_000_000u128)).call().await {
@@ -91,7 +85,7 @@ impl SkyPool {
                     self.stale = false;
                 }
                 Err(e) => {
-                    tracing::warn!("Failed to refresh Sky rate for {:?}: {:?}", self.token0, e);
+                    tracing::warn!("Failed to refresh Sky rate for {:?}: {:?}", self.tokens[0], e);
                     self.stale = true;
                 }
             }
@@ -102,13 +96,14 @@ impl SkyPool {
     }
 
     pub async fn balance_of<P: Provider>(&self, _provider: &P, token: Address) -> Result<U256, ArlandaError> {
-        if token == self.token0 { Ok(self.reserve0) }
-        else if token == self.token1 { Ok(self.reserve1) }
+        if token == self.tokens[0] { Ok(self.reserve0) }
+        else if token == self.tokens[1] { Ok(self.reserve1) }
         else { Err(ArlandaError::UnsupportedPair(token, Address::ZERO)) }
     }
 }
 
 impl Pool for SkyPool {
+    fn tokens(&self) -> &[Address] { &self.tokens }
     fn quote_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
         if !self.supports_pair(token_in, token_out) {
             return Err(ArlandaError::Internal("Token pair not supported in this pool".to_string()));
@@ -119,7 +114,7 @@ impl Pool for SkyPool {
         if let Some(rate) = self.rate {
             // sUSDS/USDS variable rate swap
             // rate is in RAY (1 RAY = 1e27)
-            let amount_out = if token_in == self.token0 {
+            let amount_out = if token_in == self.tokens[0] {
                 // sUSDS -> USDS: (sUSDS amount * rate) / 1e27 = USDS amount
                 // Actually Sky rate is usually Assets per Share.
                 // convertToAssets(shares) = shares * rate / 1e18 (if decimals are 18)
@@ -140,7 +135,7 @@ impl Pool for SkyPool {
         }
 
         // 1:1 pair (USDS/USDC)
-        let amount_out = if token_in == self.token0 {
+        let amount_out = if token_in == self.tokens[0] {
             // token0 -> token1 (e.g. USDS 18 dec -> USDC 6 dec)
             if self.token0_decimals >= self.token1_decimals {
                 amount_in / U256::from(10u128.pow((self.token0_decimals - self.token1_decimals) as u32))
@@ -164,16 +159,15 @@ impl Pool for SkyPool {
     }
 
     fn supports_pair(&self, token_in: Address, token_out: Address) -> bool {
-        (token_in == self.token0 && token_out == self.token1) ||
-        (token_in == self.token1 && token_out == self.token0)
+        (token_in == self.tokens[0] && token_out == self.tokens[1]) ||
+        (token_in == self.tokens[1] && token_out == self.tokens[0])
     }
 
     fn metadata(&self) -> PoolMetadata {
         PoolMetadata {
             id: self.id,
             dex_type: DexType::Sky,
-            token0: self.token0,
-            token1: self.token1,
+            tokens: [self.tokens[0], self.tokens[1]],
             token0_decimals: self.token0_decimals,
             token1_decimals: self.token1_decimals,
             fee_bps: self.fee_bps,
@@ -227,7 +221,6 @@ impl Pool for SkyPool {
 mod tests {
     use super::*;
     use crate::engine::Chain;
-    use alloy::primitives::address;
 
     #[test]
     fn test_sky_usds_usdc_quote() {
