@@ -30,7 +30,8 @@ use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
 use crate::errors::ArlandaError;
 use crate::enumerator::PoolEnumerator;
-use crate::solver::{Solver, SolverConfig, TradeInstruction};
+use crate::solver::{Solver, TradeInstruction};
+use crate::topology::{self, TopologyConfig};
 use crate::tx_decomposer;
 use crate::pool::AnyPool;
 use crate::discovery::AnyDiscovery;
@@ -152,109 +153,178 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         // 2. Refresh all pools to get the latest reserves/state.
         self.enumerator.refresh_pools(&mut pools).await?;
 
-        // 3. Initialize the Solver with the refreshed pools.
-        let mut solver = Solver::new(pools, _chain)?;
+        run_topology_first_pipeline(pools, _chain, profit_token, TopologyConfig::default())
+    }
+}
 
-        /* Enable WGPU acceleration if we have a significant number of pools.
-        if solver.pools.len() > 100 {
-            if let Err(e) = solver.enable_acceleration().await {
-                tracing::warn!("failed to enable GPU acceleration: {}. Falling back to CPU.", e);
-            } else {
-                tracing::info!("GPU acceleration enabled via WGPU");
-            }
-        }
-        */
+fn run_topology_first_pipeline(
+    pools: Vec<AnyPool>,
+    chain: Chain,
+    profit_token: Address,
+    topo_config: TopologyConfig,
+) -> Result<RouteReport, ArlandaError> {
+    // 3. Initialize the Solver with the refreshed pools.
+    let solver = Solver::new(pools, chain)?;
 
-        tracing::info!("solver initialized with {} tokens", solver.tokens.len());
-        for &token in solver.tokens.iter().take(5) {
-            tracing::info!("  token: {:?}", token);
-        }
+    tracing::info!("solver initialized with {} tokens", solver.tokens.len());
+    for &token in solver.tokens.iter().take(5) {
+        tracing::info!("  token: {:?}", token);
+    }
 
-        // 4. Fetch initial log-prices with on-chain fallback (V3 TWAP → Chainlink → zero-init)
-        // and execute Newton-Raphson.
-        let mut config = SolverConfig::default();
-        config.tolerance = 1e-10; // Tighten tolerance significantly for unitless residuals
-        
-        // Use Chainlink Feed Registry (mainnet) for dynamic base/quote resolution.
-        let chainlink_registry = Solver::get_default_chainlink_feed_registry();
-        tracing::info!("using chainlink feed registry: {:?}", chainlink_registry);
+    // 4. Build global marginal graph and discover candidate cycles (topology-first).
+    let graph = topology::build_graph(&solver.pools);
+    tracing::info!(
+        "topology graph built: nodes={}, edges={}",
+        graph.tokens.len(),
+        graph.edges.len()
+    );
+    let (candidates, topo_report) = topology::discover_candidates(&graph, &topo_config);
+    tracing::info!(
+        "topology candidates: raw={}, dedup={}, topk={}, budget_exhausted={}, max_hops={}",
+        topo_report.raw_cycle_count,
+        topo_report.dedup_cycle_count,
+        topo_report.topk_cycle_count,
+        topo_report.budget_exhausted,
+        topo_config.max_hops
+    );
 
-        let initial_log_prices_opt = match solver
-            .fetch_initial_log_prices_with_fallback(provider, chainlink_registry, profit_token)
-            .await
-        {
-            Ok(v) => Some(v),
+    if candidates.is_empty() {
+        tracing::info!("no candidate cycle found for profit token {:?}", profit_token);
+        return Err(ArlandaError::NoArbitrageFound);
+    }
+
+    // 5. Per-candidate local optimization and exact simulation.
+    let mut profitable_cycles: Vec<(U256, Vec<TradeInstruction>)> = Vec::new();
+    for candidate in &candidates {
+        tracing::info!(
+            "candidate cycle: hops={}, weight={:.6e}, multiplier={:.6e}, pools={:?}",
+            candidate.hop_count,
+            candidate.total_weight,
+            candidate.estimated_multiplier,
+            candidate.pool_path
+        );
+        let local = match solver.optimize_candidate_cycle(candidate) {
+            Ok(v) => v,
             Err(e) => {
-                tracing::warn!("failed to fetch initial prices with fallback: {}", e);
-                None
+                tracing::debug!("local optimization failed: {}", e);
+                continue;
             }
         };
+        tracing::info!(
+            "local optimization: converged={}, iterations={}, estimated_profit={}",
+            local.converged,
+            local.iterations,
+            local.estimated_profit
+        );
 
-        let prices = solver.newton_raphson(profit_token, config, initial_log_prices_opt.as_ref()).await?;
-
-        // 5. Extract trade instructions.
-        let instructions = solver.extract_arbitrage(&prices);
-
-        tracing::info!("extracted {} trade instructions", instructions.len());
-
-        if instructions.is_empty() {
-            tracing::info!("no arbitrage instructions extracted for profit token {:?}", profit_token);
-            return Err(ArlandaError::NoArbitrageFound);
+        if local.instructions.is_empty() {
+            continue;
         }
 
-        // 6. Optionally simulate instructions (eth_call semantics) using local pool quotes.
-        // This intentionally does not send transactions — it only simulates outcomes.
-        let _sim_results = tx_decomposer::simulate_calls(provider, &instructions, &solver.pools).await?;
-
-        // 6b. Reconstruct each instruction as a non-negative combination of cycles
-        // and simulate the composed (reconstructed) set to obtain an on-simulator
-        // estimate of net profit without broadcasting transactions.
-        // 6b. Decompose the aggregate flow into atomic cycles using the peeling method.
-        let reconstructed_cycles = tx_decomposer::decompose_flow(&instructions);
-        tracing::info!("decomposed flow into {} atomic cycles", reconstructed_cycles.len());
-
-        let mut final_reconstructed_cycles = Vec::new();
-        let mut estimated_net_profit_u256 = U256::ZERO;
-
-        for cycle in reconstructed_cycles {
-            // Re-simulate each cycle to get exact chained amounts (accounting for slippage/fees)
-            if let Ok((final_out, simulated_legs)) = tx_decomposer::simulate_cycle_amount(cycle[0].amount_in, &cycle, &solver.pools) {
-                if final_out > cycle[0].amount_in {
-                    let profit = final_out - cycle[0].amount_in;
-                    estimated_net_profit_u256 = estimated_net_profit_u256.saturating_add(profit);
-                    final_reconstructed_cycles.push(simulated_legs);
-                }
+        let exact_template: Vec<TradeInstruction> = local.instructions.iter().map(|leg| TradeInstruction {
+            pool_id: leg.pool_id,
+            token_in: leg.token_in,
+            token_out: leg.token_out,
+            amount_in: U256::ZERO,
+            amount_out: U256::ZERO,
+        }).collect();
+        let initial_in = local.instructions[0].amount_in;
+        if let Ok((final_out, simulated_legs)) = tx_decomposer::simulate_cycle_amount(initial_in, &exact_template, &solver.pools) {
+            if final_out > initial_in {
+                profitable_cycles.push((final_out - initial_in, simulated_legs));
             }
         }
-
-        if !final_reconstructed_cycles.is_empty() {
-            tracing::info!("estimated profit from simulated cycles: {}", estimated_net_profit_u256);
-        }
-
-        // 7. Calculate net profit for the bot's decision making. Prefer the simulated
-        // reconstructed estimate (no on-chain send). 
-        // We REMOVE the fallback to solver's internal model because it can be highly unrealistic
-        // when the solver hasn't converged or when compute_delta and quote_swap diverge.
-        if final_reconstructed_cycles.is_empty() {
-            return Err(ArlandaError::NoArbitrageFound);
-        }
-
-        Ok(RouteReport {
-            instructions: final_reconstructed_cycles,
-            profit_token,
-            estimated_net_profit: estimated_net_profit_u256,
-        })
     }
+
+    if profitable_cycles.is_empty() {
+        return Err(ArlandaError::NoArbitrageFound);
+    }
+
+    profitable_cycles.sort_by(|a, b| b.0.cmp(&a.0));
+    // NOTE: This sum assumes cycle independence; overlapping pools can reduce realized
+    // profit if executed sequentially due to reserve state interactions.
+    let estimated_net_profit_u256 = profitable_cycles.iter().fold(U256::ZERO, |acc, (p, _)| acc.saturating_add(*p));
+    let final_reconstructed_cycles: Vec<Vec<TradeInstruction>> = profitable_cycles.into_iter().map(|(_, c)| c).collect();
+
+    tracing::info!("estimated profit from simulated cycles: {}", estimated_net_profit_u256);
+
+    Ok(RouteReport {
+        instructions: final_reconstructed_cycles,
+        profit_token,
+        estimated_net_profit: estimated_net_profit_u256,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloy::providers::ProviderBuilder;
+    use crate::pool::AnyPool;
+    use crate::pools::UniswapV2Pool;
+
+    fn addr(n: u8) -> Address {
+        let mut bytes = [0u8; 20];
+        bytes[19] = n;
+        Address::from(bytes)
+    }
+
+    fn units(v: u64) -> U256 {
+        U256::from(v) * U256::from(10u128.pow(18))
+    }
+
+    fn make_two_cycle_fixture() -> (Vec<AnyPool>, Address) {
+        let a = addr(1);
+        let b = addr(2);
+        let c = addr(3);
+        let d = addr(4);
+        let e = addr(5);
+
+        let pools = vec![
+            // Cycle 1: A->B->C->A
+            AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(21), a, b, 18, 18, units(1_000_000), units(1_400_000))),
+            AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(22), b, c, 18, 18, units(1_000_000), units(1_350_000))),
+            AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(23), c, a, 18, 18, units(1_000_000), units(650_000))),
+            // Cycle 2: A->D->E->A
+            AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(24), a, d, 18, 18, units(1_000_000), units(1_450_000))),
+            AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(25), d, e, 18, 18, units(1_000_000), units(1_300_000))),
+            AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(26), e, a, 18, 18, units(1_000_000), units(700_000))),
+        ];
+        (pools, a)
+    }
 
     #[tokio::test]
     async fn test_engine_init() {
         let provider = ProviderBuilder::new().connect_http("http://localhost:8545".parse().unwrap());
         let _engine = Engine::new(provider);
+    }
+
+    #[test]
+    fn test_topology_pipeline_respects_candidate_limit() {
+        let (pools, profit_token) = make_two_cycle_fixture();
+        let cfg = TopologyConfig {
+            max_candidates: 1,
+            max_hops: 8,
+            search_budget: 10_000,
+            overlap_threshold: 0.8,
+        };
+
+        let report = run_topology_first_pipeline(pools, Chain::Ethereum, profit_token, cfg).unwrap();
+        assert!(!report.instructions.is_empty());
+        assert!(report.instructions.len() <= 1);
+        assert!(report.estimated_net_profit > U256::ZERO);
+    }
+
+    #[test]
+    fn test_topology_pipeline_budget_controls_candidate_discovery() {
+        let (pools, profit_token) = make_two_cycle_fixture();
+        let cfg = TopologyConfig {
+            max_candidates: 8,
+            max_hops: 8,
+            search_budget: 0,
+            overlap_threshold: 0.8,
+        };
+
+        let err = run_topology_first_pipeline(pools, Chain::Ethereum, profit_token, cfg).unwrap_err();
+        assert!(matches!(err, ArlandaError::NoArbitrageFound));
     }
 }
