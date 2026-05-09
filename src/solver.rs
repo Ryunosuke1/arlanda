@@ -139,8 +139,8 @@ impl Solver {
         let mut tokens_set = HashSet::new();
         for pool in &pools {
             let meta = pool.metadata();
-            tokens_set.insert(meta.token0);
-            tokens_set.insert(meta.token1);
+            tokens_set.insert(meta.tokens[0]);
+            tokens_set.insert(meta.tokens[1]);
         }
 
         let mut tokens: Vec<Address> = tokens_set.into_iter().collect();
@@ -151,8 +151,8 @@ impl Solver {
         let mut scales = vec![0.0; tokens.len()];
         for pool in &pools {
             let meta = pool.metadata();
-            let idx0 = token_to_idx[&meta.token0];
-            let idx1 = token_to_idx[&meta.token1];
+            let idx0 = token_to_idx[&meta.tokens[0]];
+            let idx1 = token_to_idx[&meta.tokens[1]];
 
             let (r0, r1) = pool.reserves();
             scales[idx0] += crate::pool::u256_to_f64(r0);
@@ -190,8 +190,8 @@ impl Solver {
                     crate::pool::DexType::UniswapV3 => 2,
                     _ => 99, // Unknown
                 },
-                token0_idx: self.token_to_idx[&meta.token0] as u32,
-                token1_idx: self.token_to_idx[&meta.token1] as u32,
+                token0_idx: self.token_to_idx[&meta.tokens[0]] as u32,
+                token1_idx: self.token_to_idx[&meta.tokens[1]] as u32,
                 fee_bps: meta.fee_bps,
                 reserve0: match p {
                     crate::pool::AnyPool::UniswapV3(v3) => v3.liquidity as f32,
@@ -214,8 +214,8 @@ impl Solver {
 
         for pool in &self.pools {
             let meta = pool.metadata();
-            let idx0 = *self.token_to_idx.get(&meta.token0).ok_or_else(|| ArlandaError::Internal("token0 not found".to_string()))?;
-            let idx1 = *self.token_to_idx.get(&meta.token1).ok_or_else(|| ArlandaError::Internal("token1 not found".to_string()))?;
+            let idx0 = *self.token_to_idx.get(&meta.tokens[0]).ok_or_else(|| ArlandaError::Internal("token0 not found".to_string()))?;
+            let idx1 = *self.token_to_idx.get(&meta.tokens[1]).ok_or_else(|| ArlandaError::Internal("token1 not found".to_string()))?;
 
             let p0 = prices[idx0];
             let p1 = prices[idx1];
@@ -402,8 +402,8 @@ impl Solver {
             let mut decimals = 18u8;
             for pool in &self.pools {
                 let meta = pool.metadata();
-                if meta.token0 == token { decimals = meta.token0_decimals; break; }
-                if meta.token1 == token { decimals = meta.token1_decimals; break; }
+                if meta.tokens[0] == token { decimals = meta.token0_decimals; break; }
+                if meta.tokens[1] == token { decimals = meta.token1_decimals; break; }
             }
 
             pool_info.push((token, token < usdc_token, decimals));
@@ -606,11 +606,11 @@ impl Solver {
 
             for pool in &self.pools {
                 let meta = pool.metadata();
-                if meta.dex_type == crate::pool::DexType::UniswapV2 && (meta.token0 == token || meta.token1 == token) {
-                    let other = if meta.token0 == token { meta.token1 } else { meta.token0 };
+                if meta.dex_type == crate::pool::DexType::UniswapV2 && (meta.tokens[0] == token || meta.tokens[1] == token) {
+                    let other = if meta.tokens[0] == token { meta.tokens[1] } else { meta.tokens[0] };
                     if let Some(&other_price) = final_prices.get(&other) {
                         let (r0, r1) = pool.reserves();
-                        let reserve = if meta.token0 == token { r0 } else { r1 };
+                        let reserve = if meta.tokens[0] == token { r0 } else { r1 };
                         if reserve > max_reserve {
                             max_reserve = reserve;
                             best_v2_pool = Some((pool, other_price));
@@ -622,8 +622,8 @@ impl Solver {
             if let Some((pool, other_price)) = best_v2_pool {
                 let (r0, r1) = pool.reserves();
                 let meta = pool.metadata();
-                let r_token = if meta.token0 == token { crate::pool::u256_to_f64(r0) } else { crate::pool::u256_to_f64(r1) };
-                let r_other = if meta.token0 == token { crate::pool::u256_to_f64(r1) } else { crate::pool::u256_to_f64(r0) };
+                let r_token = if meta.tokens[0] == token { crate::pool::u256_to_f64(r0) } else { crate::pool::u256_to_f64(r1) };
+                let r_other = if meta.tokens[0] == token { crate::pool::u256_to_f64(r1) } else { crate::pool::u256_to_f64(r0) };
                 
                 if r_token > 0.0 {
                     let spot_price_relative = r_other / r_token;
@@ -650,7 +650,7 @@ impl Solver {
             let original_pool_count = self.pools.len();
             self.pools.retain(|pool| {
                 let meta = pool.metadata();
-                !unpriced_tokens.contains(&meta.token0) && !unpriced_tokens.contains(&meta.token1)
+                !unpriced_tokens.contains(&meta.tokens[0]) && !unpriced_tokens.contains(&meta.tokens[1])
             });
             tracing::info!("Filtered pools: {} -> {}", original_pool_count, self.pools.len());
             
@@ -658,8 +658,8 @@ impl Solver {
             let mut remaining_tokens: std::collections::HashSet<Address> = std::collections::HashSet::new();
             for pool in &self.pools {
                 let meta = pool.metadata();
-                remaining_tokens.insert(meta.token0);
-                remaining_tokens.insert(meta.token1);
+                remaining_tokens.insert(meta.tokens[0]);
+                remaining_tokens.insert(meta.tokens[1]);
             }
             
             let mut new_tokens: Vec<Address> = remaining_tokens.into_iter().collect();
@@ -675,10 +675,10 @@ impl Solver {
             for pool in &self.pools {
                 let (r0, r1) = pool.reserves();
                 let meta = pool.metadata();
-                if let Some(&idx0) = token_to_idx_local.get(&meta.token0) {
+                if let Some(&idx0) = token_to_idx_local.get(&meta.tokens[0]) {
                     self.scales[idx0] = self.scales[idx0].max(crate::pool::u256_to_f64(r0));
                 }
-                if let Some(&idx1) = token_to_idx_local.get(&meta.token1) {
+                if let Some(&idx1) = token_to_idx_local.get(&meta.tokens[1]) {
                     self.scales[idx1] = self.scales[idx1].max(crate::pool::u256_to_f64(r1));
                 }
             }
@@ -828,11 +828,11 @@ impl Solver {
         let mut instructions = Vec::new();
         for pool in &self.pools {
             let meta = pool.metadata();
-            let idx0 = match self.token_to_idx.get(&meta.token0) {
+            let idx0 = match self.token_to_idx.get(&meta.tokens[0]) {
                 Some(&i) => i,
                 None => continue,
             };
-            let idx1 = match self.token_to_idx.get(&meta.token1) {
+            let idx1 = match self.token_to_idx.get(&meta.tokens[1]) {
                 Some(&i) => i,
                 None => continue,
             };
@@ -874,13 +874,13 @@ impl Solver {
 
             if delta0 > dust_threshold && delta1 < -dust_threshold {
                 instructions.push(TradeInstruction {
-                    pool_id: meta.id, token_in: meta.token0, token_out: meta.token1,
+                    pool_id: meta.id, token_in: meta.tokens[0], token_out: meta.tokens[1],
                     amount_in: U256::from(to_u128(delta0)),
                     amount_out: U256::from(to_u128(-delta1)),
                 });
             } else if delta1 > dust_threshold && delta0 < -dust_threshold {
                 instructions.push(TradeInstruction {
-                    pool_id: meta.id, token_in: meta.token1, token_out: meta.token0,
+                    pool_id: meta.id, token_in: meta.tokens[1], token_out: meta.tokens[0],
                     amount_in: U256::from(to_u128(delta1)),
                     amount_out: U256::from(to_u128(-delta0)),
                 });
@@ -917,7 +917,7 @@ impl Solver {
                 .ok_or_else(|| ArlandaError::Internal("pool missing for local optimization".to_string()))?;
             let (r0, r1) = pool.reserves();
             let meta = pool.metadata();
-            let reserve_in = if leg.token_in == meta.token0 { r0 } else { r1 };
+            let reserve_in = if leg.token_in == meta.tokens[0] { r0 } else { r1 };
             // Cap candidate-cycle trade size to 1/20 (5%) of each leg reserve.
             let cap = reserve_in / U256::from(MAX_TRADE_FRACTION);
             if cap < max_input {
