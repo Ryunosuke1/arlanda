@@ -90,10 +90,17 @@ impl<P: Provider + Clone + 'static> Engine<P> {
     ) -> Result<RouteReport, ArlandaError> {
         let provider = &self.enumerator.provider;
         let mut pools: Vec<AnyPool> = vec![];
+        let mut discovery_config = self.discovery_config.clone();
+        let mut topology_config = self.topology_config.clone();
+
+        if _chain != Chain::Ethereum {
+            discovery_config.allowed_tokens = None;
+            topology_config.allowed_tokens = None;
+        }
 
         // 1. Discover pools from all registered discovery targets.
         for discovery in &self.discovery_targets {
-            let discovered = discovery.discover(provider, _chain, &self.discovery_config).await?;
+            let discovered = discovery.discover(provider, _chain, &discovery_config).await?;
             pools.extend(discovered);
         }
 
@@ -156,7 +163,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         // 2. Refresh all pools to get the latest reserves/state.
         self.enumerator.refresh_pools(&mut pools).await?;
 
-        run_topology_first_pipeline(pools, _chain, profit_token, self.topology_config.clone())
+        run_topology_first_pipeline(pools, _chain, profit_token, topology_config)
     }
 }
 
@@ -260,6 +267,7 @@ fn run_topology_first_pipeline(
 
 #[cfg(test)]
 mod tests {
+    use alloy::providers::ProviderBuilder;
     use super::*;
     use crate::pools::UniswapV2Pool;
     use crate::pool::AnyPool;
