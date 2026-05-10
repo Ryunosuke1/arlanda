@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use alloy::primitives::{Address, U256};
+use serde::Serialize;
 
 use crate::pool::{u256_to_f64, AnyPool};
 use crate::constants::default_ethereum_token_set;
@@ -40,7 +41,7 @@ impl Default for TopologyConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct GraphEdge {
     pub from: Address,
     pub to: Address,
@@ -51,13 +52,13 @@ pub struct GraphEdge {
     pub fee_bps: u32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PoolGraph {
     pub tokens: Vec<Address>,
     pub edges: Vec<GraphEdge>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct CandidateCycle {
     pub token_path: Vec<Address>,
     pub pool_path: Vec<Address>,
@@ -66,7 +67,7 @@ pub struct CandidateCycle {
     pub hop_count: usize,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct TopologyReport {
     pub node_count: usize,
     pub edge_count: usize,
