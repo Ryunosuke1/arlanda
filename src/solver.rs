@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use nalgebra::{DMatrix, DVector};
 use alloy::providers::Provider;
 use alloy::sol;
+use serde::Serialize;
 use crate::pool::AnyPool;
 use crate::errors::ArlandaError;
 use crate::accelerator::wgpu_backend::WgpuAccelerator;
@@ -16,6 +17,8 @@ use crate::constants;
 use rayon::prelude::*;
 use alloy::sol_types::SolCall;
 
+#[cfg(feature = "ipopt-solver")]
+use ipopt::{BasicProblem, ConstrainedProblem, Index, Ipopt, Number, SolveStatus};
 
 // ABI for Chainlink Feed Registry
 sol! {
@@ -83,9 +86,10 @@ pub struct Solver {
     pub scales: Vec<f64>,
     pub accelerator: Option<WgpuAccelerator>,
     pub chain: crate::engine::Chain,
+    pub diagnostics: Option<SolverDiagnostics>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SolverConfig {
     /// Maximum number of iterations for the Newton-Raphson solver.
     pub max_iterations: usize,
@@ -98,14 +102,48 @@ pub struct SolverConfig {
     pub learning_rate: f64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct IterationDiagnostics {
+    pub iteration: usize,
+    pub residual_norm: f64,
+    pub rms_norm: f64,
+    pub jacobian_condition_number: f64,
+    pub step_norm: f64,
+    pub step_max_delta: f64,
+    pub step_clipped: bool,
+    pub learning_rate: f64,
+    pub backtrack_count: usize,
+    pub accepted: bool,
+    pub top_residuals: Vec<(usize, f64, String)>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SolverDiagnostics {
+    pub n_tokens: usize,
+    pub n_pools: usize,
+    pub config: SolverConfig,
+    pub iterations: Vec<IterationDiagnostics>,
+    pub converged: bool,
+    pub final_residual_norm: f64,
+}
+
 impl Default for SolverConfig {
     fn default() -> Self {
         Self {
             max_iterations: 100,
             tolerance: 1e-6,
-            learning_rate: 0.2, // Very conservative
+            learning_rate: 0.2,
         }
     }
+}
+
+fn estimate_condition_number(mat: &DMatrix<f64>) -> f64 {
+    let svd = mat.clone().svd(true, true);
+    let s = svd.singular_values;
+    if s.len() < 2 || s[s.len() - 1] <= 0.0 {
+        return f64::INFINITY;
+    }
+    s[0] / s[s.len() - 1]
 }
 
 impl Solver {
@@ -158,6 +196,7 @@ impl Solver {
             scales,
             accelerator: None,
             chain,
+            diagnostics: None,
         })
     }
 
@@ -210,21 +249,17 @@ impl Solver {
 
             let (delta0, delta1) = pool.compute_delta(p0, p1);
 
-            // Cap delta to reserves to prevent numerical explosion during Newton iterations
             let (r0, r1) = pool.reserves();
             let r0_f = crate::pool::u256_to_f64(r0);
             let r1_f = crate::pool::u256_to_f64(r1);
-            
-            let d0_capped = delta0.max(-r0_f * 0.9).min(r0_f * 2.0);
-            let d1_capped = delta1.max(-r1_f * 0.9).min(r1_f * 2.0);
 
             if delta0.abs() > r0_f * 2.0 || delta1.abs() > r1_f * 2.0 {
-                tracing::debug!("Pool produced extreme delta (capped): id={:?}, d0={:.4e}, d1={:.4e}, p0={:.4e}, p1={:.4e}", 
-                    meta.id, d0_capped, d1_capped, p0, p1);
+                tracing::debug!("Pool produced extreme delta (uncapped): id={:?}, d0={:.4e}, d1={:.4e}, p0={:.4e}, p1={:.4e}", 
+                    meta.id, delta0, delta1, p0, p1);
             }
 
-            total_output[idx0] += d0_capped;
-            total_output[idx1] += d1_capped;
+            total_output[idx0] += delta0;
+            total_output[idx1] += delta1;
         }
 
         Ok(total_output)
@@ -249,7 +284,7 @@ impl Solver {
                 let mut residuals = Vec::with_capacity(self.tokens.len() - 1);
                 for i in 0..self.tokens.len() {
                     if i == target_token_idx { continue; }
-                    residuals.push(res_f32[i] as f64 / self.scales[i]);
+                    residuals.push((res_f32[i] as f64 / self.scales[i]).asinh());
                 }
                 results.push(DVector::from_vec(residuals));
             }
@@ -264,7 +299,7 @@ impl Solver {
                 let mut residuals = Vec::with_capacity(self.tokens.len() - 1);
                 for i in 0..self.tokens.len() {
                     if i == target_token_idx { continue; }
-                    residuals.push(output[i] / self.scales[i]);
+                    residuals.push((output[i] / self.scales[i]).asinh());
                 }
                 DVector::from_vec(residuals)
             })
@@ -287,7 +322,7 @@ impl Solver {
         let mut h_values = Vec::with_capacity(n);
 
         for j in 0..n {
-            let h = 1e-4 * (1.0 + log_prices[j].abs()); // Increased h for better sensitivity
+            let h = Self::log_price_fd_step(log_prices[j]);
             h_values.push(h);
 
             let mut lp_plus = log_prices.clone();
@@ -313,9 +348,16 @@ impl Solver {
             }
         }
 
+        // Use median instead of mean to prevent massive outlier diagonals from ruining regularization
+        let mut diags: Vec<f64> = (0..n).map(|i| jacobian[(i, i)].abs()).collect();
+        diags.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median_abs_diag = if n > 0 { diags[n / 2] } else { 1.0 };
+        let lambda = (0.01 * median_abs_diag.max(1e-10)).max(1e-6);
         for i in 0..n {
-            jacobian[(i, i)] += 1e-3; // Increased regularization for large networks
+            jacobian[(i, i)] += lambda;
         }
+        tracing::info!("  Jacobian regularization lambda={:.4e}, median_diag={:.4e}, cond_estimate={:.4e}",
+            lambda, median_abs_diag, estimate_condition_number(&jacobian));
 
         Ok(jacobian)
     }
@@ -332,6 +374,52 @@ impl Solver {
             }
         }
         full_prices
+    }
+
+    /// Finite-difference step for log-price Jacobian columns (`compute_jacobian` style).
+    fn log_price_fd_step(log_v: f64) -> f64 {
+        1e-7 * (1.0 + log_v.abs())
+    }
+
+    /// Build full linear price vector from free log-prices (CPU, no async).
+    pub fn full_prices_from_log_slice(
+        &self,
+        log_prices: &[f64],
+        target_token_idx: usize,
+    ) -> Result<DVector<f64>, ArlandaError> {
+        let n_free = self.tokens.len().saturating_sub(1);
+        if log_prices.len() != n_free {
+            return Err(ArlandaError::SolverError("log_prices length mismatch".to_string()));
+        }
+        let mut full_prices = DVector::zeros(self.tokens.len());
+        let mut k = 0usize;
+        for i in 0..self.tokens.len() {
+            if i == target_token_idx {
+                full_prices[i] = 1.0;
+            } else {
+                full_prices[i] = log_prices[k].exp();
+                k += 1;
+            }
+        }
+        Ok(full_prices)
+    }
+
+    /// Asinh-scaled residuals from log-prices alone (CPU, no RPC / GPU batching).
+    pub fn residual_from_log_prices_sync(
+        &self,
+        log_prices: &[f64],
+        target_token_idx: usize,
+    ) -> Result<Vec<f64>, ArlandaError> {
+        let full_prices = self.full_prices_from_log_slice(log_prices, target_token_idx)?;
+        let output = self.compute_output(&full_prices)?;
+        let mut residuals = Vec::with_capacity(self.tokens.len().saturating_sub(1));
+        for i in 0..self.tokens.len() {
+            if i == target_token_idx {
+                continue;
+            }
+            residuals.push((output[i] / self.scales[i]).asinh());
+        }
+        Ok(residuals)
     }
 
     /// Fetch prices from Uniswap V3 TWAP (Time-Weighted Average Price).
@@ -622,14 +710,25 @@ impl Solver {
             }
         }
 
-        // Stage 4: Exclude tokens that don't have a price and remove their associated pools
+        // Stage 4: Exclude tokens without prices OR with unreliable (near-zero) V2 spot prices
+        let min_price_usd = 1e-9;
         let unpriced_tokens: std::collections::HashSet<Address> = self.tokens.iter()
-            .filter(|&&t| !final_prices.contains_key(&t))
+            .filter(|&&t| {
+                if !final_prices.contains_key(&t) {
+                    return true;
+                }
+                let price = final_prices[&t];
+                if price < min_price_usd {
+                    tracing::info!("  Excluding token {:?}: unreliably low price {:.4e} USD", t, price);
+                    return true;
+                }
+                false
+            })
             .copied()
             .collect();
         
         if !unpriced_tokens.is_empty() {
-            tracing::info!("Excluding {} tokens without oracle prices", unpriced_tokens.len());
+            tracing::info!("Excluding {} tokens without reliable oracle prices", unpriced_tokens.len());
             for t in &unpriced_tokens {
                 tracing::debug!("  Excluded token: {:?}", t);
             }
@@ -689,13 +788,122 @@ impl Solver {
             // price_relative = price_usd / target_price_usd
             let price_usd = final_prices.get(&token).copied().unwrap_or(1e-12);
             let price_rel = (price_usd / target_price_usd).max(1e-12).min(1e12);
-            let v = price_rel.ln().max(-30.0).min(30.0);
+            let v = price_rel.ln().max(-60.0).min(60.0);
             log_prices_vec.push(v);
         }
 
         let initial_log_vec = DVector::from_vec(log_prices_vec);
         tracing::info!("Initial log-prices calculated. First 5: {:?}", initial_log_vec.iter().take(5).collect::<Vec<_>>());
         Ok(initial_log_vec)
+    }
+
+    #[cfg(feature = "ipopt-solver")]
+    fn solve_marginal_prices_ipopt(
+        &self,
+        target_idx: usize,
+        initial_log_prices: Option<&DVector<f64>>,
+        config: &SolverConfig,
+    ) -> Result<DVector<f64>, ArlandaError> {
+        let n = self.tokens.len() - 1;
+        debug_assert!(n > 0);
+        let mut x_initial = vec![0.0f64; n];
+        if let Some(init) = initial_log_prices {
+            if init.len() != n {
+                return Err(ArlandaError::SolverError(
+                    "initial_log_prices length mismatch".to_string(),
+                ));
+            }
+            for i in 0..n {
+                x_initial[i] = init[i].clamp(-60.0, 60.0);
+            }
+        }
+
+        let nlp = MarginalPriceIpoptNlp {
+            solver: self,
+            target_idx,
+            n_vars: n,
+            x_initial,
+        };
+
+        let mut ipopt =
+            Ipopt::new(nlp).map_err(|e| ArlandaError::SolverError(format!("ipopt init: {:?}", e)))?;
+        ipopt.set_option("hessian_approximation", "limited-memory");
+        ipopt.set_option("tol", config.tolerance);
+        ipopt.set_option("max_iter", config.max_iterations as i32);
+        ipopt.set_option("print_level", 0i32);
+
+        let solved = ipopt.solve();
+        let status = solved.status;
+        let x_sol = solved.solver_data.solution.primal_variables.to_vec();
+
+        let status_ok = matches!(
+            status,
+            SolveStatus::SolveSucceeded
+                | SolveStatus::SolvedToAcceptableLevel
+                | SolveStatus::FeasiblePointFound
+        );
+
+        if !status_ok {
+            return Err(ArlandaError::SolverError(format!("ipopt status: {:?}", status)));
+        }
+
+        Ok(DVector::from_vec(x_sol))
+    }
+
+    #[cfg(feature = "ipopt-solver")]
+    fn marginal_ipopt_residual_ok(&self, log_prices: &[f64], target_idx: usize, config: &SolverConfig) -> bool {
+        match self.residual_from_log_prices_sync(log_prices, target_idx) {
+            Ok(res) => {
+                let nm = DVector::from_vec(res).norm();
+                let denom = ((self.tokens.len() - 1).max(1)) as f64;
+                let rms = nm / denom.sqrt();
+                let ok = rms < config.tolerance * 512.0 && nm.is_finite();
+                if !ok {
+                    tracing::warn!(
+                        "Ipopt primal accepted but RMS residual {:.4e} exceeds relaxed check (tol {:.4e})",
+                        rms,
+                        config.tolerance
+                    );
+                }
+                ok
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Preferred entry: Ipopt equilibrium when `ipopt-solver` is enabled, Newton-Raphson on failure or without the feature.
+    pub async fn solve_marginal_prices(
+        &mut self,
+        target_token: Address,
+        config: SolverConfig,
+        initial_log_prices: Option<&DVector<f64>>,
+    ) -> Result<DVector<f64>, ArlandaError> {
+        let n = self.tokens.len() - 1;
+        if n == 0 {
+            return Ok(DVector::from_element(1, 1.0));
+        }
+
+        #[cfg(feature = "ipopt-solver")]
+        {
+            let target_idx = *self
+                .token_to_idx
+                .get(&target_token)
+                .ok_or_else(|| ArlandaError::Internal("target token not found".to_string()))?;
+            match self.solve_marginal_prices_ipopt(target_idx, initial_log_prices, &config) {
+                Ok(v) => {
+                    let xs = v.as_slice();
+                    if self.marginal_ipopt_residual_ok(xs, target_idx, &config) {
+                        tracing::info!("Marginal prices: Ipopt solve accepted");
+                        return Ok(v);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Ipopt marginal solve failed ({}), falling back to Newton-Raphson", e);
+                }
+            }
+        }
+
+        self.newton_raphson(target_token, config, initial_log_prices).await
     }
 
     /// Solve for arbitrage-free prices using Newton-Raphson.
@@ -727,52 +935,83 @@ impl Solver {
 
         let mut current_residuals = self.compute_residuals(&full_prices, target_idx).await?;
         let mut current_norm = current_residuals.norm();
+        let initial_norm = current_norm.max(1e-12);
+
+        let mut iteration_diagnostics: Vec<IterationDiagnostics> = Vec::new();
 
         for iter in 0..config.max_iterations {
-            tracing::info!("Newton iteration {}: residual norm = {:.6e}", iter, current_norm);
-
-            // Diagnostic: Log top 5 residuals to identify problematic tokens
+            // Top residuals for diagnostics
             let mut res_pairs: Vec<(usize, f64)> = current_residuals.iter().enumerate()
                 .map(|(i, &v)| (i, v.abs()))
                 .collect();
             res_pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
             
-            for (i, val) in res_pairs.iter().take(5) {
+            let top5: Vec<(usize, f64, String)> = res_pairs.iter().take(5).map(|(i, val)| {
                 let actual_idx = if *i < target_idx { *i } else { *i + 1 };
                 let token = self.tokens[actual_idx];
+                (*i, *val, format!("{:?}", token))
+            }).collect();
+
+            tracing::info!("Newton iteration {}: residual norm = {:.6e}", iter, current_norm);
+            for (i, val, token_str) in &top5 {
+                let actual_idx = if *i < target_idx { *i } else { *i + 1 };
                 let scale = self.scales[actual_idx];
                 let price = full_prices[actual_idx];
-                // Output raw residual as well for debugging
-                let raw_res = val * scale;
-                tracing::info!("    - token: {:?}, rel_res: {:.4e}, raw_res: {:.4e}, scale: {:.4e}, price: {:.4e}", token, val, raw_res, scale, price);
+                tracing::info!("    - token: {}, rel_res: {:.4e}, scale: {:.4e}, price: {:.4e}", token_str, val, scale, price);
             }
 
-            // Convergence check using RMS of weighted residuals
             let rms_norm = (current_norm * current_norm / (self.tokens.len() - 1) as f64).sqrt();
-            if rms_norm < config.tolerance {
-                tracing::info!("Solver converged in {} iterations (RMS norm: {:.4e})", iter, rms_norm);
+            let rel_norm = current_norm / initial_norm;
+            
+            if rms_norm < config.tolerance || rel_norm < config.tolerance {
+                tracing::info!("Solver converged in {} iterations (RMS norm: {:.4e}, Rel norm: {:.4e})", iter, rms_norm, rel_norm);
                 converged = true;
+                iteration_diagnostics.push(IterationDiagnostics {
+                    iteration: iter, residual_norm: current_norm, rms_norm,
+                    jacobian_condition_number: 0.0, step_norm: 0.0, step_max_delta: 0.0,
+                    step_clipped: false, learning_rate: 0.0, backtrack_count: 0, accepted: true,
+                    top_residuals: top5,
+                });
                 break;
             }
 
             let jacobian = self.compute_jacobian(&log_prices, target_idx).await?;
+
+            // Condition number estimate via SVD
+            let cond = estimate_condition_number(&jacobian);
+            if cond > 1e12 {
+                tracing::warn!("  Jacobian condition number: {:.2e} (ILL-CONDITIONED)", cond);
+            } else if cond > 1e8 {
+                tracing::info!("  Jacobian condition number: {:.2e}", cond);
+            } else {
+                tracing::debug!("  Jacobian condition number: {:.2e}", cond);
+            }
+
             let mut step = jacobian.lu().solve(&current_residuals).ok_or_else(|| ArlandaError::SolverError("singular jacobian".to_string()))?;
             let step_norm = step.norm();
 
-            // Step Clipping: Limit the maximum change in log-price to prevent exponential explosion
-            const MAX_STEP_SIZE: f64 = 2.0; // ~7.4x max price change per step
+            const MAX_STEP_SIZE: f64 = 5.0; // Faster traversal of price space
             let max_delta = step.iter().map(|v| v.abs()).fold(0.0, f64::max);
-            if max_delta > MAX_STEP_SIZE {
-                let scale = MAX_STEP_SIZE / max_delta;
-                step *= scale;
-                tracing::info!("Step clipped (original_norm={:.2e}, max_delta={:.2}, scale={:.4})", step_norm, max_delta, scale);
+            let step_clipped = max_delta > MAX_STEP_SIZE;
+            if step_clipped {
+                // INDIVIDUAL CLIPPING:
+                // Instead of scaling the entire step vector (which ruins convergence for well-behaved tokens 
+                // if one token has a near-zero derivative and produces a massive step), we clip each coordinate individually.
+                for i in 0..n {
+                    if step[i] > MAX_STEP_SIZE {
+                        step[i] = MAX_STEP_SIZE;
+                    } else if step[i] < -MAX_STEP_SIZE {
+                        step[i] = -MAX_STEP_SIZE;
+                    }
+                }
+                tracing::info!("Step clipped individually (original_norm={:.2e}, max_delta={:.2})", step_norm, max_delta);
             } else {
-                tracing::info!("Newton step norm: {:.2e}", step_norm);
+                tracing::info!("Newton step norm: {:.2e}, max_delta: {:.2}", step_norm, max_delta);
             }
 
-            // Backtracking Line Search (Adaptive Learning Rate)
             let mut lr = config.learning_rate;
             let mut accepted = false;
+            let mut backtrack_count = 0;
             
             for backtrack in 0..8 {
                 let trial_log_prices = &log_prices - &step * lr;
@@ -780,16 +1019,18 @@ impl Solver {
                 let trial_residuals = self.compute_residuals(&trial_full_prices, target_idx).await?;
                 let trial_norm = trial_residuals.norm();
 
-                if trial_norm < current_norm && trial_norm.is_finite() {
+                // Relaxation: Allow the norm to stay same or even increase by a tiny epsilon
+                // to overcome floating point noise and V3 tick discontinuities.
+                if trial_norm <= current_norm * 1.00000001 && trial_norm.is_finite() {
                     tracing::info!("  Step accepted at backtrack {}: norm {:.4e} -> {:.4e} (lr: {:.4})", 
                         backtrack, current_norm, trial_norm, lr);
                     
-                    // Clamp log_prices to prevent explosion
-                    log_prices = trial_log_prices.map(|v| v.max(-20.0).min(20.0));
+                    log_prices = trial_log_prices.map(|v| v.max(-60.0).min(60.0));
                     full_prices = self.get_full_prices(&log_prices, target_idx);
                     current_residuals = trial_residuals;
                     current_norm = trial_norm;
                     accepted = true;
+                    backtrack_count = backtrack;
                     break;
                 }
                 tracing::debug!("  Backtrack {} rejected: trial_norm {:.4e}, lr {:.4}", backtrack, trial_norm, lr);
@@ -803,11 +1044,35 @@ impl Solver {
                 current_residuals = self.compute_residuals(&full_prices, target_idx).await?;
                 current_norm = current_residuals.norm();
             }
+
+            iteration_diagnostics.push(IterationDiagnostics {
+                iteration: iter,
+                residual_norm: current_norm,
+                rms_norm,
+                jacobian_condition_number: cond,
+                step_norm,
+                step_max_delta: max_delta,
+                step_clipped,
+                learning_rate: if accepted { config.learning_rate / 2.0f64.powi(backtrack_count as i32) } else { 0.0 },
+                backtrack_count,
+                accepted,
+                top_residuals: top5,
+            });
         }
 
         if !converged {
             tracing::warn!("Solver did not converge after max iterations, using best log-prices found.");
         }
+
+        self.diagnostics = Some(SolverDiagnostics {
+            n_tokens: self.tokens.len(),
+            n_pools: self.pools.len(),
+            config,
+            iterations: iteration_diagnostics,
+            converged,
+            final_residual_norm: current_norm,
+        });
+
         Ok(log_prices)
     }
 
@@ -861,22 +1126,165 @@ impl Solver {
             };
 
             if delta0 > dust_threshold && delta1 < -dust_threshold {
-                instructions.push(TradeInstruction {
+                let instr = TradeInstruction {
                     pool_id: meta.id, token_in: meta.tokens[0], token_out: meta.tokens[1],
                     amount_in: U256::from(to_u128(delta0)),
                     amount_out: U256::from(to_u128(-delta1)),
-                });
+                };
+                tracing::debug!("extract: {} -> {} via {:?}", instr.token_in, instr.token_out, instr.pool_id);
+                instructions.push(instr);
             } else if delta1 > dust_threshold && delta0 < -dust_threshold {
-                instructions.push(TradeInstruction {
+                let instr = TradeInstruction {
                     pool_id: meta.id, token_in: meta.tokens[1], token_out: meta.tokens[0],
                     amount_in: U256::from(to_u128(delta1)),
                     amount_out: U256::from(to_u128(-delta0)),
-                });
+                };
+                tracing::debug!("extract: {} -> {} via {:?}", instr.token_in, instr.token_out, instr.pool_id);
+                instructions.push(instr);
             }
         }
         instructions
     }
 
+}
+
+#[cfg(feature = "ipopt-solver")]
+struct MarginalPriceIpoptNlp<'a> {
+    solver: &'a Solver,
+    target_idx: usize,
+    n_vars: usize,
+    x_initial: Vec<f64>,
+}
+
+#[cfg(feature = "ipopt-solver")]
+impl<'a> BasicProblem for MarginalPriceIpoptNlp<'a> {
+    fn num_variables(&self) -> usize {
+        self.n_vars
+    }
+
+    fn bounds(&self, x_l: &mut [Number], x_u: &mut [Number]) -> bool {
+        for (lo, hi) in x_l.iter_mut().zip(x_u.iter_mut()) {
+            *lo = -60.0;
+            *hi = 60.0;
+        }
+        true
+    }
+
+    fn initial_point(&self, x: &mut [Number]) -> bool {
+        x.copy_from_slice(&self.x_initial);
+        true
+    }
+
+    fn objective(&self, _x: &[Number], _new_x: bool, obj: &mut Number) -> bool {
+        *obj = 0.0;
+        true
+    }
+
+    fn objective_grad(&self, _x: &[Number], _new_x: bool, grad_f: &mut [Number]) -> bool {
+        for g in grad_f.iter_mut() {
+            *g = 0.0;
+        }
+        true
+    }
+}
+
+#[cfg(feature = "ipopt-solver")]
+impl<'a> ConstrainedProblem for MarginalPriceIpoptNlp<'a> {
+    fn num_constraints(&self) -> usize {
+        self.n_vars
+    }
+
+    fn num_constraint_jacobian_non_zeros(&self) -> usize {
+        self.n_vars * self.n_vars
+    }
+
+    fn constraint(&self, x: &[Number], _new_x: bool, g: &mut [Number]) -> bool {
+        let log: Vec<f64> = x.iter().copied().collect();
+        match self.solver.residual_from_log_prices_sync(&log, self.target_idx) {
+            Ok(r) => {
+                g.copy_from_slice(&r);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn constraint_bounds(&self, g_l: &mut [Number], g_u: &mut [Number]) -> bool {
+        for (lo, hi) in g_l.iter_mut().zip(g_u.iter_mut()) {
+            *lo = 0.0;
+            *hi = 0.0;
+        }
+        true
+    }
+
+    fn constraint_jacobian_indices(&self, rows: &mut [Index], cols: &mut [Index]) -> bool {
+        let m = self.n_vars;
+        let mut k = 0usize;
+        for j in 0..m {
+            for i in 0..m {
+                rows[k] = i as Index;
+                cols[k] = j as Index;
+                k += 1;
+            }
+        }
+        true
+    }
+
+    fn constraint_jacobian_values(&self, x: &[Number], _new_x: bool, vals: &mut [Number]) -> bool {
+        let m = self.n_vars;
+        let x0: Vec<f64> = x.iter().copied().collect();
+        let mut xp = vec![0.0f64; m];
+        let mut xm = vec![0.0f64; m];
+        let mut idx = 0usize;
+        for j in 0..m {
+            let h = Solver::log_price_fd_step(x0[j]);
+            xp.copy_from_slice(&x0);
+            xm.copy_from_slice(&x0);
+            xp[j] = (xp[j] + h).clamp(-60.0, 60.0);
+            xm[j] = (xm[j] - h).clamp(-60.0, 60.0);
+
+            let res_p = match self.solver.residual_from_log_prices_sync(&xp, self.target_idx) {
+                Ok(v) => v,
+                Err(_) => return false,
+            };
+            let res_m = match self.solver.residual_from_log_prices_sync(&xm, self.target_idx) {
+                Ok(v) => v,
+                Err(_) => return false,
+            };
+
+            let col: Vec<f64> = res_p
+                .iter()
+                .zip(res_m.iter())
+                .map(|(p, q)| (p - q) / (2.0 * h.max(1e-20)))
+                .collect();
+
+            for i in 0..m {
+                vals[idx] = col[i];
+                idx += 1;
+            }
+        }
+        debug_assert_eq!(idx, m * m);
+        true
+    }
+
+    fn num_hessian_non_zeros(&self) -> usize {
+        0
+    }
+
+    fn hessian_indices(&self, _rows: &mut [Index], _cols: &mut [Index]) -> bool {
+        false
+    }
+
+    fn hessian_values(
+        &self,
+        _x: &[Number],
+        _new_x: bool,
+        _obj_factor: Number,
+        _lambda: &[Number],
+        _vals: &mut [Number],
+    ) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]
@@ -902,6 +1310,7 @@ mod tests {
             scales: vec![1.0; 2],
             accelerator: None,
             chain: Chain::Ethereum,
+            diagnostics: None,
         };
 
         println!("Testing V3 TWAP...");
@@ -992,6 +1401,7 @@ mod tests {
         let mut solver = Solver::new(vec![p1, p2], Chain::Ethereum).unwrap();
         let mut config = SolverConfig::default();
         config.max_iterations = 1000;
+        config.tolerance = 1e-10;
 
         // Newton-Raphson works better when initial log-prices are closer.
         // If 1 A = 1,000,000 B, then price of B in terms of A is 1e-6.

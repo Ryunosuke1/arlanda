@@ -26,6 +26,7 @@
 //! or weighted endpoint selection for resilience.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
 use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
 use crate::errors::ArlandaError;
@@ -165,6 +166,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         // and execute Newton-Raphson.
         let mut config = SolverConfig::default();
         config.tolerance = 1e-10; // Tighten tolerance significantly for unitless residuals
+        config.max_iterations = 300; // Provide enough iterations to traverse extreme price gaps
         
         // Use Chainlink Feed Registry (mainnet) for dynamic base/quote resolution.
         let chainlink_registry = Solver::get_default_chainlink_feed_registry();
@@ -181,10 +183,33 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             }
         };
 
-        let prices = solver.newton_raphson(profit_token, config, initial_log_prices_opt.as_ref()).await?;
+        let log_prices = solver
+            .solve_marginal_prices(profit_token, config, initial_log_prices_opt.as_ref())
+            .await?;
+
+        let profit_idx = *solver
+            .token_to_idx
+            .get(&profit_token)
+            .ok_or_else(|| ArlandaError::Internal("profit token not in solver mapping".to_string()))?;
+        let prices_for_extract = solver.get_full_prices(&log_prices, profit_idx);
+
+        // Dump solver diagnostics to JSON file for analysis
+        if let Some(diag) = &solver.diagnostics {
+            match serde_json::to_string_pretty(diag) {
+                Ok(json) => {
+                    let diag_path = "debug_solver_diagnostics.json";
+                    if let Err(e) = fs::write(diag_path, &json) {
+                        tracing::warn!("Failed to write solver diagnostics: {}", e);
+                    } else {
+                        tracing::info!("Wrote solver diagnostics to {}", diag_path);
+                    }
+                }
+                Err(e) => tracing::warn!("Failed to serialize solver diagnostics: {}", e),
+            }
+        }
 
         // 5. Extract trade instructions.
-        let instructions = solver.extract_arbitrage(&prices);
+        let instructions = solver.extract_arbitrage(&prices_for_extract);
 
         tracing::info!("extracted {} trade instructions", instructions.len());
 
@@ -197,7 +222,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         let _sim_results = tx_decomposer::simulate_calls(provider, &instructions, &solver.pools).await?;
 
         // 6b. Decompose the aggregate flow into atomic cycles using the peeling method.
-        let reconstructed_cycles = tx_decomposer::decompose_flow(&instructions);
+        // Uses the full pool graph to bridge disconnected instructions into complete cycles.
+        let reconstructed_cycles = tx_decomposer::decompose_flow_with_pools(&instructions, &solver.pools);
         tracing::info!("decomposed flow into {} atomic cycles", reconstructed_cycles.len());
 
         let mut final_reconstructed_cycles = Vec::new();
