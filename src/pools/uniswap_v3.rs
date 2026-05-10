@@ -95,17 +95,24 @@ impl Pool for UniswapV3Pool {
     fn quote_swap(&self, token_in: Address, _token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
         let sqrt_p = crate::pool::u256_to_f64(self.sqrt_price_x96) / (2.0f64.powi(96));
         let liq = self.liquidity as f64;
+        if liq <= 0.0 || sqrt_p <= 0.0 {
+            return Ok(QuoteResponse { amount_out: U256::ZERO, fee: U256::ZERO, price_impact_bps: 0 });
+        }
         let amount_in_f = crate::pool::u256_to_f64(amount_in);
         let fee_factor = 1.0 - (self.fee_bps as f64 / 1000000.0);
         let amount_in_after_fee = amount_in_f * fee_factor;
+        let p = sqrt_p * sqrt_p;
 
         let amount_out_f = if token_in == self.tokens[0] {
-            let next_inv_sqrt_p = (1.0 / sqrt_p) + (amount_in_after_fee / liq);
-            let next_sqrt_p = 1.0 / next_inv_sqrt_p;
-            liq * (sqrt_p - next_sqrt_p)
+            // Selling token0 for token1
+            // Stable formula: Δy = Δx * P / (1 + √P * Δx / L)
+            let denom = 1.0 + sqrt_p * amount_in_after_fee / liq;
+            if denom <= 0.0 { 0.0 } else { amount_in_after_fee * p / denom }
         } else {
-            let next_sqrt_p = sqrt_p + (amount_in_after_fee / liq);
-            liq * (1.0 / sqrt_p - 1.0 / next_sqrt_p)
+            // Selling token1 for token0
+            // Stable formula: Δx = Δy / (P * (1 + Δy / (L * √P)))
+            let denom = p * (1.0 + amount_in_after_fee / (liq * sqrt_p));
+            if denom <= 0.0 { 0.0 } else { amount_in_after_fee / denom }
         };
 
         let amount_out = if amount_out_f.is_finite() && amount_out_f > 0.0 {
@@ -131,21 +138,13 @@ impl Pool for UniswapV3Pool {
         let sqrt_p = crate::pool::u256_to_f64(self.sqrt_price_x96) / (2.0f64.powi(96));
         if sqrt_p == 0.0 || self.liquidity == 0 { return (U256::ZERO, U256::ZERO); }
         
-        // Uniswap V3 concentrated liquidity:
-        // Instead of using the full virtual reserves (which assume liquidity exists from 0 to infinity),
-        // we use "effective reserves" that represent the liquidity available within a reasonable price range
-        // around the current price (e.g., +/- 10%). This better models the concentration.
-        // x_eff = L * (1/sqrt(P_current) - 1/sqrt(P_upper))
-        // y_eff = L * (sqrt(P_current) - sqrt(P_lower))
-        // For a +/- 10% range:
-        let range_factor: f64 = 1.1; 
-        let sqrt_p_upper = sqrt_p * range_factor.sqrt();
-        let sqrt_p_lower = sqrt_p / range_factor.sqrt();
+        // Total virtual reserves for concentrated liquidity:
+        // x = L / √P, y = L * √P
+        let liq = self.liquidity as f64;
+        let x = liq / sqrt_p;
+        let y = liq * sqrt_p;
         
-        let x_eff = (self.liquidity as f64 * (1.0 / sqrt_p - 1.0 / sqrt_p_upper)).max(0.0);
-        let y_eff = (self.liquidity as f64 * (sqrt_p - sqrt_p_lower)).max(0.0);
-        
-        (U256::from(x_eff as u128), U256::from(y_eff as u128))
+        (U256::from(x as u128), U256::from(y as u128))
     }
 
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
@@ -159,18 +158,8 @@ impl Pool for UniswapV3Pool {
 
         let target_sqrt_p = target_price.sqrt();
 
-        // In V3, liquidity is only valid within a certain price range (Tick).
-        // Without full tick data, we model this by damping the delta as the price moves
-        // away from the current price, simulating the effect of "running out of liquidity".
-        let price_ratio = target_price / current_sqrt_p.powi(2);
-        let damping = if price_ratio > 1.0 {
-            (1.0 / price_ratio).powf(0.5) // Damp as price increases (selling token1)
-        } else {
-            price_ratio.powf(0.5) // Damp as price decreases (selling token0)
-        };
-
-        let delta_x = liq * (1.0 / target_sqrt_p - 1.0 / current_sqrt_p) * damping;
-        let delta_y = liq * (target_sqrt_p - current_sqrt_p) * damping;
+        let delta_x = liq * (1.0 / target_sqrt_p - 1.0 / current_sqrt_p);
+        let delta_y = liq * (target_sqrt_p - current_sqrt_p);
 
         (delta_x, delta_y)
     }
