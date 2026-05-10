@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use alloy::primitives::{Address, U256};
 
 use crate::pool::{u256_to_f64, AnyPool};
+use crate::constants::default_ethereum_token_set;
 
 const PROBE_DIVISOR: u64 = 1_000_000;
 
@@ -15,6 +16,18 @@ pub struct TopologyConfig {
     pub allowed_tokens: Option<HashSet<Address>>,
 }
 
+impl TopologyConfig {
+    pub fn unfiltered() -> Self {
+        Self {
+            max_candidates: 16,
+            max_hops: 8,
+            search_budget: 10_000,
+            overlap_threshold: 0.7,
+            allowed_tokens: None,
+        }
+    }
+}
+
 impl Default for TopologyConfig {
     fn default() -> Self {
         Self {
@@ -22,7 +35,7 @@ impl Default for TopologyConfig {
             max_hops: 8,
             search_budget: 10_000,
             overlap_threshold: 0.7,
-            allowed_tokens: None,
+            allowed_tokens: Some(default_ethereum_token_set()),
         }
     }
 }

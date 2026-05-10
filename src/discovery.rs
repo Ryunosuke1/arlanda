@@ -4,6 +4,7 @@ use alloy::providers::Provider;
 use crate::errors::ArlandaError;
 use crate::engine::Chain;
 use crate::pool::AnyPool;
+use crate::constants::default_ethereum_token_set;
 
 pub mod uniswap_v2;
 pub mod uniswap_v3;
@@ -12,9 +13,25 @@ pub mod curve;
 pub mod aave;
 pub mod sky;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct DiscoveryConfig {
     pub allowed_tokens: Option<HashSet<Address>>,
+}
+
+impl DiscoveryConfig {
+    pub fn unfiltered() -> Self {
+        Self {
+            allowed_tokens: None,
+        }
+    }
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            allowed_tokens: Some(default_ethereum_token_set()),
+        }
+    }
 }
 
 pub enum AnyDiscovery {
