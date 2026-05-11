@@ -72,6 +72,20 @@ impl IdentityPool {
     }
 }
 
+impl IdentityPool {
+    pub async fn eth_call_quote<P: Provider>(&self, provider: &P, _token_in: Address, _token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
+        let (b0, b1) = provider.multicall()
+            .add(IERC20::new(self.tokens[0], provider).balanceOf(self.id))
+            .add(IERC20::new(self.tokens[1], provider).balanceOf(self.id))
+            .aggregate()
+            .await
+            .map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+        let balance_out = if _token_out == self.tokens[1] { b1 } else { b0 };
+        if balance_out < amount_in { return Err(ArlandaError::InsufficientLiquidity); }
+        Ok(QuoteResponse { amount_out: amount_in, fee: U256::ZERO, price_impact_bps: 0 })
+    }
+}
+
 impl Pool for IdentityPool {
     fn tokens(&self) -> &[Address] { &self.tokens }
     fn quote_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {

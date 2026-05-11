@@ -75,6 +75,25 @@ impl UniswapV2Pool {
     }
 }
 
+impl UniswapV2Pool {
+    pub async fn eth_call_quote<P: Provider>(&self, provider: &P, token_in: Address, _token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
+        let pool = IUniswapV2Pair::new(self.id, provider);
+        let reserves = pool.getReserves().call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+        let (r_in, r_out) = if token_in == self.tokens[0] {
+            (U256::from(reserves.reserve0), U256::from(reserves.reserve1))
+        } else {
+            (U256::from(reserves.reserve1), U256::from(reserves.reserve0))
+        };
+        if r_in.is_zero() || r_out.is_zero() { return Err(ArlandaError::InsufficientLiquidity); }
+        let amount_in_with_fee = amount_in.checked_mul(U256::from(997u32)).ok_or(ArlandaError::InsufficientLiquidity)?;
+        let numerator = amount_in_with_fee.checked_mul(r_out).ok_or(ArlandaError::InsufficientLiquidity)?;
+        let denominator = r_in.checked_mul(U256::from(1000u32)).and_then(|v| v.checked_add(amount_in_with_fee)).ok_or(ArlandaError::InsufficientLiquidity)?;
+        let amount_out = numerator / denominator;
+        let fee = amount_in.checked_mul(U256::from(3u32)).map(|v| v / U256::from(1000u32)).unwrap_or(U256::ZERO);
+        Ok(QuoteResponse { amount_out, fee, price_impact_bps: 0 })
+    }
+}
+
 impl Pool for UniswapV2Pool {
     fn tokens(&self) -> &[Address] { &self.tokens }
     fn quote_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {

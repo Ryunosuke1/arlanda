@@ -138,6 +138,36 @@ impl SkyPool {
     }
 }
 
+impl SkyPool {
+    pub async fn eth_call_quote<P: Provider>(&self, provider: &P, token_in: Address, _token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
+        let fee = U256::ZERO;
+        if let Some(_) = self.rate {
+            let sky = ISky::new(self.tokens[0], provider);
+            let resp = sky.convertToAssets(amount_in).call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+            let amount_out = if token_in == self.tokens[0] {
+                resp
+            } else {
+                (amount_in * U256::from(1_000_000_000_000_000_000_000_000_000u128)) / self.rate.unwrap_or(U256::from(1_000_000_000_000_000_000_000_000_000u128))
+            };
+            return Ok(QuoteResponse { amount_out, fee, price_impact_bps: 0 });
+        }
+        let amount_out = if token_in == self.tokens[0] {
+            if self.token0_decimals >= self.token1_decimals {
+                amount_in / U256::from(10u128.pow((self.token0_decimals - self.token1_decimals) as u32))
+            } else {
+                amount_in * U256::from(10u128.pow((self.token1_decimals - self.token0_decimals) as u32))
+            }
+        } else {
+            if self.token1_decimals >= self.token0_decimals {
+                amount_in / U256::from(10u128.pow((self.token1_decimals - self.token0_decimals) as u32))
+            } else {
+                amount_in * U256::from(10u128.pow((self.token0_decimals - self.token1_decimals) as u32))
+            }
+        };
+        Ok(QuoteResponse { amount_out, fee, price_impact_bps: 0 })
+    }
+}
+
 impl Pool for SkyPool {
     fn tokens(&self) -> &[Address] { &self.tokens }
     fn quote_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {

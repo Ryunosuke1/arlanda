@@ -103,15 +103,7 @@ pub fn split_instruction(
     Ok(legs)
 }
 
-/// Simulate the given instructions using `eth_call` semantics.
-///
-/// Implementation strategy:
-/// - If a matching `Pool` object is supplied (same `pool_id`), call its
-///   `quote_swap` implementation to deterministically compute the expected
-///   `amount_out` (no on-chain submission required).
-/// - If no local pool object exists, this function currently returns an error
-///   entry for that instruction. Future work can try to ABI-encode a view
-///   call and use `provider.call`.
+/// Simulate the given instructions using local `quote_swap`.
 pub async fn simulate_calls<P: Provider>(
     _provider: &P,
     instructions: &[TradeInstruction],
@@ -120,7 +112,6 @@ pub async fn simulate_calls<P: Provider>(
     let mut results = Vec::with_capacity(instructions.len());
 
     for instr in instructions {
-        // find pool by id
         let mut maybe_pool: Option<&AnyPool> = None;
         for p in pools {
             let meta = p.metadata();
@@ -304,6 +295,46 @@ pub fn simulate_cycle_amount(
     Ok((current_in, simulated_legs))
 }
 
+/// Simulate a cycle by propagating `initial_amount_in` through each leg using
+/// on-chain `eth_call` via `AnyPool::eth_call_quote`. Debug-build only.
+pub async fn simulate_cycle_amount_onchain<P: Provider>(
+    initial_amount_in: U256,
+    cycle: &[TradeInstruction],
+    pools: &[AnyPool],
+    provider: &P,
+) -> Result<(U256, Vec<TradeInstruction>), ArlandaError> {
+    let mut current_in = initial_amount_in;
+    let mut simulated_legs = Vec::with_capacity(cycle.len());
+
+    for leg in cycle {
+        let mut maybe_pool: Option<&AnyPool> = None;
+        for p in pools {
+            if p.metadata().id == leg.pool_id {
+                maybe_pool = Some(p);
+                break;
+            }
+        }
+        let pool = match maybe_pool {
+            Some(p) => p,
+            None => return Err(ArlandaError::Internal("pool missing for onchain cycle simulation".to_string())),
+        };
+
+        let q = pool.eth_call_quote(provider, leg.token_in, leg.token_out, current_in).await?;
+
+        simulated_legs.push(TradeInstruction {
+            pool_id: leg.pool_id,
+            token_in: leg.token_in,
+            token_out: leg.token_out,
+            amount_in: current_in,
+            amount_out: q.amount_out,
+        });
+
+        current_in = q.amount_out;
+        if current_in.is_zero() { break; }
+    }
+    Ok((current_in, simulated_legs))
+}
+
 /// Attempt to reconstruct a single instruction as a non-negative combination of cycles.
 /// Greedy algorithm: probe each cycle efficiency and allocate input from the instruction
 /// starting with most efficient cycles until target amount_out is met or input exhausted.
@@ -407,7 +438,6 @@ fn find_bridge_path(
     to_token: Address,
     pool_adj: &HashMap<Address, Vec<(Address, Address)>>,
     max_hops: usize,
-    avoid_pools: &HashSet<Address>,
 ) -> Option<Vec<(Address, Address, Address)>> {
     if from_token == to_token {
         return Some(vec![]);
@@ -431,12 +461,9 @@ fn find_bridge_path(
                         let mut path = Vec::new();
                         let mut t = next;
                         while t != from_token {
-                            if let Some(&(prev, pid, nt)) = came_from.get(&t) {
-                                if !avoid_pools.contains(&pid) {
-                                    path.push((prev, pid, nt));
-                                }
-                            }
-                            t = came_from.get(&t).map(|&(p, _, _)| p)?;
+                            let &(prev, pid, nt) = came_from.get(&t)?;
+                            path.push((prev, pid, nt));
+                            t = prev;
                         }
                         path.reverse();
                         return Some(path);
@@ -485,7 +512,18 @@ fn decompose_flow_inner(
     let mut decomposed_cycles = Vec::new();
     let dust_threshold = 1000.0;
 
-    loop {
+    let start_time = std::time::Instant::now();
+    let mut cycles_extracted = 0usize;
+
+    tracing::debug!("decompose_flow_inner: starting with {} instructions, pools={}", instructions.len(), pools.is_some());
+
+    // Safety cap to prevent timeout in case of algorithmic explosion
+    let max_outer_iterations = 5000;
+
+    'outer: for outer_iter in 0..max_outer_iterations {
+        if outer_iter == max_outer_iterations - 1 {
+            tracing::warn!("[decompose] reached max outer iterations ({}) — breaking", max_outer_iterations);
+        }
         let start_edge = residual_flow.iter().find(|&(_, &f)| f > dust_threshold);
         let (&(p_init, t_in_init, t_out_init), _) = match start_edge {
             Some(e) => e,
@@ -499,7 +537,17 @@ fn decompose_flow_inner(
         let mut current_token = t_out_init;
         let mut found_cycle = None;
 
-        while !visited_tokens.contains_key(&current_token) {
+        let mut inner_iter = 0u64;
+
+        // Fix 1: loop with backtracking instead of while + destructive clear
+        'inner: loop {
+            inner_iter += 1;
+            if let Some(&start_idx) = visited_tokens.get(&current_token) {
+                tracing::debug!("[decompose] outer={} inner={} cycle_by_closure len={}", outer_iter, inner_iter, path.len() - start_idx);
+                found_cycle = Some(path[start_idx..].to_vec());
+                break 'inner;
+            }
+
             visited_tokens.insert(current_token, path.len());
 
             let next_edge = residual_flow.iter().find(|&(&(_p, tin, _tout), &f)| {
@@ -510,49 +558,50 @@ fn decompose_flow_inner(
                 path.push((p, tin, tout));
                 current_token = tout;
             } else if let Some(ref adj) = pool_adj {
-                // Dead end — try to bridge through the full pool graph
-                let avoid_pools: HashSet<Address> = path.iter().map(|&(pid, _, _)| pid).collect();
-                let bridge = find_bridge_path(current_token, t_in_init, adj, 4, &avoid_pools);
+                let bridge = find_bridge_path(current_token, t_in_init, adj, 4);
                 if let Some(bridge_path) = bridge {
+                    tracing::debug!("[decompose] outer={} inner={} bridge_found hops={}", outer_iter, inner_iter, bridge_path.len());
                     for &(bt, bpid, btout) in &bridge_path {
                         path.push((bpid, bt, btout));
                     }
                     found_cycle = Some(path.clone());
-                    break;
+                    break 'inner;
                 }
-                // Try bridging back to any earlier visited token
-                let mut bridged = false;
-                for (&tok, &idx) in &visited_tokens {
-                    if tok == current_token { continue; }
-                    if let Some(bridge_path) = find_bridge_path(current_token, tok, adj, 4, &avoid_pools) {
-                        for &(bt, bpid, btout) in &bridge_path {
-                            path.push((bpid, bt, btout));
-                        }
-                        found_cycle = Some(path[idx..].to_vec());
-                        bridged = true;
-                        break;
-                    }
-                }
-                if bridged { break; }
 
-                for edge in &path {
-                    residual_flow.insert(*edge, 0.0);
+                // Backtrack: pop last edge, destroy only that one, retry
+                if path.len() <= 1 {
+                    tracing::debug!("[decompose] outer={} backtrack_cant path.len=1 -> destroy start edge", outer_iter);
+                    residual_flow.insert(path[0], 0.0);
+                    continue 'outer;
                 }
-                break;
+                let last = path.pop().unwrap();
+                tracing::debug!("[decompose] outer={} inner={} backtrack pop ({:?})", outer_iter, inner_iter, last);
+                residual_flow.insert(last, 0.0);
+                visited_tokens.retain(|_, &mut v| v < path.len());
+                current_token = path.last().unwrap().2;
+                continue 'inner;
             } else {
-                for edge in &path {
-                    residual_flow.insert(*edge, 0.0);
+                if path.len() <= 1 {
+                    tracing::debug!("[decompose] outer={} backtrack_cant (no_pools) path.len=1", outer_iter);
+                    residual_flow.insert(path[0], 0.0);
+                    continue 'outer;
                 }
-                break;
-            }
-
-            if let Some(&start_idx) = visited_tokens.get(&current_token) {
-                found_cycle = Some(path[start_idx..].to_vec());
-                break;
+                let last = path.pop().unwrap();
+                tracing::debug!("[decompose] outer={} inner={} backtrack pop (no_pools) ({:?})", outer_iter, inner_iter, last);
+                residual_flow.insert(last, 0.0);
+                visited_tokens.retain(|_, &mut v| v < path.len());
+                current_token = path.last().unwrap().2;
+                continue 'inner;
             }
         }
 
         if let Some(cycle_edges) = found_cycle {
+            if cycle_edges.first().map(|e| e.1) != cycle_edges.last().map(|e| e.2) {
+                tracing::debug!("[decompose] outer={} NOT_CLOSED — destroying path", outer_iter);
+                for edge in &path { residual_flow.insert(*edge, 0.0); }
+                continue;
+            }
+
             let mut bottleneck = f64::INFINITY;
             for edge in &cycle_edges {
                 bottleneck = bottleneck.min(*residual_flow.get(edge).unwrap_or(&f64::INFINITY));
@@ -562,11 +611,6 @@ fn decompose_flow_inner(
                 let mut cycle_instructions = Vec::with_capacity(cycle_edges.len());
                 for edge in &cycle_edges {
                     let (pid, tin, tout) = *edge;
-                    if !residual_flow.contains_key(&edge) {
-                        residual_flow.insert((pid, tin, tout), 0.0);
-                    }
-                    *residual_flow.get_mut(&edge).unwrap() -= bottleneck;
-
                     cycle_instructions.push(TradeInstruction {
                         pool_id: pid,
                         token_in: tin,
@@ -575,14 +619,65 @@ fn decompose_flow_inner(
                         amount_out: U256::ZERO,
                     });
                 }
+
+                // Fix 2: simulate and subtract actual flow amounts
+                if let Some(p) = pools {
+                    if let Ok((sim_out, simulated_legs)) = simulate_cycle_amount(
+                        U256::from(bottleneck as u128),
+                        &cycle_instructions,
+                        p,
+                    ) {
+                        let profit = sim_out > U256::from(bottleneck as u128);
+                        tracing::debug!(
+                            "[decompose] outer={} inner={} EXTRACT cycle edges={} bottleneck={:.1} sim_out={} profitable={} pool_path=[{}]",
+                            outer_iter,
+                            inner_iter,
+                            cycle_edges.len(),
+                            bottleneck,
+                            sim_out,
+                            profit,
+                            cycle_edges.iter().map(|(pid, tin, tout)| format!("{:?}/{:?}/{:?}", pid, tin, tout)).collect::<Vec<_>>().join(" -> ")
+                        );
+                        for edge in &cycle_edges {
+                            if let Some(flow) = residual_flow.get_mut(edge) {
+                                *flow -= bottleneck;
+                                if *flow < 0.0 { *flow = 0.0; }
+                            }
+                        }
+                        decomposed_cycles.push(simulated_legs);
+                        cycles_extracted += 1;
+                        continue;
+                    } else {
+                        tracing::debug!(
+                            "[decompose] outer={} inner={} SIM_FAILED cycle_edges={} bottleneck={:.1}",
+                            outer_iter, inner_iter, cycle_edges.len(), bottleneck
+                        );
+                    }
+                }
+
+                // Fallback (no pools or simulation failed): bottleneck-based subtraction
+                tracing::debug!("[decompose] outer={} inner={} extract_cycle edges={} bottleneck={:.1} (no_pools/fallback)", outer_iter, inner_iter, cycle_edges.len(), bottleneck);
+                for edge in &cycle_edges {
+                    if let Some(flow) = residual_flow.get_mut(edge) {
+                        *flow -= bottleneck;
+                        if *flow < 0.0 { *flow = 0.0; }
+                    }
+                }
                 decomposed_cycles.push(cycle_instructions);
+                cycles_extracted += 1;
             } else {
+                tracing::debug!("[decompose] outer={} inner={} cycle_below_dust bottleneck={:.1}", outer_iter, inner_iter, bottleneck);
                 for edge in &path { residual_flow.insert(*edge, 0.0); }
             }
-        } else {
-            for edge in &path { residual_flow.insert(*edge, 0.0); }
         }
     }
+
+    tracing::info!(
+        "decompose_flow_inner: extracted {} cycles in {:?}, instructions={}",
+        cycles_extracted,
+        start_time.elapsed(),
+        instructions.len()
+    );
 
     decomposed_cycles
 }

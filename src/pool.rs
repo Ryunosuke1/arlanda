@@ -164,6 +164,17 @@ impl AnyPool {
         }
     }
 
+    pub async fn eth_call_quote<P: Provider>(&self, provider: &P, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
+        match self {
+            Self::UniswapV2(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
+            Self::UniswapV3(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
+            Self::Curve(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
+            Self::Identity(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
+            Self::Aave(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
+            Self::Sky(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
+        }
+    }
+
     pub async fn balance_of<P: Provider>(&self, provider: &P, token: Address) -> Result<U256, ArlandaError> {
         match self {
             Self::UniswapV2(p) => p.balance_of(provider, token).await,
