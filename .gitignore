@@ -1,1 +1,10 @@
 /target
+.env
+.codacy
+
+
+# Debug output files (generated only in debug builds)
+debug_*.json
+
+#Ignore vscode AI rules
+.github/instructions/codacy.instructions.md

@@ -1,0 +1,225 @@
+@@ -797,113 +817,138 @@
+         Ok(initial_log_vec)
+     }
+ 
+-    #[cfg(feature = "ipopt-solver")]
+-    fn solve_marginal_prices_ipopt(
+-        &self,
+-        target_idx: usize,
++    /// Preferred entry: Newton-Raphson (to be replaced with Levenberg-Marquardt).
++    pub async fn solve_marginal_prices(
++        &mut self,
++        target_token: Address,
++        config: SolverConfig,
+         initial_log_prices: Option<&DVector<f64>>,
+-        config: &SolverConfig,
+     ) -> Result<DVector<f64>, ArlandaError> {
+         let n = self.tokens.len() - 1;
+-        debug_assert!(n > 0);
+-        let mut x_initial = vec![0.0f64; n];
+-        if let Some(init) = initial_log_prices {
+-            if init.len() != n {
+-                return Err(ArlandaError::SolverError(
+-                    "initial_log_prices length mismatch".to_string(),
+-                ));
+-            }
+-            for i in 0..n {
+-                x_initial[i] = init[i].clamp(-60.0, 60.0);
+-            }
+-        }
+-
+-        let nlp = MarginalPriceIpoptNlp {
+-            solver: self,
+-            target_idx,
+-            n_vars: n,
+-            x_initial,
+-        };
+-
+-        let mut ipopt =
+-            Ipopt::new(nlp).map_err(|e| ArlandaError::SolverError(format!("ipopt init: {:?}", e)))?;
+-        ipopt.set_option("hessian_approximation", "limited-memory");
+-        ipopt.set_option("tol", config.tolerance);
+-        ipopt.set_option("max_iter", config.max_iterations as i32);
+-        ipopt.set_option("print_level", 0i32);
+-
+-        let solved = ipopt.solve();
+-        let status = solved.status;
+-        let x_sol = solved.solver_data.solution.primal_variables.to_vec();
+-
+-        let status_ok = matches!(
+-            status,
+-            SolveStatus::SolveSucceeded
+-                | SolveStatus::SolvedToAcceptableLevel
+-                | SolveStatus::FeasiblePointFound
+-        );
+-
+-        if !status_ok {
+-            return Err(ArlandaError::SolverError(format!("ipopt status: {:?}", status)));
++        if n == 0 {
++            return Ok(DVector::from_element(1, 1.0));
+         }
+ 
+-        Ok(DVector::from_vec(x_sol))
+-    }
+-
+-    #[cfg(feature = "ipopt-solver")]
+-    fn marginal_ipopt_residual_ok(&self, log_prices: &[f64], target_idx: usize, config: &SolverConfig) -> bool {
+-        match self.residual_from_log_prices_sync(log_prices, target_idx) {
+-            Ok(res) => {
+-                let nm = DVector::from_vec(res).norm();
+-                let denom = ((self.tokens.len() - 1).max(1)) as f64;
+-                let rms = nm / denom.sqrt();
+-                let ok = rms < config.tolerance * 512.0 && nm.is_finite();
+-                if !ok {
+-                    tracing::warn!(
+-                        "Ipopt primal accepted but RMS residual {:.4e} exceeds relaxed check (tol {:.4e})",
+-                        rms,
+-                        config.tolerance
+-                    );
+-                }
+-                ok
+-            }
+-            Err(_) => false,
+-        }
++        self.levenberg_marquardt(target_token, config, initial_log_prices).await
+     }
+ 
+-    /// Preferred entry: Ipopt equilibrium when `ipopt-solver` is enabled, Newton-Raphson on failure or without the feature.
+-    pub async fn solve_marginal_prices(
++    /// Solve for arbitrage-free prices using Levenberg-Marquardt (LM).
++    ///
++    /// LM adaptively interpolates between Newton-Raphson and Gradient Descent.
++    /// It is more robust than pure Newton-Raphson for non-linear systems
++    /// where the Jacobian may be ill-conditioned.
++    pub async fn levenberg_marquardt(
+         &mut self,
+         target_token: Address,
+         config: SolverConfig,
+         initial_log_prices: Option<&DVector<f64>>,
+     ) -> Result<DVector<f64>, ArlandaError> {
++        let target_idx = *self.token_to_idx.get(&target_token).ok_or_else(|| ArlandaError::Internal("target token not found".to_string()))?;
+         let n = self.tokens.len() - 1;
+         if n == 0 {
+             return Ok(DVector::from_element(1, 1.0));
+         }
+ 
+-        #[cfg(feature = "ipopt-solver")]
+-        {
+-            let target_idx = *self
+-                .token_to_idx
+-                .get(&target_token)
+-                .ok_or_else(|| ArlandaError::Internal("target token not found".to_string()))?;
+-            match self.solve_marginal_prices_ipopt(target_idx, initial_log_prices, &config) {
+-                Ok(v) => {
+-                    let xs = v.as_slice();
+-                    if self.marginal_ipopt_residual_ok(xs, target_idx, &config) {
+-                        tracing::info!("Marginal prices: Ipopt solve accepted");
+-                        return Ok(v);
+-                    }
+-                }
+-                Err(e) => {
+-                    tracing::warn!("Ipopt marginal solve failed ({}), falling back to Newton-Raphson", e);
++        let mut log_prices = if let Some(init) = initial_log_prices {
++            if init.len() != n {
++                return Err(ArlandaError::SolverError("initial_log_prices length mismatch".to_string()));
++            }
++            init.clone()
++        } else {
++            DVector::zeros(n)
++        };
++
++        let initial_full_prices = self.get_full_prices(&log_prices, target_idx);
++        let mut current_residuals = self.compute_residuals(&initial_full_prices, target_idx).await?;
++        let mut current_norm = current_residuals.norm();
++        let initial_norm = current_norm.max(1e-12);
++
++        let mut lambda = 1e-3; // Initial damping parameter
++        let mut converged = false;
++        let mut iteration_diagnostics = Vec::new();
++
++        for iter in 0..config.max_iterations {
++            let rms_norm = (current_norm * current_norm / n as f64).sqrt();
++            let rel_norm = current_norm / initial_norm;
++
++            if rms_norm < config.tolerance || rel_norm < config.tolerance {
++                tracing::info!("LM solver converged in {} iterations (RMS norm: {:.4e})", iter, rms_norm);
++                converged = true;
++                break;
++            }
++
++            let jacobian = self.compute_jacobian(&log_prices, target_idx).await?;
++            
++            // Standard Levenberg-Marquardt formulation:
++            // (J^T * J + lambda * I) * step = J^T * f
++            let jt = jacobian.transpose();
++            let mut lm_lhs = &jt * &jacobian;
++            for i in 0..n {
++                lm_lhs[(i, i)] += lambda;
++            }
++            let lm_rhs = &jt * &current_residuals;
++
++            let step = match lm_lhs.lu().solve(&lm_rhs) {
++                Some(s) => s,
++                None => {
++                    tracing::warn!("Singular LM matrix at iteration {}, increasing lambda", iter);
++                    lambda *= 10.0;
++                    continue;
+                 }
++            };
++
++            // Trial step
++            let trial_log_prices = (&log_prices - &step).map(|v| v.max(-60.0).min(60.0));
++            let trial_full_prices = self.get_full_prices(&trial_log_prices, target_idx);
++            let trial_residuals = self.compute_residuals(&trial_full_prices, target_idx).await?;
++            let trial_norm = trial_residuals.norm();
++
++            if trial_norm < current_norm {
++                // Success: decrease lambda and accept step
++                lambda /= 10.0;
++                log_prices = trial_log_prices;
++                current_residuals = trial_residuals;
++                current_norm = trial_norm;
++                
++                tracing::debug!("LM iteration {} accepted: norm {:.4e} -> {:.4e}, lambda: {:.4e}", 
++                    iter, current_norm, trial_norm, lambda);
++            } else {
++                // Failure: increase lambda and try again
++                lambda *= 10.0;
++                tracing::debug!("LM iteration {} rejected: trial_norm {:.4e}, increasing lambda to {:.4e}", 
++                    iter, trial_norm, lambda);
++            }
++
++            iteration_diagnostics.push(IterationDiagnostics {
++                iteration: iter,
++                residual_norm: current_norm,
++                rms_norm,
++                jacobian_condition_number: 0.0, // Skipping for speed
++                step_norm: step.norm(),
++                step_max_delta: step.abs().max(),
++                step_clipped: false,
++                learning_rate: 1.0,
++                backtrack_count: 0,
++                accepted: trial_norm < current_norm,
++                top_residuals: vec![],
++            });
++
++            if lambda > 1e12 {
++                tracing::warn!("LM lambda reached extreme value, aborting.");
++                break;
+             }
+         }
+ 
+-        self.newton_raphson(target_token, config, initial_log_prices).await
++        self.diagnostics = Some(SolverDiagnostics {
++            n_tokens: self.tokens.len(),
++            n_pools: self.pools.len(),
++            config,
++            iterations: iteration_diagnostics,
++            converged,
++            final_residual_norm: current_norm,
++        });
++
++        Ok(log_prices)
+     }
+ 
+     /// Solve for arbitrage-free prices using Newton-Raphson.

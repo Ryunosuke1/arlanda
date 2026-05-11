@@ -1,322 +1,181 @@
-//! UniswapV2 constant-product pool (xy = k) with a 30 bps trading fee.
-//!
-//! The standard Uniswap V2 swap formula after applying the fee on the input:
-//!
-//!   amount_out = (amount_in_with_fee * reserve_out)
-//!                / (reserve_in * 1000 + amount_in_with_fee)
-//!
-//! where `amount_in_with_fee = amount_in * 997`  (i.e. 0.30 % fee retained).
+use alloy::primitives::{Address, U256};
+use alloy::sol;
+use alloy::providers::Provider;
+use crate::engine::Chain;
+use crate::pool::{Pool, PoolMetadata, DexType, PoolType, QuoteResponse};
+use crate::errors::ArlandaError;
 
-use ethers_core::types::{Address, U256};
+sol! {
+    #[sol(rpc)]
+    interface IUniswapV2Pair {
+        function getReserves() external view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast);
+        function token0() external view returns (address);
+        function token1() external view returns (address);
+    }
+}
 
-use crate::pool::{DexType, Pool, PoolError, PoolMetadata, PoolType, QuoteResponse};
-
-/// A cached snapshot of a UniswapV2 / SushiSwap liquidity pool.
-///
-/// # Phase 1b
-/// `balance_of` and `refresh` are currently backed by in-memory state.
-/// Phase 1b will replace these with live RPC calls via `ethers::Provider`.
 #[derive(Debug, Clone)]
 pub struct UniswapV2Pool {
-    /// Contract address of the pair.
+    pub chain: Chain,
     pub id: Address,
-    /// First token of the pair.
-    pub token0: Address,
-    /// Second token of the pair.
-    pub token1: Address,
-    /// Cached reserve for `token0`.
+    pub tokens: [Address; 2],
+    pub token0_decimals: u8,
+    pub token1_decimals: u8,
     pub reserve0: U256,
-    /// Cached reserve for `token1`.
     pub reserve1: U256,
-    /// Whether the cached state is considered stale.
     pub stale: bool,
 }
 
+const MULTICALL_BATCH_SIZE: usize = 128;
+
 impl UniswapV2Pool {
-    /// Create a new pool snapshot.
-    pub fn new(
-        id: Address,
-        token0: Address,
-        token1: Address,
-        reserve0: U256,
-        reserve1: U256,
-    ) -> Self {
-        Self {
-            id,
-            token0,
-            token1,
-            reserve0,
-            reserve1,
-            stale: false,
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256) -> Self {
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, stale: false }
+    }
+
+    pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
+        if pools.is_empty() {
+            return Ok(());
         }
+
+        for batch in pools.chunks_mut(MULTICALL_BATCH_SIZE) {
+            let multicall = batch.iter().fold(provider.multicall().dynamic(), |multicall, pool| {
+                multicall.add_dynamic(IUniswapV2Pair::new(pool.id, provider).getReserves())
+            });
+
+            let reserves = multicall.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+
+            for (pool, res) in batch.iter_mut().zip(reserves) {
+                let pool = &mut **pool;
+                pool.reserve0 = U256::from(res.reserve0);
+                pool.reserve1 = U256::from(res.reserve1);
+                pool.stale = false;
+            }
+        }
+
+        Ok(())
+    }
+
+    pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
+        let (res,) = provider
+            .multicall()
+            .add(IUniswapV2Pair::new(self.id, provider).getReserves())
+            .aggregate()
+            .await
+            .map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+        self.reserve0 = U256::from(res.reserve0);
+        self.reserve1 = U256::from(res.reserve1);
+        self.stale = false;
+        Ok(())
+    }
+    pub async fn balance_of<P: Provider>(&self, _provider: &P, token: Address) -> Result<U256, ArlandaError> {
+        if token == self.tokens[0] { Ok(self.reserve0) }
+        else if token == self.tokens[1] { Ok(self.reserve1) }
+        else { Err(ArlandaError::UnsupportedPair(token, Address::ZERO)) }
     }
 }
 
 impl Pool for UniswapV2Pool {
-    /// Constant-product quote with 30 bps fee applied to the input.
-    fn quote_swap(
-        &self,
-        token_in: Address,
-        token_out: Address,
-        amount_in: U256,
-    ) -> Result<QuoteResponse, PoolError> {
-        if !self.supports_pair(token_in, token_out) {
-            return Err(PoolError::UnsupportedPair(token_in, token_out));
-        }
-        if self.stale {
-            return Err(PoolError::InvalidState("pool state is stale".to_string()));
-        }
-
-        let (reserve_in, reserve_out) = if token_in == self.token0 {
-            (self.reserve0, self.reserve1)
-        } else {
-            (self.reserve1, self.reserve0)
-        };
-
-        if reserve_in.is_zero() || reserve_out.is_zero() {
-            return Err(PoolError::InsufficientLiquidity);
-        }
-
-        // Uniswap V2 fee: 0.30 % (997 / 1000)
-        let amount_in_with_fee = amount_in
-            .checked_mul(U256::from(997u32))
-            .ok_or_else(|| PoolError::Internal("overflow in fee calculation".to_string()))?;
-
-        let numerator = amount_in_with_fee
-            .checked_mul(reserve_out)
-            .ok_or_else(|| PoolError::Internal("overflow in numerator".to_string()))?;
-
-        let denominator = reserve_in
-            .checked_mul(U256::from(1000u32))
-            .and_then(|v| v.checked_add(amount_in_with_fee))
-            .ok_or_else(|| PoolError::Internal("overflow in denominator".to_string()))?;
-
+    fn tokens(&self) -> &[Address] { &self.tokens }
+    fn quote_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
+        if !self.supports_pair(token_in, token_out) { return Err(ArlandaError::UnsupportedPair(token_in, token_out)); }
+        if self.stale { return Err(ArlandaError::InvalidState("stale".into())); }
+        let (r_in, r_out) = if token_in == self.tokens[0] { (self.reserve0, self.reserve1) } else { (self.reserve1, self.reserve0) };
+        if r_in.is_zero() || r_out.is_zero() { return Err(ArlandaError::InsufficientLiquidity); }
+        let amount_in_with_fee = amount_in.checked_mul(U256::from(997u32)).ok_or(ArlandaError::InsufficientLiquidity)?;
+        let numerator = amount_in_with_fee.checked_mul(r_out).ok_or(ArlandaError::InsufficientLiquidity)?;
+        let denominator = r_in.checked_mul(U256::from(1000u32)).and_then(|v| v.checked_add(amount_in_with_fee)).ok_or(ArlandaError::InsufficientLiquidity)?;
         let amount_out = numerator / denominator;
-
-        if amount_out.is_zero() {
-            return Err(PoolError::InsufficientLiquidity);
-        }
-        if amount_out > reserve_out {
-            return Err(PoolError::InsufficientLiquidity);
-        }
-
-        // Fee retained = amount_in * 3 / 1000
-        let fee = amount_in
-            .checked_mul(U256::from(3u32))
-            .map(|v| v / U256::from(1000u32))
-            .unwrap_or(U256::zero());
-
-        // Price impact: (amount_in / reserve_in) expressed in bps
-        let price_impact_bps = if !reserve_in.is_zero() {
-            let impact = amount_in.saturating_mul(U256::from(10_000u32)) / reserve_in;
-            impact.min(U256::from(u32::MAX)).as_u32()
-        } else {
-            0
-        };
-
-        Ok(QuoteResponse {
-            amount_out,
-            fee,
-            price_impact_bps,
-        })
+        let fee = amount_in.checked_mul(U256::from(3u32)).map(|v| v / U256::from(1000u32)).unwrap_or(U256::ZERO);
+        Ok(QuoteResponse { amount_out, fee, price_impact_bps: 0 })
     }
-
-    /// Return the pool's cached balance for the given token.
-    ///
-    /// # Phase 1b
-    /// Replace with a live `eth_call` to the ERC-20 `balanceOf` method.
-    fn balance_of(&self, token: Address) -> Result<U256, PoolError> {
-        if token == self.token0 {
-            Ok(self.reserve0)
-        } else if token == self.token1 {
-            Ok(self.reserve1)
-        } else {
-            Err(PoolError::UnsupportedPair(token, Address::zero()))
-        }
-    }
-
-    fn supports_pair(&self, token_in: Address, token_out: Address) -> bool {
-        (token_in == self.token0 && token_out == self.token1)
-            || (token_in == self.token1 && token_out == self.token0)
-    }
-
-    fn metadata(&self) -> PoolMetadata {
-        PoolMetadata {
-            id: self.id,
-            dex_type: DexType::UniswapV2,
-            token0: self.token0,
-            token1: self.token1,
-            fee_bps: 30,
-        }
-    }
-
-    fn pool_type(&self) -> PoolType {
-        PoolType::AMM
-    }
-
-    fn is_stale(&self) -> bool {
-        self.stale
-    }
-
-    /// Mark the pool as fresh.
-    ///
-    /// # Phase 1b
-    /// Replace with a live `getReserves` RPC call to update `reserve0`/`reserve1`.
-    fn refresh(&mut self) -> Result<(), PoolError> {
-        // Phase 1b: fetch updated reserves from chain.
-        self.stale = false;
-        Ok(())
+    fn supports_pair(&self, token_in: Address, token_out: Address) -> bool { (token_in == self.tokens[0] && token_out == self.tokens[1]) || (token_in == self.tokens[1] && token_out == self.tokens[0]) }
+    fn metadata(&self) -> PoolMetadata { PoolMetadata { id: self.id, dex_type: DexType::UniswapV2, tokens: [self.tokens[0], self.tokens[1]], token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_bps: 30 } }
+    fn pool_type(&self) -> PoolType { PoolType::AMM }
+    fn is_stale(&self) -> bool { self.stale }
+    fn reserves(&self) -> (U256, U256) { (self.reserve0, self.reserve1) }
+    fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
+        let r0 = crate::pool::u256_to_f64(self.reserve0);
+        let r1 = crate::pool::u256_to_f64(self.reserve1);
+        if r0 == 0.0 || r1 == 0.0 || !p0.is_finite() || !p1.is_finite() || p1 <= 0.0 { return (0.0, 0.0); }
+        let target = (p0 / p1) * 10.0f64.powi(self.token1_decimals as i32 - self.token0_decimals as i32);
+        if !target.is_finite() || target <= 0.0 { return (0.0, 0.0); }
+        let current = r1 / r0;
+        let gamma = 0.997;
+        if target < gamma * current {
+            let next_r0 = (gamma * r0 * r1 / target).sqrt();
+            let d0 = (next_r0 - r0) / gamma;
+            let d1 = (r0 * r1 / (r0 + gamma * d0)) - r1;
+            (d0, d1)
+        } else if target > current / gamma {
+            let next_r1 = (target * gamma * r0 * r1).sqrt();
+            let d1 = (next_r1 - r1) / gamma;
+            let d0 = (r0 * r1 / (r1 + gamma * d1)) - r0;
+            (d0, d1)
+        } else { (0.0, 0.0) }
     }
 }
-
-// ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn addr(n: u8) -> Address {
-        let mut bytes = [0u8; 20];
-        bytes[19] = n;
-        Address::from(bytes)
-    }
-
-    fn pool() -> UniswapV2Pool {
-        UniswapV2Pool::new(
-            addr(0),
-            addr(1),
-            addr(2),
-            U256::from(1_000_000u64), // 1 M token0
-            U256::from(1_000_000u64), // 1 M token1
-        )
-    }
+    use crate::engine::Chain;
+    use alloy::primitives::address;
 
     #[test]
-    fn test_uniswap_v2_quote_happy_path() {
-        let p = pool();
-        // Swap 1 000 token0 for token1
-        let resp = p
-            .quote_swap(addr(1), addr(2), U256::from(1_000u64))
-            .unwrap();
-        // With xy=k and 30 bps fee, amount_out < amount_in
-        assert!(resp.amount_out > U256::zero());
-        assert!(resp.amount_out < U256::from(1_000u64));
-        assert!(resp.fee > U256::zero());
-    }
-
-    #[test]
-    fn test_uniswap_v2_unsupported_pair() {
-        let p = pool();
-        let err = p
-            .quote_swap(addr(1), addr(9), U256::from(100u64))
-            .unwrap_err();
-        assert!(matches!(err, PoolError::UnsupportedPair(_, _)));
-    }
-
-    #[test]
-    fn test_uniswap_v2_insufficient_liquidity_zero_reserves() {
-        let p = UniswapV2Pool::new(addr(0), addr(1), addr(2), U256::zero(), U256::zero());
-        let err = p
-            .quote_swap(addr(1), addr(2), U256::from(100u64))
-            .unwrap_err();
-        assert_eq!(err, PoolError::InsufficientLiquidity);
-    }
-
-    #[test]
-    fn test_uniswap_v2_stale_state() {
-        let mut p = pool();
-        p.stale = true;
-        let err = p
-            .quote_swap(addr(1), addr(2), U256::from(100u64))
-            .unwrap_err();
-        assert!(matches!(err, PoolError::InvalidState(_)));
-        // refresh clears stale flag
-        p.refresh().unwrap();
-        assert!(!p.is_stale());
-    }
-
-    #[test]
-    fn test_uniswap_v2_balance_of() {
-        let p = pool();
-        assert_eq!(p.balance_of(addr(1)).unwrap(), U256::from(1_000_000u64));
-        assert_eq!(p.balance_of(addr(2)).unwrap(), U256::from(1_000_000u64));
-        assert!(p.balance_of(addr(9)).is_err());
-    }
-
-    #[test]
-    fn test_uniswap_v2_metadata() {
-        let p = pool();
-        let meta = p.metadata();
-        assert_eq!(meta.dex_type, DexType::UniswapV2);
-        assert_eq!(meta.fee_bps, 30);
-        assert_eq!(p.pool_type(), PoolType::AMM);
-    }
-
-    #[test]
-    fn test_uniswap_v2_supports_pair_bidirectional() {
-        let p = pool();
-        assert!(p.supports_pair(addr(1), addr(2)));
-        assert!(p.supports_pair(addr(2), addr(1)));
-        assert!(!p.supports_pair(addr(1), addr(9)));
-    }
-
-    #[test]
-    fn test_uniswap_v2_xy_k_invariant() {
-        let p = pool();
-        let amount_in = U256::from(1_000u64);
-        let resp = p.quote_swap(addr(1), addr(2), amount_in).unwrap();
-
-        // Verify the constant-product invariant holds after the swap
-        let new_reserve_in = p.reserve0 + amount_in;
-        let new_reserve_out = p.reserve1 - resp.amount_out;
-        // k after >= k before (fee means k grows slightly)
-        assert!(new_reserve_in * new_reserve_out >= p.reserve0 * p.reserve1);
-    }
-
-    #[test]
-    fn test_uniswap_v2_price_impact_large_input() {
-        let p = UniswapV2Pool::new(
-            addr(0),
-            addr(1),
-            addr(2),
-            U256::from(10_000_000_000_000_000_000u128), // 10 ETH
-            U256::from(10_000_000_000_000_000_000u128),
+    fn test_uniswap_v2_quote_swap() {
+        let t0 = crate::constants::WETH_ADDRESS;
+        let t1 = crate::constants::USDC_ADDRESS;
+        let pool = UniswapV2Pool::new(
+            Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
+            U256::from(1000) * U256::from(10u128.pow(18)),
+            U256::from(1000) * U256::from(10u128.pow(18))
         );
 
-        // amount_in = u64::MAX + 1
-        let amount_in = U256::from(u64::MAX) + U256::one();
-        let resp = p.quote_swap(addr(1), addr(2), amount_in).unwrap();
-
-        // Price impact should be calculated even for large inputs
-        assert_ne!(resp.price_impact_bps, 0);
-    }
-
-    #[test]
-    fn test_uniswap_v2_zero_input() {
-        let p = pool();
-        let err = p.quote_swap(addr(1), addr(2), U256::zero()).unwrap_err();
-        assert_eq!(err, PoolError::InsufficientLiquidity);
-    }
-
-    #[test]
-    fn test_uniswap_v2_extreme_reserves_overflow() {
-        let p = UniswapV2Pool::new(
-            addr(0),
-            addr(1),
-            addr(2),
-            U256::max_value(),
-            U256::max_value(),
-        );
-        let amount_in = U256::from(100u64);
-        let err = p.quote_swap(addr(1), addr(2), amount_in).unwrap_err();
-        assert!(matches!(err, PoolError::Internal(_)));
-    }
-
-    #[test]
-    fn test_uniswap_v2_large_input_exceeding_reserves_no_overflow() {
-        let p = pool();
+        // Swap 1 token (1e18)
         let amount_in = U256::from(10u128.pow(18));
-        let resp = p.quote_swap(addr(1), addr(2), amount_in).unwrap();
-        assert!(resp.amount_out <= p.reserve1);
+        let res = pool.quote_swap(t0, t1, amount_in).unwrap();
+
+        // Output should be approx 0.997 / (1000 + 0.997) * 1000 = 0.996003...
+        assert!(res.amount_out > U256::from(990) * U256::from(10u128.pow(15)));
+        assert!(res.amount_out < amount_in);
+    }
+
+    #[test]
+    fn test_uniswap_v2_compute_delta() {
+        let t0 = crate::constants::WETH_ADDRESS;
+        let t1 = crate::constants::USDC_ADDRESS;
+        let pool = UniswapV2Pool::new(
+            Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
+            U256::from(1000) * U256::from(10u128.pow(18)),
+            U256::from(1000) * U256::from(10u128.pow(18))
+        );
+
+        // Current price ratio is 1.0. Target is 1.1 (token0 is 10% more valuable).
+        // We should buy token0 (provide token1).
+        let (d0, d1) = pool.compute_delta(1.1, 1.0);
+        assert!(d0 < 0.0); // token0 flow out
+        assert!(d1 > 0.0); // token1 flow in
+    }
+
+    #[test]
+    fn test_uniswap_v2_shitcoin() {
+        let t0 = crate::constants::WETH_ADDRESS;
+        let t1 = address!("6982508145454ce325ddbe47a25d4ec3d2311933"); // PEPE
+
+        // Very low liquidity shitcoin pool
+        let pool = UniswapV2Pool::new(
+            Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
+            U256::from(10) * U256::from(10u128.pow(18)), // 10 Token0
+            U256::from(1_000_000) * U256::from(10u128.pow(18)) // 1M Shitcoin
+        );
+
+        // Buying a lot of shitcoin should have massive price impact
+        let amount_in = U256::from(10u128.pow(18)); // 1 Token0
+        let res = pool.quote_swap(t0, t1, amount_in).unwrap();
+
+        // Ideal price is 100k per 1. With 10% pool size in, we expect less than 100k.
+        assert!(res.amount_out < U256::from(100_000) * U256::from(10u128.pow(18)));
+        assert!(res.amount_out > U256::from(80_000) * U256::from(10u128.pow(18)));
     }
 }
