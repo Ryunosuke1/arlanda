@@ -36,19 +36,22 @@ impl CurvePool {
             return Ok(());
         }
 
-        let multicall = pools.iter().fold(provider.multicall().dynamic(), |multicall, pool| {
-            multicall
-                .add_dynamic(ICurvePool::new(pool.id, provider).balances(U256::from(0)))
-                .add_dynamic(ICurvePool::new(pool.id, provider).balances(U256::from(1)))
-        });
+        const BATCH_SIZE: usize = 100;
+        for chunk in pools.chunks_mut(BATCH_SIZE) {
+            let mut multicall = provider.multicall().dynamic();
+            for pool in chunk.iter() {
+                multicall = multicall
+                    .add_dynamic(ICurvePool::new(pool.id, provider).balances(U256::from(0)))
+                    .add_dynamic(ICurvePool::new(pool.id, provider).balances(U256::from(1)));
+            }
 
-        let reserves = multicall.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+            let results = multicall.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
 
-        for (pool, chunk) in pools.iter_mut().zip(reserves.chunks_exact(2)) {
-            let pool = &mut **pool;
-            pool.reserve0 = chunk[0];
-            pool.reserve1 = chunk[1];
-            pool.stale = false;
+            for (i, pool) in chunk.iter_mut().enumerate() {
+                pool.reserve0 = results[i * 2];
+                pool.reserve1 = results[i * 2 + 1];
+                pool.stale = false;
+            }
         }
 
         Ok(())

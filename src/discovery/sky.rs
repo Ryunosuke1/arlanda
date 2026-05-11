@@ -45,7 +45,7 @@ impl SkyDiscovery {
 }
 
 impl PoolDiscovery for SkyDiscovery {
-    async fn discover<P: Provider>(&self, provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
+    async fn discover<P: Provider>(&self, _provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
         let mut pools: Vec<AnyPool> = Vec::new();
         let (usdc_dec, usds_dec, susds_dec) = (6u8, 18u8, 18u8); // Default decimals
 

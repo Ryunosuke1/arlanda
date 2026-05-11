@@ -124,22 +124,10 @@ fn init_logger() {
 
 /// Prefer Ipopt headers + static lib produced by the `ipopt-src` crate (pins MUMPS + OpenBLAS by default).
 fn try_link_via_ipopt_src() -> Result<(), Error> {
-    let include_os = env::var_os("DEP_IPOPT_INCLUDE").ok_or(Error::PkgConfigNotFound)?;
-    let include_paths: Vec<PathBuf> = env::split_paths(&include_os).collect();
-    if include_paths.is_empty() {
-        return Err(Error::PkgConfigNotFound);
-    }
-    let link_info = LinkInfo {
-        libs: vec![],
-        search_paths: vec![],
-        include_paths: include_paths.clone(),
-    };
-    info!(
-        "Using Ipopt from ipopt-src ({} include dirs)",
-        link_info.include_paths.len()
-    );
-    link(build_cnlp(&link_info.include_paths), link_info)
+    // Skip ipopt-src check since we removed the dependency
+    Err(Error::PkgConfigNotFound)
 }
+
 
 fn main() {
     init_logger();
@@ -292,7 +280,7 @@ fn try_pkg_config() -> Result<LinkInfo, Error> {
                     .map(|lib| (lib_type, lib))
                     .collect(),
                 search_paths: lib.link_paths.clone(),
-                include_paths: lib.include_paths.clone(),
+                include_paths: lib.include_paths.iter().map(|p| p.parent().unwrap_or(p).to_path_buf()).collect(),
             };
 
             save_link_info(&link_info)?;
@@ -506,7 +494,8 @@ fn build_cnlp(ipopt_include_paths: &[PathBuf]) -> PathBuf {
         ipopt_include_dirs.push(' ');
     }
     cmake::Config::new("cnlp")
-        .define("Ipopt_INCLUDE_DIRS:STRING", ipopt_include_dirs)
+        .define("Ipopt_INCLUDE_DIRS:STRING", ipopt_include_dirs.clone())
+        .define("Ipopt_INCLUDE_DIR:STRING", ipopt_include_dirs)
         .build()
 }
 
