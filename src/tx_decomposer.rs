@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+
 use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
 
@@ -198,8 +200,6 @@ pub async fn simulate_split_route<P: Provider>(
 /// Find simple cycles in the instruction graph.
 /// Returns cycles as vectors of TradeInstruction templates (amounts zeroed).
 pub fn find_cycles_from_instructions(instructions: &[TradeInstruction], max_len: usize) -> Vec<Vec<TradeInstruction>> {
-    use std::collections::HashMap;
-
     // Build adjacency: token_in -> list of (pool_id, token_out)
     let mut adj: HashMap<Address, Vec<(Address, Address)>> = HashMap::new();
     for instr in instructions {
@@ -389,17 +389,93 @@ fn project_onto_nonneg_simplex_inplace(v: &mut [f64], s: f64, u: &mut [f64]) {
     for x in v.iter_mut() { *x = (*x - theta).max(0.0); }
 }
 
+/// Build a token adjacency map from the full pool list for route bridging.
+fn build_pool_adjacency(pools: &[AnyPool]) -> HashMap<Address, Vec<(Address, Address)>> {
+    let mut adj: HashMap<Address, Vec<(Address, Address)>> = HashMap::new();
+    for pool in pools {
+        let meta = pool.metadata();
+        adj.entry(meta.tokens[0]).or_default().push((meta.id, meta.tokens[1]));
+        adj.entry(meta.tokens[1]).or_default().push((meta.id, meta.tokens[0]));
+    }
+    adj
+}
+
+/// BFS on the full pool graph to find a bridging path from `from_token` to `to_token`.
+/// Returns `None` if no path exists within `max_hops`.
+fn find_bridge_path(
+    from_token: Address,
+    to_token: Address,
+    pool_adj: &HashMap<Address, Vec<(Address, Address)>>,
+    max_hops: usize,
+    avoid_pools: &HashSet<Address>,
+) -> Option<Vec<(Address, Address, Address)>> {
+    if from_token == to_token {
+        return Some(vec![]);
+    }
+
+    let mut queue = VecDeque::new();
+    let mut visited = HashSet::new();
+    let mut came_from: HashMap<Address, (Address, Address, Address)> = HashMap::new();
+
+    queue.push_back(from_token);
+    visited.insert(from_token);
+
+    while let Some(current) = queue.pop_front() {
+        if let Some(neighbors) = pool_adj.get(&current) {
+            for &(pool_id, next) in neighbors {
+                if !visited.contains(&next) {
+                    visited.insert(next);
+                    came_from.insert(next, (current, pool_id, next));
+                    if next == to_token {
+                        // reconstruct path
+                        let mut path = Vec::new();
+                        let mut t = next;
+                        while t != from_token {
+                            if let Some(&(prev, pid, nt)) = came_from.get(&t) {
+                                if !avoid_pools.contains(&pid) {
+                                    path.push((prev, pid, nt));
+                                }
+                            }
+                            t = came_from.get(&t).map(|&(p, _, _)| p)?;
+                        }
+                        path.reverse();
+                        return Some(path);
+                    }
+                    if came_from.len() < max_hops {
+                        queue.push_back(next);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Decompose a set of trade instructions into atomic cycles using the peeling method.
 ///
-/// This algorithm treats the set of instructions as a circulation and extracts simple
-/// cycles one by one until no significant flow remains.
+/// When a path dead-ends (no follow-on instruction), this version bridges through
+/// the full pool graph to find a return path, allowing disconnected instructions
+/// to form complete cycles.
 pub fn decompose_flow(
     instructions: &[TradeInstruction],
 ) -> Vec<Vec<TradeInstruction>> {
-    use std::collections::HashMap;
+    decompose_flow_inner(instructions, None)
+}
 
-    // 1. Build a residual graph of flows
-    // Key: (pool_id, token_in, token_out) -> amount_in
+/// Like `decompose_flow` but uses the full pool graph to bridge disconnected paths.
+pub fn decompose_flow_with_pools(
+    instructions: &[TradeInstruction],
+    pools: &[AnyPool],
+) -> Vec<Vec<TradeInstruction>> {
+    decompose_flow_inner(instructions, Some(pools))
+}
+
+fn decompose_flow_inner(
+    instructions: &[TradeInstruction],
+    pools: Option<&[AnyPool]>,
+) -> Vec<Vec<TradeInstruction>> {
+    let pool_adj = pools.map(build_pool_adjacency);
+
     let mut residual_flow: HashMap<(Address, Address, Address), f64> = HashMap::new();
     for i in instructions {
         let key = (i.pool_id, i.token_in, i.token_out);
@@ -407,9 +483,8 @@ pub fn decompose_flow(
     }
 
     let mut decomposed_cycles = Vec::new();
-    let dust_threshold = 1000.0; 
+    let dust_threshold = 1000.0;
 
-    // We continue as long as there is an edge with significant flow
     loop {
         let start_edge = residual_flow.iter().find(|&(_, &f)| f > dust_threshold);
         let (&(p_init, t_in_init, t_out_init), _) = match start_edge {
@@ -417,9 +492,8 @@ pub fn decompose_flow(
             None => break,
         };
 
-        // 2. Find a cycle using DFS
         let mut path = vec![(p_init, t_in_init, t_out_init)];
-        let mut visited_tokens = HashMap::new();
+        let mut visited_tokens: HashMap<Address, usize> = HashMap::new();
         visited_tokens.insert(t_in_init, 0);
 
         let mut current_token = t_out_init;
@@ -427,16 +501,45 @@ pub fn decompose_flow(
 
         while !visited_tokens.contains_key(&current_token) {
             visited_tokens.insert(current_token, path.len());
-            
-            let next_edge = residual_flow.iter().find(|&(&(p, tin, _tout), &f)| {
+
+            let next_edge = residual_flow.iter().find(|&(&(_p, tin, _tout), &f)| {
                 tin == current_token && f > dust_threshold
             });
 
             if let Some((&(p, tin, tout), _)) = next_edge {
                 path.push((p, tin, tout));
                 current_token = tout;
+            } else if let Some(ref adj) = pool_adj {
+                // Dead end — try to bridge through the full pool graph
+                let avoid_pools: HashSet<Address> = path.iter().map(|&(pid, _, _)| pid).collect();
+                let bridge = find_bridge_path(current_token, t_in_init, adj, 4, &avoid_pools);
+                if let Some(bridge_path) = bridge {
+                    for &(bt, bpid, btout) in &bridge_path {
+                        path.push((bpid, bt, btout));
+                    }
+                    found_cycle = Some(path.clone());
+                    break;
+                }
+                // Try bridging back to any earlier visited token
+                let mut bridged = false;
+                for (&tok, &idx) in &visited_tokens {
+                    if tok == current_token { continue; }
+                    if let Some(bridge_path) = find_bridge_path(current_token, tok, adj, 4, &avoid_pools) {
+                        for &(bt, bpid, btout) in &bridge_path {
+                            path.push((bpid, bt, btout));
+                        }
+                        found_cycle = Some(path[idx..].to_vec());
+                        bridged = true;
+                        break;
+                    }
+                }
+                if bridged { break; }
+
+                for edge in &path {
+                    residual_flow.insert(*edge, 0.0);
+                }
+                break;
             } else {
-                // Dead end / Imbalance: eliminate this flow to avoid infinite loop
                 for edge in &path {
                     residual_flow.insert(*edge, 0.0);
                 }
@@ -450,16 +553,18 @@ pub fn decompose_flow(
         }
 
         if let Some(cycle_edges) = found_cycle {
-            // 3. Find bottleneck
             let mut bottleneck = f64::INFINITY;
             for edge in &cycle_edges {
-                bottleneck = bottleneck.min(*residual_flow.get(edge).unwrap_or(&0.0));
+                bottleneck = bottleneck.min(*residual_flow.get(edge).unwrap_or(&f64::INFINITY));
             }
 
-            if bottleneck > dust_threshold {
+            if bottleneck > dust_threshold && bottleneck.is_finite() {
                 let mut cycle_instructions = Vec::with_capacity(cycle_edges.len());
-                for edge in cycle_edges {
-                    let (pid, tin, tout) = edge;
+                for edge in &cycle_edges {
+                    let (pid, tin, tout) = *edge;
+                    if !residual_flow.contains_key(&edge) {
+                        residual_flow.insert((pid, tin, tout), 0.0);
+                    }
                     *residual_flow.get_mut(&edge).unwrap() -= bottleneck;
 
                     cycle_instructions.push(TradeInstruction {
@@ -467,21 +572,24 @@ pub fn decompose_flow(
                         token_in: tin,
                         token_out: tout,
                         amount_in: U256::from(bottleneck as u128),
-                        amount_out: U256::ZERO, 
+                        amount_out: U256::ZERO,
                     });
                 }
                 decomposed_cycles.push(cycle_instructions);
             } else {
-                for edge in path { residual_flow.insert(edge, 0.0); }
+                for edge in &path { residual_flow.insert(*edge, 0.0); }
             }
         } else {
-            // If we didn't find a cycle but still had edges, they must be part of an incomplete path
-            for edge in path { residual_flow.insert(edge, 0.0); }
+            for edge in &path { residual_flow.insert(*edge, 0.0); }
         }
     }
 
     decomposed_cycles
 }
+
+/// Decompose a set of trade instructions into atomic cycles using the peeling method,
+/// but also considering the full pool graph to bridge disconnected instructions into complete cycles.
+
 
 /// Reconstruct instruction using NNLS (projected gradient on non-neg orthant
 /// with sum constraint <= amount_in). Returns expanded TradeInstruction legs.

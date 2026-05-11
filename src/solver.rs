@@ -4,7 +4,7 @@
 //! https://arxiv.org/html/2502.08258v1
 
 use alloy::primitives::{Address, U256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use nalgebra::{DMatrix, DVector};
 use alloy::providers::Provider;
 use alloy::sol;
@@ -460,8 +460,12 @@ impl Solver {
 
         if get_pool_calls.is_empty() { return Ok(prices); }
 
-        let pool_results = multicall.aggregate3(get_pool_calls).call().await
-            .map_err(|e| ArlandaError::RpcError(format!("V3 Factory Multicall failed: {}", e)))?;
+        let mut pool_results = Vec::new();
+        for chunk in get_pool_calls.chunks(100) {
+            let res = multicall.aggregate3(chunk.to_vec()).call().await
+                .map_err(|e| ArlandaError::RpcError(format!("V3 Factory Multicall failed: {}", e)))?;
+            pool_results.extend(res);
+        }
 
         // Stage 2: Call observe([1800, 0]) on found pools
         let mut observe_calls = Vec::new();
@@ -492,8 +496,12 @@ impl Solver {
 
         if observe_calls.is_empty() { return Ok(prices); }
 
-        let twap_results = multicall.aggregate3(observe_calls).call().await
-            .map_err(|e| ArlandaError::RpcError(format!("V3 Observe Multicall failed: {}", e)))?;
+        let mut twap_results = Vec::new();
+        for chunk in observe_calls.chunks(100) {
+            let res = multicall.aggregate3(chunk.to_vec()).call().await
+                .map_err(|e| ArlandaError::RpcError(format!("V3 Observe Multicall failed: {}", e)))?;
+            twap_results.extend(res);
+        }
 
         for (i, res) in twap_results.iter().enumerate() {
             if !res.success { continue; }
@@ -655,7 +663,9 @@ impl Solver {
         
         tracing::info!("Target token {:?} price after Chainlink: {:?}", target_token, final_prices.get(&target_token));
 
-        // Final sanity check for target token price
+        // Final sanity check for target token price.
+        // We avoid inserting made-up prices — if the target token has no oracle price,
+        // return an error so the solver bails out instead of producing phantom arbitrage.
         if final_prices.get(&target_token).copied().unwrap_or(0.0) <= 0.0 {
             let weth = constants::get_config(self.chain).weth;
             if target_token == weth {
@@ -664,48 +674,78 @@ impl Solver {
             } else if target_token == usdc_token {
                 final_prices.insert(usdc_token, 1.0);
             } else {
-                tracing::error!("CRITICAL: Target token {:?} price still 0.0 after all stages!", target_token);
-                final_prices.insert(target_token, 1.0); // Extreme fallback
+                tracing::error!(
+                    "CRITICAL: Target token {:?} price is 0.0 after all stages — no oracle data available. \
+                     Refusing to insert fallback price.",
+                    target_token
+                );
+                return Err(ArlandaError::InvalidState(format!(
+                    "target token {:?} has no oracle price after V3 TWAP, Chainlink, and BFS propagation",
+                    target_token,
+                )));
             }
         }
 
-        // Stage 3: Uniswap V2 Spot Price Fallback
-        // If a token still lacks a price, look for the largest V2 pool in our discovery set
-        let usdc_token = constants::get_config(self.chain).usdc;
-        for &token in &self.tokens {
-            if final_prices.contains_key(&token) || token == usdc_token {
-                continue;
-            }
+        // Stage 3: Graph-based BFS for price propagation
+        // Propagate known prices (V3 TWAP, Chainlink) to all reachable tokens using pools.
+        let mut queue: VecDeque<Address> = final_prices.keys().copied().collect();
+        let mut visited: HashSet<Address> = final_prices.keys().copied().collect();
 
-            let mut best_v2_pool = None;
-            let mut max_reserve = alloy::primitives::U256::ZERO;
+        while let Some(current_token) = queue.pop_front() {
+            let current_price = final_prices[&current_token];
 
+            // Find all pools connected to this token
             for pool in &self.pools {
                 let meta = pool.metadata();
-                if meta.dex_type == crate::pool::DexType::UniswapV2 && (meta.tokens[0] == token || meta.tokens[1] == token) {
-                    let other = if meta.tokens[0] == token { meta.tokens[1] } else { meta.tokens[0] };
-                    if let Some(&other_price) = final_prices.get(&other) {
-                        let (r0, r1) = pool.reserves();
-                        let reserve = if meta.tokens[0] == token { r0 } else { r1 };
-                        if reserve > max_reserve {
-                            max_reserve = reserve;
-                            best_v2_pool = Some((pool, other_price));
-                        }
-                    }
-                }
-            }
+                if meta.tokens[0] == current_token || meta.tokens[1] == current_token {
+                    let other_token = if meta.tokens[0] == current_token { meta.tokens[1] } else { meta.tokens[0] };
+                    
+                    if !visited.contains(&other_token) {
+                        // Estimate other_token price using current_token price and pool state
+                        let price_other = match pool {
+                            AnyPool::UniswapV2(_) | AnyPool::Curve(_) => {
+                                let (r0, r1) = pool.reserves();
+                                let r0_f = crate::pool::u256_to_f64(r0) / 10.0f64.powi(meta.token0_decimals as i32);
+                                let r1_f = crate::pool::u256_to_f64(r1) / 10.0f64.powi(meta.token1_decimals as i32);
 
-            if let Some((pool, other_price)) = best_v2_pool {
-                let (r0, r1) = pool.reserves();
-                let meta = pool.metadata();
-                let r_token = if meta.tokens[0] == token { crate::pool::u256_to_f64(r0) } else { crate::pool::u256_to_f64(r1) };
-                let r_other = if meta.tokens[0] == token { crate::pool::u256_to_f64(r1) } else { crate::pool::u256_to_f64(r0) };
-                
-                if r_token > 0.0 {
-                    let spot_price_relative = r_other / r_token;
-                    let price_usd = spot_price_relative * other_price;
-                    tracing::info!("V2 Spot fallback for {:?}: {:.4e} USD (via {:?})", token, price_usd, meta.id);
-                    final_prices.insert(token, price_usd);
+                                if meta.tokens[0] == current_token {
+                                    // other is token1. price1 = price0 * (r0 / r1)
+                                    if r1_f > 0.0 { current_price * (r0_f / r1_f) } else { 0.0 }
+                                } else {
+                                    // other is token0. price0 = price1 * (r1 / r0)
+                                    if r0_f > 0.0 { current_price * (r1_f / r0_f) } else { 0.0 }
+                                }
+                            },
+                            AnyPool::UniswapV3(v3) => {
+                                // sqrt_price_x96 = sqrt(token1/token0) * 2^96
+                                let p = crate::pool::u256_to_f64(v3.sqrt_price_x96) / 2.0f64.powi(96);
+                                // p2 is raw (token1/token0) ratio.
+                                // adjusted_p2 = (token1/10^d1) / (token0/10^d0) = p2 * 10^(d0-d1)
+                                let p2 = p * p;
+                                let adjusted_p2 = p2 * 10.0f64.powi(meta.token0_decimals as i32 - meta.token1_decimals as i32);
+                                
+                                if meta.tokens[0] == current_token {
+                                    // other is token1. price1 = price0 / adjusted_p2
+                                    if adjusted_p2 > 0.0 { current_price / adjusted_p2 } else { 0.0 }
+                                } else {
+                                    // other is token0. price0 = price1 * adjusted_p2
+                                    current_price * adjusted_p2
+                                }
+                            },
+                            _ => 0.0,
+                        };
+
+                        if price_other > 0.0 && price_other.is_finite() {
+                            final_prices.insert(other_token, price_other);
+                            visited.insert(other_token);
+                            queue.push_back(other_token);
+                            tracing::info!("BFS price for {:?}: {:.4e} USD (via {:?}, pool {:?})", 
+                                other_token, price_other, current_token, meta.id);
+                        }
+                    } else {
+                        // If already visited, we could potentially update if this pool is "better" (higher liquidity),
+                        // but simple BFS usually suffices for initial guess.
+                    }
                 }
             }
         }
@@ -797,6 +837,52 @@ impl Solver {
         Ok(initial_log_vec)
     }
 
+    /// Resolve equilibrium prices using Levenberg-Marquardt, falling back to Newton-Raphson if needed.
+    /// If the `ipopt-solver` feature is enabled, it will try IPOPT first.
+    pub async fn solve_marginal_prices(
+        &mut self,
+        target_token: Address,
+        config: SolverConfig,
+        initial_log_prices: Option<&DVector<f64>>,
+    ) -> Result<DVector<f64>, ArlandaError> {
+        let n = self.tokens.len() - 1;
+        if n == 0 {
+            return Ok(DVector::from_element(1, 1.0));
+        }
+
+        #[cfg(feature = "ipopt-solver")]
+        {
+            let target_idx = *self
+                .token_to_idx
+                .get(&target_token)
+                .ok_or_else(|| ArlandaError::Internal("target token not found".to_string()))?;
+            match self.solve_marginal_prices_ipopt(target_idx, initial_log_prices, &config) {
+                Ok(v) => {
+                    let xs = v.as_slice();
+                    if self.marginal_ipopt_residual_ok(xs, target_idx, &config) {
+                        tracing::info!("Marginal prices: Ipopt solve accepted");
+                        return Ok(v);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Ipopt marginal solve failed ({}), falling back to LM/Newton", e);
+                }
+            }
+        }
+
+        // --- Solver selection ---
+        // Uncomment the desired solver below and comment out the others.
+        //
+        // Ipopt:       interior-point, robust for constrained systems (needs `ipopt-solver` feature)
+        // Levenberg-Marquardt:  default, fast convergence on well-conditioned systems
+        // Adam:                gradient-descent, no matrix inversion → robust on ill-conditioned systems
+        //                      (Sky fixed-rate, 1:1 wrappers, extreme price ratios)
+        //
+        self.adam_solve(target_token, config, initial_log_prices).await
+        // self.levenberg_marquardt(target_token, config, initial_log_prices).await
+
+    }
+
     #[cfg(feature = "ipopt-solver")]
     fn solve_marginal_prices_ipopt(
         &self,
@@ -871,39 +957,304 @@ impl Solver {
         }
     }
 
-    /// Preferred entry: Ipopt equilibrium when `ipopt-solver` is enabled, Newton-Raphson on failure or without the feature.
-    pub async fn solve_marginal_prices(
+    /// Solve for arbitrage-free prices using Levenberg-Marquardt (LM).
+    ///
+    /// LM adaptively interpolates between Newton-Raphson and Gradient Descent.
+    /// It is more robust than pure Newton-Raphson for non-linear systems
+    /// where the Jacobian may be ill-conditioned.
+    pub async fn levenberg_marquardt(
         &mut self,
         target_token: Address,
         config: SolverConfig,
         initial_log_prices: Option<&DVector<f64>>,
     ) -> Result<DVector<f64>, ArlandaError> {
+        let target_idx = *self.token_to_idx.get(&target_token).ok_or_else(|| ArlandaError::Internal("target token not found".to_string()))?;
         let n = self.tokens.len() - 1;
         if n == 0 {
             return Ok(DVector::from_element(1, 1.0));
         }
 
-        #[cfg(feature = "ipopt-solver")]
-        {
-            let target_idx = *self
-                .token_to_idx
-                .get(&target_token)
-                .ok_or_else(|| ArlandaError::Internal("target token not found".to_string()))?;
-            match self.solve_marginal_prices_ipopt(target_idx, initial_log_prices, &config) {
-                Ok(v) => {
-                    let xs = v.as_slice();
-                    if self.marginal_ipopt_residual_ok(xs, target_idx, &config) {
-                        tracing::info!("Marginal prices: Ipopt solve accepted");
-                        return Ok(v);
-                    }
+        let mut log_prices = if let Some(init) = initial_log_prices {
+            if init.len() != n {
+                return Err(ArlandaError::SolverError("initial_log_prices length mismatch".to_string()));
+            }
+            init.clone()
+        } else {
+            DVector::zeros(n)
+        };
+
+        let initial_full_prices = self.get_full_prices(&log_prices, target_idx);
+        let mut current_residuals = self.compute_residuals(&initial_full_prices, target_idx).await?;
+        let mut current_norm = current_residuals.norm();
+        let initial_norm = current_norm.max(1e-12);
+
+        let mut lambda = 1e-3; // Initial damping parameter
+        let mut converged = false;
+        let mut iteration_diagnostics = Vec::new();
+
+        for iter in 0..config.max_iterations {
+            let rms_norm = (current_norm * current_norm / n as f64).sqrt();
+            let rel_norm = current_norm / initial_norm;
+
+            if rms_norm < config.tolerance || rel_norm < config.tolerance {
+                tracing::info!("LM solver converged in {} iterations (RMS norm: {:.4e})", iter, rms_norm);
+                converged = true;
+                break;
+            }
+
+            let jacobian = self.compute_jacobian(&log_prices, target_idx).await?;
+            
+            // Standard Levenberg-Marquardt formulation:
+            // (J^T * J + lambda * I) * step = J^T * f
+            let jt = jacobian.transpose();
+            let mut lm_lhs = &jt * &jacobian;
+            for i in 0..n {
+                lm_lhs[(i, i)] += lambda;
+            }
+            let lm_rhs = &jt * &current_residuals;
+
+            let step = match lm_lhs.lu().solve(&lm_rhs) {
+                Some(s) => s,
+                None => {
+                    tracing::warn!("Singular LM matrix at iteration {}, increasing lambda", iter);
+                    lambda *= 10.0;
+                    continue;
                 }
-                Err(e) => {
-                    tracing::warn!("Ipopt marginal solve failed ({}), falling back to Newton-Raphson", e);
-                }
+            };
+
+            // Trial step
+            let trial_log_prices = (&log_prices - &step).map(|v| v.max(-60.0).min(60.0));
+            let trial_full_prices = self.get_full_prices(&trial_log_prices, target_idx);
+            let trial_residuals = self.compute_residuals(&trial_full_prices, target_idx).await?;
+            let trial_norm = trial_residuals.norm();
+
+            if trial_norm < current_norm {
+                // Success: decrease lambda and accept step
+                lambda /= 10.0;
+                log_prices = trial_log_prices;
+                current_residuals = trial_residuals;
+                current_norm = trial_norm;
+                
+                tracing::debug!("LM iteration {} accepted: norm {:.4e} -> {:.4e}, lambda: {:.4e}", 
+                    iter, current_norm, trial_norm, lambda);
+            } else {
+                // Failure: increase lambda and try again
+                lambda *= 10.0;
+                tracing::debug!("LM iteration {} rejected: trial_norm {:.4e}, increasing lambda to {:.4e}", 
+                    iter, trial_norm, lambda);
+            }
+
+            iteration_diagnostics.push(IterationDiagnostics {
+                iteration: iter,
+                residual_norm: current_norm,
+                rms_norm,
+                jacobian_condition_number: 0.0, // Skipping for speed
+                step_norm: step.norm(),
+                step_max_delta: step.abs().max(),
+                step_clipped: false,
+                learning_rate: 1.0,
+                backtrack_count: 0,
+                accepted: trial_norm < current_norm,
+                top_residuals: vec![],
+            });
+
+            if lambda > 1e12 {
+                tracing::warn!("LM lambda reached extreme value — solver failed to converge.");
+                return Err(ArlandaError::SolverError(
+                    "Levenberg-Marquardt solver diverged (lambda > 1e12)".to_string(),
+                ));
             }
         }
 
-        self.newton_raphson(target_token, config, initial_log_prices).await
+        self.diagnostics = Some(SolverDiagnostics {
+            n_tokens: self.tokens.len(),
+            n_pools: self.pools.len(),
+            config,
+            iterations: iteration_diagnostics,
+            converged,
+            final_residual_norm: current_norm,
+        });
+
+        Ok(log_prices)
+    }
+
+
+
+    /// Solve for arbitrage-free prices using Adam optimizer.
+    ///
+    /// Adam uses gradient descent with adaptive per-parameter learning rates.
+    /// It does NOT invert the Jacobian, making it robust to ill-conditioned problems
+    /// (e.g., Sky fixed-rate pools, 1:1 wrappers) where LM/Newton diverge.
+    ///
+    /// Gradient: g = J^T * r  (computed via existing Jacobian)
+    /// Update:   θ -= α * m̂ / (√v̂ + ε)
+    pub async fn adam_solve(
+        &mut self,
+        target_token: Address,
+        config: SolverConfig,
+        initial_log_prices: Option<&DVector<f64>>,
+    ) -> Result<DVector<f64>, ArlandaError> {
+        let target_idx = *self
+            .token_to_idx
+            .get(&target_token)
+            .ok_or_else(|| ArlandaError::Internal("target token not found".to_string()))?;
+        let n = self.tokens.len() - 1;
+        if n == 0 {
+            return Ok(DVector::from_element(1, 1.0));
+        }
+
+        let mut log_prices = if let Some(init) = initial_log_prices {
+            if init.len() != n {
+                return Err(ArlandaError::SolverError(
+                    "initial_log_prices length mismatch".to_string(),
+                ));
+            }
+            init.clone()
+        } else {
+            DVector::zeros(n)
+        };
+
+        // Adam hyper-parameters (standard defaults from Kingma & Ba, 2015)
+        let alpha = 0.1;     // step size
+        let beta1 = 0.9;       // first moment decay
+        let beta2 = 0.999;     // second moment decay
+        let epsilon = 1e-8;    // numerical stability
+
+        let mut m = DVector::zeros(n);  // first moment estimate
+        let mut v = DVector::zeros(n);  // second moment estimate
+        let mut converged = false;
+        let mut iteration_diagnostics = Vec::new();
+
+        let full_prices = self.get_full_prices(&log_prices, target_idx);
+        let mut current_residuals = self.compute_residuals(&full_prices, target_idx).await?;
+        let mut current_norm = current_residuals.norm();
+        let initial_norm = current_norm.max(1e-12);
+
+        for iter in 1..=config.max_iterations {
+            let rms_norm = (current_norm * current_norm / n as f64).sqrt();
+            let rel_norm = current_norm / initial_norm;
+
+            if rms_norm < config.tolerance || rel_norm < config.tolerance {
+                tracing::info!(
+                    "Adam solver converged in {} iterations (RMS norm: {:.4e})",
+                    iter,
+                    rms_norm
+                );
+                converged = true;
+                iteration_diagnostics.push(IterationDiagnostics {
+                    iteration: iter,
+                    residual_norm: current_norm,
+                    rms_norm,
+                    jacobian_condition_number: 0.0,
+                    step_norm: 0.0,
+                    step_max_delta: 0.0,
+                    step_clipped: false,
+                    learning_rate: alpha,
+                    backtrack_count: 0,
+                    accepted: true,
+                    top_residuals: vec![],
+                });
+                break;
+            }
+
+            // Compute gradient = J^T * r  (matrix-vector multiply, no linear solve)
+            let jacobian = self.compute_jacobian(&log_prices, target_idx).await?;
+            let gradient = jacobian.transpose() * &current_residuals;
+
+            let grad_norm = gradient.norm();
+            if !grad_norm.is_finite() {
+                return Err(ArlandaError::SolverError(
+                    "Adam gradient is NaN or infinite".to_string(),
+                ));
+            }
+
+            if grad_norm < config.tolerance * (n as f64).sqrt() {
+                tracing::info!(
+                    "Adam converged by gradient norm at iteration {} (|g|: {:.4e})",
+                    iter,
+                    grad_norm
+                );
+                converged = true;
+                break;
+            }
+
+            // Adam update
+            let t = iter as f64;
+            m = beta1 * &m + (1.0 - beta1) * &gradient;
+            v = beta2 * &v + (1.0 - beta2) * gradient.component_mul(&gradient);
+            let m_hat = &m / (1.0 - beta1.powi(iter as i32));
+            let v_hat = &v / (1.0 - beta2.powi(iter as i32));
+            let step = &m_hat.component_div(&v_hat.map(|x| x.sqrt() + epsilon)) * alpha;
+
+            let step_norm = step.norm();
+            let max_delta = step.iter().map(|v| v.abs()).fold(0.0, f64::max);
+
+            log_prices = (&log_prices - &step).map(|v| v.max(-60.0).min(60.0));
+            let new_full_prices = self.get_full_prices(&log_prices, target_idx);
+            let new_residuals = self.compute_residuals(&new_full_prices, target_idx).await?;
+            let new_norm = new_residuals.norm();
+
+            // Top residuals for diagnostics
+            let mut res_pairs: Vec<(usize, f64)> = new_residuals
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (i, v.abs()))
+                .collect();
+            res_pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            let top5: Vec<(usize, f64, String)> = res_pairs
+                .iter()
+                .take(5)
+                .map(|(i, val)| {
+                    let actual_idx = if *i < target_idx { *i } else { *i + 1 };
+                    let token = self.tokens[actual_idx];
+                    (*i, *val, format!("{:?}", token))
+                })
+                .collect();
+
+            tracing::info!(
+                "Adam iteration {}: |r|={:.4e}, |g|={:.4e}, |step|={:.4e}, max_delta={:.4e}",
+                iter,
+                new_norm,
+                grad_norm,
+                step_norm,
+                max_delta,
+            );
+
+            iteration_diagnostics.push(IterationDiagnostics {
+                iteration: iter,
+                residual_norm: new_norm,
+                rms_norm,
+                jacobian_condition_number: 0.0,
+                step_norm,
+                step_max_delta: max_delta,
+                step_clipped: false,
+                learning_rate: alpha,
+                backtrack_count: 0,
+                accepted: new_norm < current_norm,
+                top_residuals: top5,
+            });
+
+            current_residuals = new_residuals;
+            current_norm = new_norm;
+        }
+
+        self.diagnostics = Some(SolverDiagnostics {
+            n_tokens: self.tokens.len(),
+            n_pools: self.pools.len(),
+            config,
+            iterations: iteration_diagnostics,
+            converged,
+            final_residual_norm: current_norm,
+        });
+
+        if !converged {
+            return Err(ArlandaError::SolverError(
+                "Adam solver did not converge after max iterations".to_string(),
+            ));
+        }
+
+        tracing::info!("Adam solver finished. converged={}, final norm={:.6e}", converged, current_norm);
+        Ok(log_prices)
     }
 
     /// Solve for arbitrage-free prices using Newton-Raphson.
@@ -990,7 +1341,7 @@ impl Solver {
             let mut step = jacobian.lu().solve(&current_residuals).ok_or_else(|| ArlandaError::SolverError("singular jacobian".to_string()))?;
             let step_norm = step.norm();
 
-            const MAX_STEP_SIZE: f64 = 5.0; // Faster traversal of price space
+            const MAX_STEP_SIZE: f64 = 1.0; // More conservative step to prevent overshooting into extreme price regions
             let max_delta = step.iter().map(|v| v.abs()).fold(0.0, f64::max);
             let step_clipped = max_delta > MAX_STEP_SIZE;
             if step_clipped {
@@ -1061,7 +1412,9 @@ impl Solver {
         }
 
         if !converged {
-            tracing::warn!("Solver did not converge after max iterations, using best log-prices found.");
+            return Err(ArlandaError::SolverError(
+                "Levenberg-Marquardt solver did not converge after max iterations".to_string(),
+            ));
         }
 
         self.diagnostics = Some(SolverDiagnostics {

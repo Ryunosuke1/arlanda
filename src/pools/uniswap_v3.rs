@@ -39,31 +39,28 @@ impl UniswapV3Pool {
             return Ok(());
         }
 
-        use futures::stream::{StreamExt, FuturesUnordered};
-
-        let mut futures = FuturesUnordered::new();
-        for pool in pools.iter_mut() {
-            let provider = provider.clone();
-            let pool_id = pool.id;
-            futures.push(async move {
-                let p = IUniswapV3Pool::new(pool_id, provider);
-                let slot0_res = p.slot0().call().await;
-                let liq_res = p.liquidity().call().await;
-                (slot0_res, liq_res)
-            });
-        }
-
-        let mut idx = 0;
-        while let Some((slot0_res, liq_res)) = futures.next().await {
-            let slot0 = slot0_res.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-            let liq = liq_res.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+        const BATCH_SIZE: usize = 100;
+        for chunk in pools.chunks_mut(BATCH_SIZE) {
+            let mut multicall_slot0 = provider.multicall().dynamic();
+            let mut multicall_liq = provider.multicall().dynamic();
             
-            let pool = &mut *pools[idx];
-            pool.sqrt_price_x96 = U256::from(slot0.sqrtPriceX96);
-            pool.tick = slot0.tick.as_i32();
-            pool.liquidity = liq;
-            pool.stale = false;
-            idx += 1;
+            for pool in chunk.iter() {
+                multicall_slot0 = multicall_slot0.add_dynamic(IUniswapV3Pool::new(pool.id, provider).slot0());
+                multicall_liq = multicall_liq.add_dynamic(IUniswapV3Pool::new(pool.id, provider).liquidity());
+            }
+
+            let slot0_results = multicall_slot0.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+            let liq_results = multicall_liq.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+            
+            for (i, pool) in chunk.iter_mut().enumerate() {
+                let slot0 = &slot0_results[i];
+                let liq = liq_results[i];
+
+                pool.sqrt_price_x96 = U256::from(slot0.sqrtPriceX96);
+                pool.tick = slot0.tick.as_i32();
+                pool.liquidity = liq;
+                pool.stale = false;
+            }
         }
 
         Ok(())
