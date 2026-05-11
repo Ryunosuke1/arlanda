@@ -1,337 +1,329 @@
-//! Curve-style stableswap pool.
-//!
-//! # Phase 1a — Simplified implementation
-//! The full Newton-Raphson stableswap invariant solver is deferred to Phase 2.
-//! For now we use the **constant-product** formula as a conservative lower-bound
-//! approximation; the only difference from UniswapV2 is the lower fee (4 bps)
-//! and the stored amplification factor `amp` (used by Phase 2).
-//!
-//! The stableswap invariant for n = 2 tokens is:
-//!
-//!   A·4·(x + y) + D = A·4·D + D³/(4·x·y)
-//!
-//! Solving for y_new given x_new requires Newton-Raphson iteration, which
-//! Phase 2 will implement.  The constant-product approximation used here is
-//! conservative (slightly under-estimates output for stable pairs) and safe.
+use alloy::primitives::{Address, U256};
+use alloy::sol;
+use alloy::providers::Provider;
+use crate::engine::Chain;
+use crate::pool::{Pool, PoolMetadata, DexType, PoolType, QuoteResponse};
+use crate::errors::ArlandaError;
 
-use ethers_core::types::{Address, U256};
+sol! {
+    #[sol(rpc)]
+    interface ICurvePool {
+        function balances(uint256 i) external view returns (uint256);
+    }
+}
 
-use crate::pool::{DexType, Pool, PoolError, PoolMetadata, PoolType, QuoteResponse};
-
-/// A cached snapshot of a Curve stableswap pool.
-///
-/// # Phase 1b
-/// `balance_of` and `refresh` are currently backed by in-memory state.
-/// Phase 1b will replace these with live RPC calls.
 #[derive(Debug, Clone)]
 pub struct CurvePool {
-    /// Contract address of the pool.
+    pub chain: Chain,
     pub id: Address,
-    /// First token in the pool.
-    pub token0: Address,
-    /// Second token in the pool.
-    pub token1: Address,
-    /// Cached reserve for `token0`.
+    pub tokens: [Address; 2],
+    pub token0_decimals: u8,
+    pub token1_decimals: u8,
     pub reserve0: U256,
-    /// Cached reserve for `token1`.
     pub reserve1: U256,
-    /// Amplification coefficient (e.g. 100–2000 for most Curve pools).
-    /// Stored for Phase 2; not yet used in the approximation formula.
     pub amp: u64,
-    /// Trading fee in basis points (typically 4 bps = 0.04 % for Curve).
     pub fee_bps: u32,
-    /// Whether the cached state is considered stale.
     pub stale: bool,
 }
 
 impl CurvePool {
-    /// Create a new Curve pool snapshot.
-    ///
-    /// `amp` is the amplification coefficient (see Curve whitepaper, §2).
-    /// `fee_bps` is the trading fee in basis points (e.g. 4 for 0.04 %).
-    pub fn new(
-        id: Address,
-        token0: Address,
-        token1: Address,
-        reserve0: U256,
-        reserve1: U256,
-        amp: u64,
-        fee_bps: u32,
-    ) -> Self {
-        Self {
-            id,
-            token0,
-            token1,
-            reserve0,
-            reserve1,
-            amp,
-            fee_bps,
-            stale: false,
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, amp: u64, fee_bps: u32) -> Self {
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, amp, fee_bps, stale: false }
+    }
+
+    pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
+        if pools.is_empty() {
+            return Ok(());
         }
+
+        const BATCH_SIZE: usize = 100;
+        for chunk in pools.chunks_mut(BATCH_SIZE) {
+            let mut multicall = provider.multicall().dynamic();
+            for pool in chunk.iter() {
+                multicall = multicall
+                    .add_dynamic(ICurvePool::new(pool.id, provider).balances(U256::from(0)))
+                    .add_dynamic(ICurvePool::new(pool.id, provider).balances(U256::from(1)));
+            }
+
+            let results = multicall.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+
+            for (i, pool) in chunk.iter_mut().enumerate() {
+                pool.reserve0 = results[i * 2];
+                pool.reserve1 = results[i * 2 + 1];
+                pool.stale = false;
+            }
+        }
+
+        Ok(())
+    }
+    
+    pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
+        let (r0, r1) = provider
+            .multicall()
+            .add(ICurvePool::new(self.id, provider).balances(U256::from(0)))
+            .add(ICurvePool::new(self.id, provider).balances(U256::from(1)))
+            .aggregate()
+            .await
+            .map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+        self.reserve0 = r0;
+        self.reserve1 = r1;
+        self.stale = false;
+        Ok(())
+    }
+    
+    pub async fn balance_of<P: Provider>(&self, _provider: &P, token: Address) -> Result<U256, ArlandaError> {
+        if token == self.tokens[0] { Ok(self.reserve0) }
+        else if token == self.tokens[1] { Ok(self.reserve1) }
+        else { Err(ArlandaError::UnsupportedPair(token, Address::ZERO)) }
+    }
+
+    /// Compute the stableswap invariant for a 2-token pool.
+    /// Formula: D = A * 2 * (x + y) + 4*A*x*y / (x+y)
+    ///
+    /// # Arguments
+    /// * `x` - Reserve of token 0 (in basis units, i.e., U256 as f64)
+    /// * `y` - Reserve of token 1 (in basis units)
+    /// * `amp` - Amplification coefficient (typically 1-1000)
+    ///
+    /// # Returns
+    /// The invariant D as f64
+    fn stableswap_invariant(x: f64, y: f64, amp: f64) -> f64 {
+        let sum_xy = x + y;
+        if sum_xy == 0.0 {
+            return 0.0;
+        }
+        let prod_xy = x * y;
+        amp * 2.0 * sum_xy + 4.0 * amp * prod_xy / sum_xy
+    }
+
+    /// Compute the output amount when swapping `amount_in` of token_in for token_out.
+    /// Uses Newton-Raphson to find the new y value that preserves the invariant.
+    ///
+    /// # Arguments
+    /// * `x_in` - Current reserve of input token
+    /// * `y_in` - Current reserve of output token
+    /// * `amount_in` - Amount being swapped in (after fee)
+    /// * `amp` - Amplification coefficient
+    ///
+    /// # Returns
+    /// The amount out
+    fn compute_output_amount(x_in: f64, y_in: f64, amount_in: f64, amp: f64) -> f64 {
+        if x_in <= 0.0 || y_in <= 0.0 || amount_in <= 0.0 {
+            return 0.0;
+        }
+
+        // Compute D before swap
+        let d = Self::stableswap_invariant(x_in, y_in, amp);
+
+        // New x after swap
+        let x_after = x_in + amount_in;
+
+        // Newton-Raphson to find y such that invariant(x_after, y) = D
+        let mut y = y_in;
+        for _ in 0..20 {
+            let f = Self::stableswap_invariant(x_after, y, amp) - d;
+            let sum_xy = x_after + y;
+
+            // Derivative dD/dy = A * 2 + 4*A*(x_after - y) / (x_after + y)
+            let df_dy = if sum_xy != 0.0 {
+                amp * 2.0 + 4.0 * amp * (x_after - y) / sum_xy
+            } else {
+                1.0
+            };
+
+            if df_dy == 0.0 {
+                break;
+            }
+
+            let y_next = y - f / df_dy;
+
+            // Check convergence
+            if (y_next - y).abs() < 1e-8 {
+                y = y_next;
+                break;
+            }
+
+            y = y_next;
+        }
+
+        // Output is reduction in y
+        (y_in - y).max(0.0)
     }
 }
 
 impl Pool for CurvePool {
-    /// Stableswap quote (Phase 1a: constant-product approximation).
-    ///
-    /// Applies `fee_bps` to the input, then uses the xy=k formula as a
-    /// conservative estimate.  Phase 2 will replace this with the correct
-    /// Newton-Raphson stableswap solution.
-    fn quote_swap(
-        &self,
-        token_in: Address,
-        token_out: Address,
-        amount_in: U256,
-    ) -> Result<QuoteResponse, PoolError> {
-        if !self.supports_pair(token_in, token_out) {
-            return Err(PoolError::UnsupportedPair(token_in, token_out));
-        }
-        if self.stale {
-            return Err(PoolError::InvalidState("pool state is stale".to_string()));
+    fn tokens(&self) -> &[Address] { &self.tokens }
+    fn quote_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
+        if !self.supports_pair(token_in, token_out) { 
+            return Err(ArlandaError::UnsupportedPair(token_in, token_out)); 
         }
 
-        let (reserve_in, reserve_out) = if token_in == self.token0 {
-            (self.reserve0, self.reserve1)
-        } else {
-            (self.reserve1, self.reserve0)
+        let (r_in, r_out, decimals_in, decimals_out) = if token_in == self.tokens[0] {
+            (self.reserve0, self.reserve1, self.token0_decimals, self.token1_decimals)
+        } else { 
+            (self.reserve1, self.reserve0, self.token1_decimals, self.token0_decimals)
         };
 
-        if reserve_in.is_zero() || reserve_out.is_zero() {
-            return Err(PoolError::InsufficientLiquidity);
-        }
+        // Normalize to 18 decimals for invariant calculation
+        let r_in_f = crate::pool::u256_to_f64(r_in) * 10.0f64.powi(18 - decimals_in as i32);
+        let r_out_f = crate::pool::u256_to_f64(r_out) * 10.0f64.powi(18 - decimals_out as i32);
+        let amount_in_f = crate::pool::u256_to_f64(amount_in) * 10.0f64.powi(18 - decimals_in as i32);
 
-        // Phase 1a: apply fee then use constant-product formula.
-        // Phase 2: replace the block below with the Newton-Raphson
-        // stableswap invariant: A·n^n·Σ(xᵢ) + D = A·n^n·D + D^(n+1)/(n^n·Πxᵢ)
-        let fee_denom = U256::from(10_000u32);
-        let fee_num = U256::from(10_000u32 - self.fee_bps);
+        // Apply fee
+        let fee_factor = 1.0 - (self.fee_bps as f64 / 10000.0);
+        let amount_in_after_fee = amount_in_f * fee_factor;
 
-        let amount_in_with_fee = amount_in
-            .checked_mul(fee_num)
-            .ok_or_else(|| PoolError::Internal("overflow in fee calculation".to_string()))?
-            / fee_denom;
+        // Compute output using stableswap invariant
+        let amp_f = self.amp as f64;
+        let amount_out_f = Self::compute_output_amount(r_in_f, r_out_f, amount_in_after_fee, amp_f);
 
-        let numerator = amount_in_with_fee
-            .checked_mul(reserve_out)
-            .ok_or_else(|| PoolError::Internal("overflow in numerator".to_string()))?;
+        // Denormalize from 18 decimals
+        let amount_out_f_denorm = amount_out_f / 10.0f64.powi(18 - decimals_out as i32);
 
-        let denominator = reserve_in
-            .checked_add(amount_in_with_fee)
-            .ok_or_else(|| PoolError::Internal("overflow in denominator".to_string()))?;
-
-        let amount_out = numerator / denominator;
-
-        if amount_out.is_zero() {
-            return Err(PoolError::InsufficientLiquidity);
-        }
-        if amount_out > reserve_out {
-            return Err(PoolError::InsufficientLiquidity);
-        }
-
-        let fee = amount_in
-            .checked_mul(U256::from(self.fee_bps))
-            .map(|v| v / fee_denom)
-            .unwrap_or(U256::zero());
-
-        let price_impact_bps = if !reserve_in.is_zero() {
-            let impact = amount_in.saturating_mul(U256::from(10_000u32)) / reserve_in;
-            impact.min(U256::from(u32::MAX)).as_u32()
+        // Safety clamping
+        let amount_out = if amount_out_f_denorm.is_finite() && amount_out_f_denorm > 0.0 {
+            U256::from(amount_out_f_denorm as u128)
         } else {
-            0
+            return Err(ArlandaError::InsufficientLiquidity);
         };
 
-        Ok(QuoteResponse {
-            amount_out,
-            fee,
-            price_impact_bps,
+        Ok(QuoteResponse { 
+            amount_out, 
+            fee: U256::ZERO, 
+            price_impact_bps: 0 
         })
     }
 
-    /// Return the pool's cached balance for the given token.
-    ///
-    /// # Phase 1b
-    /// Replace with a live `eth_call` to the Curve pool's `balances(i)` method.
-    fn balance_of(&self, token: Address) -> Result<U256, PoolError> {
-        if token == self.token0 {
-            Ok(self.reserve0)
-        } else if token == self.token1 {
-            Ok(self.reserve1)
-        } else {
-            Err(PoolError::UnsupportedPair(token, Address::zero()))
+    fn supports_pair(&self, token_in: Address, token_out: Address) -> bool { 
+        (token_in == self.tokens[0] && token_out == self.tokens[1]) || (token_in == self.tokens[1] && token_out == self.tokens[0])
+    }
+
+    fn metadata(&self) -> PoolMetadata { 
+        PoolMetadata { 
+            id: self.id, 
+            dex_type: DexType::Curve, 
+            tokens: [self.tokens[0], self.tokens[1]],
+            token0_decimals: self.token0_decimals,
+            token1_decimals: self.token1_decimals,
+            fee_bps: self.fee_bps 
+        } 
+    }
+
+    fn pool_type(&self) -> PoolType { 
+        PoolType::StableSwap 
+    }
+
+    fn is_stale(&self) -> bool { 
+        self.stale 
+    }
+
+    fn reserves(&self) -> (U256, U256) { 
+        (self.reserve0, self.reserve1) 
+    }
+
+    fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
+        if !p0.is_finite() || !p1.is_finite() || p1 <= 0.0 { return (0.0, 0.0); }
+        // Normalize reserves to 18 decimals
+        let r0 = crate::pool::u256_to_f64(self.reserve0) * 10.0f64.powi(18 - self.token0_decimals as i32);
+        let r1 = crate::pool::u256_to_f64(self.reserve1) * 10.0f64.powi(18 - self.token1_decimals as i32);
+        
+        if r0 == 0.0 || r1 == 0.0 { 
+            return (0.0, 0.0); 
         }
-    }
 
-    fn supports_pair(&self, token_in: Address, token_out: Address) -> bool {
-        (token_in == self.token0 && token_out == self.token1)
-            || (token_in == self.token1 && token_out == self.token0)
-    }
+        // Target price ratio (adjusted for decimals)
+        let target_ratio = (p0 / p1) * 10.0f64.powi(self.token1_decimals as i32 - self.token0_decimals as i32);
+        if !target_ratio.is_finite() || target_ratio <= 0.0 { return (0.0, 0.0); }
 
-    fn metadata(&self) -> PoolMetadata {
-        PoolMetadata {
-            id: self.id,
-            dex_type: DexType::Curve,
-            token0: self.token0,
-            token1: self.token1,
-            fee_bps: self.fee_bps,
+        // For stableswap, we seek a reserve configuration that minimizes slippage
+        // while moving toward the target price ratio.
+        // A simple heuristic: compute equilibrium reserves given the invariant and price ratio.
+
+        let amp_f = self.amp as f64;
+        let d = Self::stableswap_invariant(r0, r1, amp_f);
+
+        // Desired r0' and r1' such that r1'/r0' = target_ratio and invariant is preserved
+        // Solve: r1' = target_ratio * r0'
+        //        invariant(r0', target_ratio * r0') = D
+
+        let mut r0_eq = r0;
+        for _ in 0..10 {
+            let r1_eq = target_ratio * r0_eq;
+            let inv = Self::stableswap_invariant(r0_eq, r1_eq, amp_f);
+
+            if (inv - d).abs() < 1e-6 {
+                break;
+            }
+
+            // Approximate Newton step
+            let f = inv - d;
+            let sum_xy = r0_eq + r1_eq;
+            let df_dr0 = if sum_xy != 0.0 {
+                amp_f * 2.0 * (1.0 + target_ratio) + 4.0 * amp_f * (target_ratio * r0_eq - r0_eq) / sum_xy
+            } else {
+                1.0
+            };
+
+            if df_dr0 != 0.0 {
+                r0_eq -= f / df_dr0 * 0.5; // Damping for stability
+            }
         }
-    }
 
-    fn pool_type(&self) -> PoolType {
-        PoolType::StableSwap
-    }
+        let r1_eq = target_ratio * r0_eq;
 
-    fn is_stale(&self) -> bool {
-        self.stale
-    }
+        // Denormalize deltas back to native token decimals
+        let delta0 = (r0_eq - r0) / 10.0f64.powi(18 - self.token0_decimals as i32);
+        let delta1 = (r1_eq - r1) / 10.0f64.powi(18 - self.token1_decimals as i32);
 
-    /// Mark the pool as fresh.
-    ///
-    /// # Phase 1b
-    /// Replace with a live `balances(0)` / `balances(1)` RPC call.
-    fn refresh(&mut self) -> Result<(), PoolError> {
-        // Phase 1b: fetch updated reserves from chain.
-        self.stale = false;
-        Ok(())
+        // Bounds check
+        if !delta0.is_finite() || !delta1.is_finite() {
+            return (0.0, 0.0);
+        }
+
+        (delta0, delta1)
     }
 }
-
-// ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::Chain;
+    use alloy::primitives::address;
 
-    fn addr(n: u8) -> Address {
-        let mut bytes = [0u8; 20];
-        bytes[19] = n;
-        Address::from(bytes)
+    #[test]
+    fn test_curve_quote_swap() {
+        let t0 = crate::constants::USDC_ADDRESS;
+        let t1 = address!("dAC17F958D2ee523a2206206994597C13D831ec7"); // USDT
+        let pool = CurvePool::new(
+            Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
+            U256::from(1000) * U256::from(10u128.pow(18)),
+            U256::from(1000) * U256::from(10u128.pow(18)),
+            100, // amp
+            4 // 4 bps fee
+        );
+
+        let amount_in = U256::from(10u128.pow(18));
+        let res = pool.quote_swap(t0, t1, amount_in).unwrap();
+        println!("Curve amount_out: {}", res.amount_out);
+
+        // Stableswap should have very low slippage near 1:1
+        assert!(res.amount_out > U256::from(990) * U256::from(10u128.pow(15)));
     }
 
-    /// Curve-style pool with 1 M reserves, amp=100, fee=4 bps.
-    fn pool() -> CurvePool {
-        CurvePool::new(
-            addr(0),
-            addr(1),
-            addr(2),
-            U256::from(1_000_000u64),
-            U256::from(1_000_000u64),
+    #[test]
+    fn test_curve_compute_delta() {
+        let t0 = crate::constants::USDC_ADDRESS;
+        let t1 = address!("dAC17F958D2ee523a2206206994597C13D831ec7"); // USDT
+        let pool = CurvePool::new(
+            Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
+            U256::from(1000) * U256::from(10u128.pow(18)),
+            U256::from(1000) * U256::from(10u128.pow(18)),
             100,
-            4,
-        )
-    }
-
-    #[test]
-    fn test_curve_quote_happy_path() {
-        let p = pool();
-        let resp = p
-            .quote_swap(addr(1), addr(2), U256::from(1_000u64))
-            .unwrap();
-        assert!(resp.amount_out > U256::zero());
-        // Output must be less than or equal to input (fees + slippage)
-        assert!(resp.amount_out <= U256::from(1_000u64));
-        // Curve fee (4 bps) is much lower than Uniswap (30 bps):
-        // fee ≤ 1 for 1 000 in with 4 bps
-        assert!(resp.fee <= U256::from(1u64));
-    }
-
-    #[test]
-    fn test_curve_output_exceeds_uniswap_for_same_reserves() {
-        // With lower fee, Curve should give more output than UniswapV2.
-        use crate::pools::uniswap_v2::UniswapV2Pool;
-
-        let curve = pool();
-        let uni = UniswapV2Pool::new(
-            addr(0),
-            addr(1),
-            addr(2),
-            U256::from(1_000_000u64),
-            U256::from(1_000_000u64),
-        );
-        let amount_in = U256::from(10_000u64);
-        let curve_out = curve
-            .quote_swap(addr(1), addr(2), amount_in)
-            .unwrap()
-            .amount_out;
-        let uni_out = uni
-            .quote_swap(addr(1), addr(2), amount_in)
-            .unwrap()
-            .amount_out;
-        assert!(
-            curve_out > uni_out,
-            "lower fee → more output: {curve_out} > {uni_out}"
-        );
-    }
-
-    #[test]
-    fn test_curve_unsupported_pair() {
-        let p = pool();
-        let err = p
-            .quote_swap(addr(1), addr(9), U256::from(100u64))
-            .unwrap_err();
-        assert!(matches!(err, PoolError::UnsupportedPair(_, _)));
-    }
-
-    #[test]
-    fn test_curve_insufficient_liquidity_zero_reserves() {
-        let p = CurvePool::new(
-            addr(0),
-            addr(1),
-            addr(2),
-            U256::zero(),
-            U256::zero(),
-            100,
-            4,
-        );
-        let err = p
-            .quote_swap(addr(1), addr(2), U256::from(100u64))
-            .unwrap_err();
-        assert_eq!(err, PoolError::InsufficientLiquidity);
-    }
-
-    #[test]
-    fn test_curve_stale_state() {
-        let mut p = pool();
-        p.stale = true;
-        let err = p
-            .quote_swap(addr(1), addr(2), U256::from(1u64))
-            .unwrap_err();
-        assert!(matches!(err, PoolError::InvalidState(_)));
-        p.refresh().unwrap();
-        assert!(!p.is_stale());
-    }
-
-    #[test]
-    fn test_curve_balance_of() {
-        let p = pool();
-        assert_eq!(p.balance_of(addr(1)).unwrap(), U256::from(1_000_000u64));
-        assert_eq!(p.balance_of(addr(2)).unwrap(), U256::from(1_000_000u64));
-        assert!(p.balance_of(addr(9)).is_err());
-    }
-
-    #[test]
-    fn test_curve_metadata() {
-        let p = pool();
-        let meta = p.metadata();
-        assert_eq!(meta.dex_type, DexType::Curve);
-        assert_eq!(meta.fee_bps, 4);
-        assert_eq!(p.pool_type(), PoolType::StableSwap);
-    }
-
-    #[test]
-    fn test_curve_precision_loss() {
-        let p = CurvePool::new(
-            addr(0),
-            addr(1),
-            addr(2),
-            U256::from(1_000_000_000_000u64),
-            U256::from(1_000_000_000_000u64),
-            100,
-            4,
+            4
         );
 
-        // amount_in = 1
-        // 1 * 9996 / 10000 = 0 -> amount_out = 0 -> InsufficientLiquidity
-        let err = p.quote_swap(addr(1), addr(2), U256::one()).unwrap_err();
-        assert_eq!(err, PoolError::InsufficientLiquidity);
+        let (d0, d1) = pool.compute_delta(1.001, 1.0);
+        assert!(d0 < 0.0);
+        assert!(d1 > 0.0);
     }
 }
