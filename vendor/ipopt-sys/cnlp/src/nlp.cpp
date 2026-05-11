@@ -1,6 +1,6 @@
 #include "nlp.hpp"
-#include <coin/IpIpoptApplication.hpp>
-#include <coin/IpBlas.hpp>
+#include <coin-or/IpIpoptApplication.hpp>
+#include <coin-or/IpBlas.hpp>
 
 #include <algorithm>
 

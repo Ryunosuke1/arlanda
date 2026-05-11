@@ -223,7 +223,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
 
         // 6b. Decompose the aggregate flow into atomic cycles using the peeling method.
         // Uses the full pool graph to bridge disconnected instructions into complete cycles.
-        let reconstructed_cycles = tx_decomposer::decompose_flow(&instructions);
+        let reconstructed_cycles = tx_decomposer::decompose_flow_with_pools(&instructions, &solver.pools);
         tracing::info!("decomposed flow into {} atomic cycles", reconstructed_cycles.len());
 
         let mut final_reconstructed_cycles = Vec::new();
@@ -233,8 +233,19 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             if let Ok((final_out, simulated_legs)) = tx_decomposer::simulate_cycle_amount(cycle[0].amount_in, &cycle, &solver.pools) {
                 if final_out > cycle[0].amount_in {
                     let profit = final_out - cycle[0].amount_in;
-                    estimated_net_profit_u256 = estimated_net_profit_u256.saturating_add(profit);
-                    final_reconstructed_cycles.push(simulated_legs);
+                    let profit_f64 = crate::pool::u256_to_f64(profit);
+                    
+                    // Normalize profit to profit_token units
+                    let token_in = cycle[0].token_in;
+                    if let Some(&idx) = solver.token_to_idx.get(&token_in) {
+                        let price = prices_for_extract[idx];
+                        let normalized_profit = profit_f64 * price;
+                        
+                        // Convert back to U256 (in profit_token units)
+                        let profit_u256 = U256::from(normalized_profit as u128);
+                        estimated_net_profit_u256 = estimated_net_profit_u256.saturating_add(profit_u256);
+                        final_reconstructed_cycles.push(simulated_legs);
+                    }
                 }
             }
         }

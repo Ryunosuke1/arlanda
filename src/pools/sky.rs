@@ -65,9 +65,45 @@ impl SkyPool {
     }
 
     pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
-        for pool in pools.iter_mut() {
-            pool.refresh(provider).await?;
+        if pools.is_empty() {
+            return Ok(());
         }
+
+        let mut variable_rate_pools: Vec<&mut SkyPool> = pools.iter_mut()
+            .map(|p| &mut **p)
+            .filter(|p| p.rate.is_some())
+            .collect();
+
+        if variable_rate_pools.is_empty() {
+            for pool in pools.iter_mut() {
+                pool.stale = false;
+            }
+            return Ok(());
+        }
+
+        const BATCH_SIZE: usize = 100;
+        for chunk in variable_rate_pools.chunks_mut(BATCH_SIZE) {
+            let mut multicall = provider.multicall().dynamic();
+            for pool in chunk.iter() {
+                // Use token0 (sUSDS) as the vault address
+                multicall = multicall.add_dynamic(ISky::new(pool.tokens[0], provider).convertToAssets(U256::from(1_000_000_000_000_000_000u128)));
+            }
+
+            let results = multicall.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+
+            for (pool, res) in chunk.iter_mut().zip(results) {
+                pool.rate = Some(res * U256::from(1_000_000_000u128));
+                pool.stale = false;
+            }
+        }
+
+        // Ensure fixed-rate pools are also marked as not stale
+        for pool in pools.iter_mut() {
+            if pool.rate.is_none() {
+                pool.stale = false;
+            }
+        }
+
         Ok(())
     }
 

@@ -78,8 +78,4 @@ version = "1.0"
 [build-dependencies.tar]
 version = "0.4"
 
-# Build Coin-OR Ipopt via ipopt-sys before probing pkg-config so CI / clean machines need no brew ipopt.
-# ipopt-src build.rs emits `cargo:include=` → DEP_IPOPT_INCLUDE for this build script.
-[dependencies.ipopt-src]
-version = "0.2.3"
-default-features = true
+
