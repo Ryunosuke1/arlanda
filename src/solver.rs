@@ -669,43 +669,59 @@ impl Solver {
             }
         }
 
-        // Stage 3: Uniswap V2 Spot Price Fallback
-        // If a token still lacks a price, look for the largest V2 pool in our discovery set
-        let usdc_token = constants::get_config(self.chain).usdc;
-        for &token in &self.tokens {
-            if final_prices.contains_key(&token) || token == usdc_token {
-                continue;
-            }
+        // Stage 3: Graph-based BFS Price Propagation
+        // Propagate prices from tokens with known prices (TWAP/Chainlink) to unpriced tokens
+        // using the pool with the highest reserves as a price reference.
+        let mut queue: std::collections::VecDeque<Address> = final_prices.keys().copied().collect();
+        let mut visited = final_prices.keys().copied().collect::<std::collections::HashSet<_>>();
 
-            let mut best_v2_pool = None;
-            let mut max_reserve = alloy::primitives::U256::ZERO;
+        while let Some(u) = queue.pop_front() {
+            let u_price = final_prices[&u];
 
-            for pool in &self.pools {
+            // Find all tokens v connected to u via a pool
+            let mut neighbors: HashMap<Address, (usize, f64)> = HashMap::new(); // v -> (pool_idx, reserve_u)
+
+            for (idx, pool) in self.pools.iter().enumerate() {
                 let meta = pool.metadata();
-                if meta.dex_type == crate::pool::DexType::UniswapV2 && (meta.tokens[0] == token || meta.tokens[1] == token) {
-                    let other = if meta.tokens[0] == token { meta.tokens[1] } else { meta.tokens[0] };
-                    if let Some(&other_price) = final_prices.get(&other) {
-                        let (r0, r1) = pool.reserves();
-                        let reserve = if meta.tokens[0] == token { r0 } else { r1 };
-                        if reserve > max_reserve {
-                            max_reserve = reserve;
-                            best_v2_pool = Some((pool, other_price));
+                if meta.tokens[0] == u || meta.tokens[1] == u {
+                    let v = if meta.tokens[0] == u { meta.tokens[1] } else { meta.tokens[0] };
+                    if visited.contains(&v) { continue; }
+
+                    let (r0, r1) = pool.reserves();
+                    let reserve_u = if meta.tokens[0] == u { crate::pool::u256_to_f64(r0) } else { crate::pool::u256_to_f64(r1) };
+
+                    if let Some(&(_, existing_reserve)) = neighbors.get(&v) {
+                        if reserve_u > existing_reserve {
+                            neighbors.insert(v, (idx, reserve_u));
                         }
+                    } else {
+                        neighbors.insert(v, (idx, reserve_u));
                     }
                 }
             }
 
-            if let Some((pool, other_price)) = best_v2_pool {
-                let (r0, r1) = pool.reserves();
+            for (v, (pool_idx, _)) in neighbors {
+                let pool = &self.pools[pool_idx];
                 let meta = pool.metadata();
-                let r_token = if meta.tokens[0] == token { crate::pool::u256_to_f64(r0) } else { crate::pool::u256_to_f64(r1) };
-                let r_other = if meta.tokens[0] == token { crate::pool::u256_to_f64(r1) } else { crate::pool::u256_to_f64(r0) };
+                let (r0, r1) = pool.reserves();
                 
-                if r_token > 0.0 {
-                    let spot_price_relative = r_other / r_token;
-                    let price_usd = spot_price_relative * other_price;
-                    tracing::info!("V2 Spot fallback for {:?}: {:.4e} USD (via {:?})", token, price_usd, meta.id);
-                    final_prices.insert(token, price_usd);
+                let r_u = if meta.tokens[0] == u { crate::pool::u256_to_f64(r0) } else { crate::pool::u256_to_f64(r1) };
+                let r_v = if meta.tokens[0] == v { crate::pool::u256_to_f64(r0) } else { crate::pool::u256_to_f64(r1) };
+
+                if r_v > 0.0 {
+                    let spot_price_v_in_u = r_u / r_v;
+                    let decimals_u = if meta.tokens[0] == u { meta.token0_decimals } else { meta.token1_decimals };
+                    let decimals_v = if meta.tokens[0] == v { meta.token0_decimals } else { meta.token1_decimals };
+
+                    let adj_spot_price = spot_price_v_in_u * 10.0f64.powi(decimals_v as i32 - decimals_u as i32);
+                    let v_price = u_price * adj_spot_price;
+
+                    if v_price.is_finite() && v_price > 0.0 {
+                        final_prices.insert(v, v_price);
+                        visited.insert(v);
+                        queue.push_back(v);
+                        tracing::debug!("BFS price discovery for {:?}: {:.4e} USD (via {:?} from {:?})", v, v_price, meta.id, u);
+                    }
                 }
             }
         }
@@ -898,12 +914,134 @@ impl Solver {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!("Ipopt marginal solve failed ({}), falling back to Newton-Raphson", e);
+                    tracing::warn!("Ipopt marginal solve failed ({}), falling back to Levenberg-Marquardt", e);
                 }
             }
         }
 
-        self.newton_raphson(target_token, config, initial_log_prices).await
+        self.levenberg_marquardt(target_token, config, initial_log_prices).await
+    }
+
+    /// Solve for arbitrage-free prices using Levenberg-Marquardt.
+    ///
+    /// LM is more robust than Newton-Raphson for ill-conditioned systems
+    /// often found in extreme price gap scenarios.
+    pub async fn levenberg_marquardt(
+        &mut self,
+        target_token: Address,
+        config: SolverConfig,
+        initial_log_prices: Option<&DVector<f64>>,
+    ) -> Result<DVector<f64>, ArlandaError> {
+        let target_idx = *self.token_to_idx.get(&target_token).ok_or_else(|| ArlandaError::Internal("target token not found".to_string()))?;
+        let n = self.tokens.len() - 1;
+        if n == 0 {
+            return Ok(DVector::from_element(1, 1.0));
+        }
+
+        let mut log_prices = if let Some(init) = initial_log_prices {
+            if init.len() != n {
+                return Err(ArlandaError::SolverError("initial_log_prices length mismatch".to_string()));
+            }
+            init.clone()
+        } else {
+            DVector::zeros(n)
+        };
+
+        let mut converged = false;
+        let full_prices = self.get_full_prices(&log_prices, target_idx);
+        let mut current_residuals = self.compute_residuals(&full_prices, target_idx).await?;
+        let mut current_norm = current_residuals.norm();
+
+        let mut lambda = 1e-4;
+        let mut iteration_diagnostics: Vec<IterationDiagnostics> = Vec::new();
+
+        for iter in 0..config.max_iterations {
+            let rms_norm = (current_norm * current_norm / n as f64).sqrt();
+
+            // Top residuals for diagnostics
+            let mut res_pairs: Vec<(usize, f64)> = current_residuals.iter().enumerate()
+                .map(|(i, &v)| (i, v.abs()))
+                .collect();
+            res_pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+            let top5: Vec<(usize, f64, String)> = res_pairs.iter().take(5).map(|(i, val)| {
+                let actual_idx = if *i < target_idx { *i } else { *i + 1 };
+                let token = self.tokens[actual_idx];
+                (*i, *val, format!("{:?}", token))
+            }).collect();
+
+            if rms_norm < config.tolerance {
+                tracing::info!("LM converged in {} iterations (RMS norm: {:.4e})", iter, rms_norm);
+                converged = true;
+                break;
+            }
+
+            let jacobian = self.compute_jacobian(&log_prices, target_idx).await?;
+            let jt = jacobian.transpose();
+            let jtj = &jt * &jacobian;
+            let g = &jt * &current_residuals;
+
+            let mut accepted = false;
+            let mut backtrack_count = 0;
+
+            // Try to find a lambda that improves the residual
+            for _ in 0..10 {
+                let mut a = jtj.clone();
+                for i in 0..n {
+                    a[(i, i)] += lambda * (jtj[(i, i)].max(1e-6));
+                }
+
+                if let Some(step) = a.lu().solve(&g) {
+                    let trial_log_prices = (&log_prices - &step).map(|v| v.max(-60.0).min(60.0));
+                    let trial_full_prices = self.get_full_prices(&trial_log_prices, target_idx);
+                    let trial_residuals = self.compute_residuals(&trial_full_prices, target_idx).await?;
+                    let trial_norm = trial_residuals.norm();
+
+                    if trial_norm < current_norm {
+                        log_prices = trial_log_prices;
+                        current_residuals = trial_residuals;
+                        current_norm = trial_norm;
+                        lambda /= 10.0;
+                        accepted = true;
+                        break;
+                    }
+                }
+                lambda *= 10.0;
+                backtrack_count += 1;
+                if lambda > 1e12 { break; }
+            }
+
+            iteration_diagnostics.push(IterationDiagnostics {
+                iteration: iter,
+                residual_norm: current_norm,
+                rms_norm,
+                jacobian_condition_number: 0.0, // Could compute but expensive
+                step_norm: 0.0,
+                step_max_delta: 0.0,
+                step_clipped: false,
+                learning_rate: lambda,
+                backtrack_count,
+                accepted,
+                top_residuals: top5,
+            });
+
+            if !accepted {
+                tracing::warn!("LM Iter {}: no improving step found, stopping.", iter);
+                break;
+            }
+
+            tracing::info!("LM Iter {}: norm {:.4e}, lambda {:.2e}", iter, current_norm, lambda);
+        }
+
+        self.diagnostics = Some(SolverDiagnostics {
+            n_tokens: self.tokens.len(),
+            n_pools: self.pools.len(),
+            config,
+            iterations: iteration_diagnostics,
+            converged,
+            final_residual_norm: current_norm,
+        });
+
+        Ok(log_prices)
     }
 
     /// Solve for arbitrage-free prices using Newton-Raphson.
@@ -1361,7 +1499,7 @@ mod tests {
         let mut config = SolverConfig::default();
         config.tolerance = 1e-8;
 
-        let prices = solver.newton_raphson(token_a, config, None).await.unwrap();
+        let prices = solver.solve_marginal_prices(token_a, config, None).await.unwrap();
         assert_eq!(prices.len(), 1); // 2 tokens - 1 target = 1 log-price
 
         let final_full_prices = solver.get_full_prices(&prices, 0);
@@ -1408,7 +1546,7 @@ mod tests {
         // ln(1e-6) is approx -13.8
         let init_log_prices = DVector::from_vec(vec![-13.8]);
 
-        let prices = solver.newton_raphson(token_a, config, Some(&init_log_prices)).await.unwrap();
+        let prices = solver.solve_marginal_prices(token_a, config, Some(&init_log_prices)).await.unwrap();
         let final_full_prices = solver.get_full_prices(&prices, 0);
         let output = solver.compute_output(&final_full_prices).unwrap();
 
