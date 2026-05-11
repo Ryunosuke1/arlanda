@@ -71,6 +71,25 @@ impl AavePool {
     }
 }
 
+impl AavePool {
+    pub async fn eth_call_quote<P: Provider>(&self, provider: &P, token_in: Address, _token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
+        let aave = IAavePool::new(self.id, provider);
+        let reserve0 = aave.getReserveData(self.tokens[0]).call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+        let reserve1 = aave.getReserveData(self.tokens[1]).call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+        let (r_in, r_out) = if token_in == self.tokens[0] {
+            (U256::from(reserve0.liquidityIndex), U256::from(reserve1.liquidityIndex))
+        } else {
+            (U256::from(reserve1.liquidityIndex), U256::from(reserve0.liquidityIndex))
+        };
+        let fee = (amount_in * U256::from(self.fee_bps)) / U256::from(10000);
+        let amount_after_fee = amount_in - fee;
+        let numerator = amount_after_fee * r_out;
+        let denominator = r_in + amount_after_fee;
+        let amount_out = numerator / denominator;
+        Ok(QuoteResponse { amount_out, fee, price_impact_bps: 0 })
+    }
+}
+
 impl Pool for AavePool {
     fn tokens(&self) -> &[Address] { &self.tokens }
     fn quote_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {

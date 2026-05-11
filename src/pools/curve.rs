@@ -9,6 +9,7 @@ sol! {
     #[sol(rpc)]
     interface ICurvePool {
         function balances(uint256 i) external view returns (uint256);
+        function get_dy(int128 i, int128 j, uint256 dx) external view returns (uint256);
     }
 }
 
@@ -148,6 +149,15 @@ impl CurvePool {
 
         // Output is reduction in y
         (y_in - y).max(0.0)
+    }
+}
+
+impl CurvePool {
+    pub async fn eth_call_quote<P: Provider>(&self, provider: &P, token_in: Address, _token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
+        let (i, j) = if token_in == self.tokens[0] { (0i128, 1i128) } else { (1i128, 0i128) };
+        let pool = ICurvePool::new(self.id, provider);
+        let amount_out = pool.get_dy(i.into(), j.into(), amount_in).call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+        Ok(QuoteResponse { amount_out, fee: U256::ZERO, price_impact_bps: 0 })
     }
 }
 

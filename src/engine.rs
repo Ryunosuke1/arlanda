@@ -167,6 +167,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         let mut config = SolverConfig::default();
         config.tolerance = 1e-10; // Tighten tolerance significantly for unitless residuals
         config.max_iterations = 300; // Provide enough iterations to traverse extreme price gaps
+        let min_profit = config.min_profit_token_value;
         
         // Use Chainlink Feed Registry (mainnet) for dynamic base/quote resolution.
         let chainlink_registry = Solver::get_default_chainlink_feed_registry();
@@ -209,7 +210,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         }
 
         // 5. Extract trade instructions.
-        let instructions = solver.extract_arbitrage(&prices_for_extract);
+        let instructions = solver.extract_arbitrage(&prices_for_extract, min_profit);
 
         tracing::info!("extracted {} trade instructions", instructions.len());
 
@@ -217,9 +218,6 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             tracing::info!("no arbitrage instructions extracted for profit token {:?}", profit_token);
             return Err(ArlandaError::NoArbitrageFound);
         }
-
-        // 6. Optionally simulate instructions (eth_call semantics) using local pool quotes.
-        let _sim_results = tx_decomposer::simulate_calls(provider, &instructions, &solver.pools).await?;
 
         // 6b. Decompose the aggregate flow into atomic cycles using the peeling method.
         // Uses the full pool graph to bridge disconnected instructions into complete cycles.
@@ -229,26 +227,49 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         let mut final_reconstructed_cycles = Vec::new();
         let mut estimated_net_profit_u256 = U256::ZERO;
 
-        for cycle in reconstructed_cycles {
-            if let Ok((final_out, simulated_legs)) = tx_decomposer::simulate_cycle_amount(cycle[0].amount_in, &cycle, &solver.pools) {
+        let mut num_not_closed = 0usize;
+        let mut num_sim_failed = 0usize;
+        let mut num_not_profitable = 0usize;
+        let mut num_token_not_found = 0usize;
+        let mut num_ok = 0usize;
+
+        for cycle in reconstructed_cycles.iter() {
+            let first_in = cycle[0].token_in;
+            let last_out = cycle.last().map(|l| l.token_out);
+            if last_out != Some(first_in) {
+                num_not_closed += 1;
+                continue;
+            }
+
+            if let Ok((final_out, simulated_legs)) = tx_decomposer::simulate_cycle_amount(cycle[0].amount_in, cycle, &solver.pools) {
                 if final_out > cycle[0].amount_in {
                     let profit = final_out - cycle[0].amount_in;
                     let profit_f64 = crate::pool::u256_to_f64(profit);
-                    
-                    // Normalize profit to profit_token units
+
                     let token_in = cycle[0].token_in;
                     if let Some(&idx) = solver.token_to_idx.get(&token_in) {
                         let price = prices_for_extract[idx];
                         let normalized_profit = profit_f64 * price;
-                        
-                        // Convert back to U256 (in profit_token units)
+
                         let profit_u256 = U256::from(normalized_profit as u128);
                         estimated_net_profit_u256 = estimated_net_profit_u256.saturating_add(profit_u256);
                         final_reconstructed_cycles.push(simulated_legs);
+                        num_ok += 1;
+                    } else {
+                        num_token_not_found += 1;
                     }
+                } else {
+                    num_not_profitable += 1;
                 }
+            } else {
+                num_sim_failed += 1;
             }
         }
+
+        tracing::info!(
+            "cycle simulation: ok={} not_closed={} sim_failed={} not_profitable={} token_not_found={}",
+            num_ok, num_not_closed, num_sim_failed, num_not_profitable, num_token_not_found
+        );
 
         if !final_reconstructed_cycles.is_empty() {
             tracing::info!("estimated profit from simulated cycles: {}", estimated_net_profit_u256);

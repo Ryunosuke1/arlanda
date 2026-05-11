@@ -25,7 +25,7 @@ async fn legacy_solver_demo() {
     let prices = solver.newton_raphson(addr(1), SolverConfig::default(), None).await.unwrap();
 
     println!("[legacy] Optimal prices: {:?}", prices);
-    let instructions = solver.extract_arbitrage(&prices);
+    let instructions = solver.extract_arbitrage(&prices, 0.0);
     println!("[legacy] Trade instructions: {:#?}", instructions);
 }
 
@@ -83,7 +83,7 @@ async fn main() {
     let mut engine = Engine::new(provider);
     engine.add_discovery(AnyDiscovery::UniswapV2(UniswapV2Discovery::new(&subgraph_url)));
     engine.add_discovery(AnyDiscovery::UniswapV3(UniswapV3Discovery::new(&v3_subgraph_url)));
-    engine.add_discovery(AnyDiscovery::Sky(arlanda::SkyDiscovery::new(chain)));
+    //engine.add_discovery(AnyDiscovery::Sky(arlanda::SkyDiscovery::new(chain)));
 
     match engine.find_best_route(chain, profit_token).await {
         Ok(report) => {
