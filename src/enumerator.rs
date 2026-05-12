@@ -50,21 +50,21 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
 
         if !uniswap_v2.is_empty() {
             let mut batch = uniswap_v2;
-            timeout(Duration::from_secs(10), UniswapV2Pool::refresh_many(&self.provider, batch.as_mut_slice()))
+            timeout(Duration::from_secs(30), UniswapV2Pool::refresh_many(&self.provider, batch.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during UniswapV2 pool refresh".to_string()))??;
         }
 
         if !uniswap_v3.is_empty() {
             let mut batch = uniswap_v3;
-            timeout(Duration::from_secs(30), crate::pools::UniswapV3Pool::refresh_many(&self.provider, batch.as_mut_slice()))
+            timeout(Duration::from_secs(120), crate::pools::UniswapV3Pool::refresh_many(&self.provider, batch.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during UniswapV3 pool refresh".to_string()))??;
         }
 
         if !curve.is_empty() {
             let mut batch = curve;
-            timeout(Duration::from_secs(10), CurvePool::refresh_many(&self.provider, batch.as_mut_slice()))
+            timeout(Duration::from_secs(60), CurvePool::refresh_many(&self.provider, batch.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during Curve pool refresh".to_string()))??;
         }
