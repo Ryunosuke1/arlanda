@@ -13,7 +13,7 @@ pub fn u256_to_f64(u: U256) -> f64 {
 
 pub type PoolId = Address;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DexType {
     UniswapV2,
     UniswapV3,

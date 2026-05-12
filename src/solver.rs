@@ -289,8 +289,8 @@ impl Solver {
                 let mut residuals = Vec::with_capacity(self.tokens.len() - 1);
                 for i in 0..self.tokens.len() {
                     if i == target_token_idx { continue; }
-                    // Value-based residual: output[i] * price[i] (in profit token units)
-                    residuals.push((res_f32[i] as f64 * pv[i]).asinh());
+                    let scale = self.scales[i].max(1.0);
+                    residuals.push((res_f32[i] as f64 * pv[i] / scale).asinh());
                 }
                 results.push(DVector::from_vec(residuals));
             }
@@ -305,8 +305,8 @@ impl Solver {
                 let mut residuals = Vec::with_capacity(self.tokens.len() - 1);
                 for i in 0..self.tokens.len() {
                     if i == target_token_idx { continue; }
-                    // Value-based residual: output[i] * price[i] (in profit token units)
-                    residuals.push((output[i] * pv[i]).asinh());
+                    let scale = self.scales[i].max(1.0);
+                    residuals.push((output[i] * pv[i] / scale).asinh());
                 }
                 DVector::from_vec(residuals)
             })
@@ -424,8 +424,8 @@ impl Solver {
             if i == target_token_idx {
                 continue;
             }
-            // Value-based residual: output[i] * price[i] (in profit token units)
-            residuals.push((output[i] * full_prices[i]).asinh());
+            let scale = self.scales[i].max(1.0);
+            residuals.push((output[i] * full_prices[i] / scale).asinh());
         }
         Ok(residuals)
     }
@@ -1244,19 +1244,17 @@ impl Solver {
         let output = self.compute_output(&full_prices)
             .unwrap_or_else(|_| DVector::zeros(n));
 
-        // factor_i = asinh'(output_i * price_i) * price_i
-        // For residual = asinh(output_i * price_i):
-        //   asinh'(x) = 1/sqrt(1 + x^2)
-        //   chain: ∂/∂log_p = price * (∂output/∂log_p) + output * price
-        // We compute factor_i = asinh'(output * price) * price = price / sqrt(1 + (output * price)^2)
-        // and add the extra term separately in the assembly.
+        // Residual: R_i = asinh(output[i] * price[i] / scale[i])
+        // Chain: ∂R_i/∂log_p = asinh'(scaled) * (1/scale) * (price * ∂output/∂log_p + output * price * δ_{ij})
         let mut factors = vec![0.0f64; n];
         let mut extra_terms = vec![0.0f64; n];
         for i in 0..n {
             let vp = output[i] * full_prices[i];
-            let asinh_deriv = 1.0 / (1.0 + vp * vp).sqrt();
-            factors[i] = asinh_deriv * full_prices[i];
-            extra_terms[i] = asinh_deriv * output[i];
+            let scale = self.scales[i].max(1.0);
+            let scaled_vp = vp / scale;
+            let asinh_deriv = 1.0 / (1.0 + scaled_vp * scaled_vp).sqrt();
+            factors[i] = asinh_deriv * full_prices[i] / scale;
+            extra_terms[i] = asinh_deriv * output[i] * full_prices[i] / scale;
         }
 
         // ── Step 2: Compute 2×2 delta Jacobian block per pool ──
@@ -2294,5 +2292,85 @@ mod tests {
         assert_eq!(instructions[0].token_out, token_a);
         assert!(instructions[0].amount_in > U256::ZERO);
         assert!(instructions[0].amount_out > U256::ZERO);
+    }
+
+    // -----------------------------------------------------------------------
+    // Real-mainnet-data solver test
+    // -----------------------------------------------------------------------
+    // Data captured from mainnet fork (block 25078196).
+    // WETH/USDC V2 pool was artificially distorted to create arbitrage.
+
+    #[tokio::test]
+    async fn test_solver_mainnet_data_converges() {
+        use crate::pools::{UniswapV2Pool, UniswapV3Pool};
+
+        let usdc = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+        let dai  = address!("6B175474E89094C44Da98b954EedeAC495271d0F");
+        let weth = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+
+        // V2 WETH/USDC — token0=USDC token1=WETH
+        // reserves: 34,690,338,678,299 USDC, 4,195,795,763,502,254,427,906 WETH
+        // Pool price ≈ $8,271/ETH (distorted via whale USDC injection)
+        let v2_usdc_weth = AnyPool::UniswapV2(UniswapV2Pool::new(
+            Chain::Ethereum,
+            address!("B4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc"),
+            usdc, weth, 6, 18,
+            U256::from(34_690_338_678_299u128),
+            U256::from(4_195_795_763_502_254_427_906u128),
+        ));
+
+        // V2 WETH/DAI — token0=DAI token1=WETH
+        // reserves: 4,455,129,033,905,425,104,874,396 DAI, 1,928,087,317,847,233,926,677 WETH
+        // Pool price ≈ $2,308/ETH (close to oracle)
+        let v2_dai_weth = AnyPool::UniswapV2(UniswapV2Pool::new(
+            Chain::Ethereum,
+            address!("A478c2975Ab1Ea89e8196811F51A7B7Ade33eB11"),
+            dai, weth, 18, 18,
+            U256::from(4_455_129_033_905_425_104_874_396u128),
+            U256::from(1_928_087_317_847_233_926_677u128),
+        ));
+
+        // V3 WETH/USDC 0.30% — token0=USDC token1=WETH
+        // sqrtPriceX96 = 1,648,277,651,012,531,821,748,571,922,382
+        // liquidity = 1,934,710,118,478,572,083
+        let v3_usdc_weth = AnyPool::UniswapV3(UniswapV3Pool::new(
+            Chain::Ethereum,
+            address!("8ad599c3A0ff1De082011EFDDc58f1908eb6e6D8"),
+            usdc, weth, 6, 18,
+            U256::from(1_648_277_651_012_531_821_748_571_922_382u128),
+            1_934_710_118_478_572_083u128,
+            198_868i32,
+            3000,
+        ));
+
+        let mut solver = Solver::new(
+            vec![v2_usdc_weth, v2_dai_weth, v3_usdc_weth],
+            Chain::Ethereum,
+        )
+        .unwrap();
+
+        let non_weth: Vec<Address> = solver.tokens.iter().copied().filter(|t| *t != weth).collect();
+        let mut init = DVector::zeros(non_weth.len());
+        for (i, token) in non_weth.iter().enumerate() {
+            if *token == usdc || *token == dai {
+                init[i] = (1.0f64 / 2322.0f64).ln();
+            }
+        }
+
+        let mut config = SolverConfig::default();
+        config.tolerance = 1e-8;
+        config.max_iterations = 300;
+
+        let log_prices = solver
+            .solve_marginal_prices(weth, config, Some(&init))
+            .await
+            .expect("solver must converge on real-mainnet data");
+
+        assert!(log_prices.iter().all(|p| p.is_finite()));
+
+        let profit_idx = solver.token_to_idx[&weth];
+        let prices = solver.get_full_prices(&log_prices, profit_idx);
+        let instructions = solver.extract_arbitrage(&prices, 0.0);
+        assert!(!instructions.is_empty(), "must find at least one arbitrage trade");
     }
 }

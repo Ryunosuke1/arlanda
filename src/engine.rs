@@ -33,7 +33,7 @@ use crate::errors::ArlandaError;
 use crate::enumerator::PoolEnumerator;
 use crate::solver::{Solver, SolverConfig, TradeInstruction};
 use crate::tx_decomposer;
-use crate::pool::AnyPool;
+use crate::pool::{AnyPool, DexType};
 use crate::discovery::{AnyDiscovery, DiscoveryConfig};
 
 /// Supported blockchain networks.
@@ -55,6 +55,8 @@ pub struct RouteReport {
     pub profit_token: Address,
     /// The estimated net profit (amount out - amount in across the entire route).
     pub estimated_net_profit: U256,
+    /// DEX type + fee_bps lookup by pool_id (for calldata encoding).
+    pub pool_info: HashMap<Address, (DexType, u32)>,
 }
 
 /// The main execution engine that orchestrates the discovery and optimization flow.
@@ -101,11 +103,25 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             tracing::info!("  pool[{}]: id={:?}, token0={:?}, token1={:?}", i, meta.id, meta.tokens[0], meta.tokens[1]);
         }
 
+        // Deduplicate: if same pool_id appears as both V2 and V3, keep V3.
+        let mut seen: HashSet<Address> = HashSet::new();
+        pools.retain(|p| {
+            let id = p.metadata().id;
+            let is_v2 = matches!(p, AnyPool::UniswapV2(_));
+            if is_v2 && seen.contains(&id) {
+                false // duplicate V2 — V3 already in
+            } else {
+                seen.insert(id);
+                true
+            }
+        });
+
         if pools.is_empty() {
             return Ok(RouteReport {
                 instructions: vec![],
                 profit_token,
                 estimated_net_profit: U256::ZERO,
+                pool_info: HashMap::new(),
             });
         }
 
@@ -147,12 +163,21 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 instructions: vec![],
                 profit_token,
                 estimated_net_profit: U256::ZERO,
+                pool_info: HashMap::new(),
             });
         }
         // --------------------------------------------
 
         // 2. Refresh all pools to get the latest reserves/state.
         self.enumerator.refresh_pools(&mut pools).await?;
+
+        // 2b. Drop pools with negligible on-chain liquidity (dust).
+        let min_v3_liquidity: u128 = 1_000_000_000_000u128; // 1e12
+        pools.retain(|p| match p {
+            AnyPool::UniswapV3(v3) => v3.liquidity >= min_v3_liquidity,
+            _ => true,
+        });
+        tracing::info!("pools after liquidity filter: {}", pools.len());
 
         // 3. Initialize the Solver with the refreshed pools.
         let mut solver = Solver::new(pools, _chain)?;
@@ -234,19 +259,25 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         let mut num_ok = 0usize;
 
         for cycle in reconstructed_cycles.iter() {
-            let first_in = cycle[0].token_in;
-            let last_out = cycle.last().map(|l| l.token_out);
+            // Rotate so the cycle starts with profit_token (for V4 take).
+            let mut rotated = cycle.clone();
+            if let Some(pos) = rotated.iter().position(|leg| leg.token_in == profit_token) {
+                rotated.rotate_left(pos);
+            }
+
+            let first_in = rotated[0].token_in;
+            let last_out = rotated.last().map(|l| l.token_out);
             if last_out != Some(first_in) {
                 num_not_closed += 1;
                 continue;
             }
 
-            if let Ok((final_out, simulated_legs)) = tx_decomposer::simulate_cycle_amount(cycle[0].amount_in, cycle, &solver.pools) {
-                if final_out > cycle[0].amount_in {
-                    let profit = final_out - cycle[0].amount_in;
+            if let Ok((final_out, simulated_legs)) = tx_decomposer::simulate_cycle_amount(rotated[0].amount_in, &rotated, &solver.pools) {
+                if final_out > rotated[0].amount_in {
+                    let profit = final_out - rotated[0].amount_in;
                     let profit_f64 = crate::pool::u256_to_f64(profit);
 
-                    let token_in = cycle[0].token_in;
+                    let token_in = rotated[0].token_in;
                     if let Some(&idx) = solver.token_to_idx.get(&token_in) {
                         let price = prices_for_extract[idx];
                         let normalized_profit = profit_f64 * price;
@@ -279,10 +310,86 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             return Err(ArlandaError::NoArbitrageFound);
         }
 
+        // Dump solver pool data + initial prices to JSON for unit tests.
+        {
+            use serde::Serialize;
+            #[derive(Serialize)]
+            struct PoolDump {
+                dex: &'static str,
+                id: String, t0: String, t1: String,
+                d0: u8, d1: u8,
+                #[serde(skip_serializing_if = "Option::is_none")] r0: Option<String>,
+                #[serde(skip_serializing_if = "Option::is_none")] r1: Option<String>,
+                #[serde(skip_serializing_if = "Option::is_none")] sp: Option<String>,
+                #[serde(skip_serializing_if = "Option::is_none")] liq: Option<String>,
+                #[serde(skip_serializing_if = "Option::is_none")] tick: Option<String>,
+                #[serde(skip_serializing_if = "Option::is_none")] fee: Option<u32>,
+            }
+            #[derive(Serialize)]
+            struct SolverDump {
+                tokens: Vec<String>,
+                initial_log_prices: Vec<f64>,
+                pools: Vec<PoolDump>,
+            }
+            let hex = |a: Address| format!("{:?}", a);
+            let pools_dump: Vec<PoolDump> = solver.pools.iter().map(|p| {
+                let meta = p.metadata();
+                match p {
+                    AnyPool::UniswapV2(v2) => PoolDump {
+                        dex: "V2", id: hex(meta.id), t0: hex(meta.tokens[0]), t1: hex(meta.tokens[1]),
+                        d0: meta.token0_decimals, d1: meta.token1_decimals,
+                        r0: Some(format!("{}", v2.reserve0)),
+                        r1: Some(format!("{}", v2.reserve1)),
+                        sp: None, liq: None, tick: None, fee: None,
+                    },
+                    AnyPool::UniswapV3(v3) => PoolDump {
+                        dex: "V3", id: hex(meta.id), t0: hex(meta.tokens[0]), t1: hex(meta.tokens[1]),
+                        d0: meta.token0_decimals, d1: meta.token1_decimals,
+                        r0: None, r1: None,
+                        sp: Some(format!("{}", v3.sqrt_price_x96)),
+                        liq: Some(format!("{}", v3.liquidity)),
+                        tick: Some(format!("{}", v3.tick)),
+                        fee: Some(v3.fee_bps),
+                    },
+                    _ => PoolDump {
+                        dex: "?", id: hex(meta.id),
+                        t0: hex(meta.tokens[0]), t1: hex(meta.tokens[1]),
+                        d0: meta.token0_decimals, d1: meta.token1_decimals,
+                        r0: None, r1: None, sp: None, liq: None, tick: None, fee: None,
+                    },
+                }
+            }).collect();
+            let init_prices: Vec<f64> = match &initial_log_prices_opt {
+                Some(v) => v.iter().copied().collect(),
+                None => vec![],
+            };
+            let dump = SolverDump {
+                tokens: solver.tokens.iter().map(|t| hex(*t)).collect(),
+                initial_log_prices: init_prices,
+                pools: pools_dump,
+            };
+            if let Ok(json) = serde_json::to_string_pretty(&dump) {
+                let _ = fs::write("debug_solver_pools.json", &json);
+                tracing::info!("Wrote {} solver pools + prices to debug_solver_pools.json", dump.pools.len());
+            }
+        }
+
+        let pool_info: HashMap<Address, (DexType, u32)> = solver.pools.iter().map(|p| {
+            let meta = p.metadata();
+            let fee = match meta.dex_type {
+                DexType::UniswapV3 => {
+                    if let AnyPool::UniswapV3(v3) = p { v3.fee_bps } else { 0 }
+                }
+                _ => 0,
+            };
+            (meta.id, (meta.dex_type, fee))
+        }).collect();
+
         Ok(RouteReport {
             instructions: final_reconstructed_cycles,
             profit_token,
             estimated_net_profit: estimated_net_profit_u256,
+            pool_info,
         })
     }
 }

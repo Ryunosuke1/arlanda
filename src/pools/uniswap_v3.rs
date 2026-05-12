@@ -135,16 +135,14 @@ impl Pool for UniswapV3Pool {
     fn pool_type(&self) -> PoolType { PoolType::AMM }
     fn is_stale(&self) -> bool { self.stale }
     fn reserves(&self) -> (U256, U256) {
-        let sqrt_p = crate::pool::u256_to_f64(self.sqrt_price_x96) / (2.0f64.powi(96));
-        if sqrt_p == 0.0 || self.liquidity == 0 { return (U256::ZERO, U256::ZERO); }
-        
-        // Total virtual reserves for concentrated liquidity:
-        // x = L / √P, y = L * √P
-        let liq = self.liquidity as f64;
-        let x = liq / sqrt_p;
-        let y = liq * sqrt_p;
-        
-        (U256::from(x as u128), U256::from(y as u128))
+        if self.liquidity == 0 || self.sqrt_price_x96 == U256::ZERO {
+            return (U256::ZERO, U256::ZERO);
+        }
+        let liq = U256::from(self.liquidity);
+        let two_96 = U256::from(1) << 96;
+        let x = liq * two_96 / self.sqrt_price_x96;
+        let y = liq * self.sqrt_price_x96 / two_96;
+        (x, y)
     }
 
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {

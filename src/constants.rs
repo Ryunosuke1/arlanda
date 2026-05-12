@@ -115,6 +115,15 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
     }
 }
 
+// Uniswap V4 PoolManager (singleton, same on all chains)
+pub const V4_POOL_MANAGER: Address = address!("000000000004444c5dc75cB358380D2e3dE08A90");
+
+// Uniswap V2 Router  (UniversalRouter が主流だが互換性のため V2 Router も)
+pub const UNISWAP_V2_ROUTER: Address = address!("7a250d5630B4cF539739dF2C5dAcb4c659F2488D");
+
+// Uniswap V3 Router
+pub const UNISWAP_V3_ROUTER: Address = address!("E592427A0AEce92De3Edee1F18E0157C05861564");
+
 // Global defaults for backward compatibility where chain is not easily accessible
 pub const WETH_ADDRESS: Address = ETHEREUM_CONFIG.weth;
 pub const USDC_ADDRESS: Address = ETHEREUM_CONFIG.usdc;

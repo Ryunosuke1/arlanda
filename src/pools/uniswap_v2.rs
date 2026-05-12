@@ -26,7 +26,7 @@ pub struct UniswapV2Pool {
     pub stale: bool,
 }
 
-const MULTICALL_BATCH_SIZE: usize = 128;
+const MULTICALL_BATCH_SIZE: usize = 32;
 
 impl UniswapV2Pool {
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256) -> Self {
