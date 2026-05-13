@@ -1010,6 +1010,7 @@ impl Solver {
 
         for iter in 0..config.max_iterations {
             let rms_norm = current_norm / (n as f64).sqrt();
+            if iter % 50 == 0 { tracing::info!("LM Iter {}: norm={:.4e}, lambda={:.4e}", iter, current_norm, lambda); }
             if rms_norm < config.tolerance {
                 converged = true;
                 break;
