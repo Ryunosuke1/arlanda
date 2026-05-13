@@ -7,6 +7,7 @@ use alloy::primitives::{Address, U256};
 
 #[tokio::test]
 async fn test_solver_mainnet_pools_converges() {
+    let _ = tracing_subscriber::fmt::try_init();
     let raw = include_str!("pools.json");
     let dump: SolverDump = serde_json::from_str(raw).expect("invalid solver dump JSON");
     let pools = load_pools(dump.pools());
