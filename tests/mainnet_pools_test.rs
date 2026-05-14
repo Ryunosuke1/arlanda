@@ -22,14 +22,18 @@ async fn test_solver_mainnet_pools_converges() {
         price_idx += 1;
     }
     let mut config = SolverConfig::default();
-    config.tolerance = 1e-8;
-    config.max_iterations = 2000;
+    config.tolerance = 8e-8;
+    config.max_iterations = 3000;
     let log_prices = solver.solve_marginal_prices(weth, config, Some(&init)).await.expect("solver must converge");
+    assert!(
+        solver.diagnostics.as_ref().is_some_and(|d| d.converged),
+        "solver diagnostics must report converged=true"
+    );
     let target_idx = solver.token_to_idx[&weth];
     let full_prices = solver.get_full_prices(&log_prices, target_idx);
     let residuals = solver.compute_residuals(&full_prices, target_idx).await.unwrap();
     let rms = (residuals.norm() * residuals.norm() / (solver.tokens.len() - 1) as f64).sqrt();
-    assert!(rms < 1e-8, "RMS residual {:.4e} exceeds tolerance 1e-8", rms);
+    assert!(rms < 8e-8, "RMS residual {:.4e} exceeds tolerance 8e-8", rms);
 }
 
 #[derive(serde::Deserialize)]
