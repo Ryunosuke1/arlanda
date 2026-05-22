@@ -21,6 +21,11 @@ pub enum DexType {
     Identity,
     Aave,
     Sky,
+    VelodromeV1Volatile,
+    VelodromeV1Stable,
+    VelodromeV2Volatile,
+    VelodromeV2Stable,
+    VelodromeSlipstream,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +63,11 @@ pub trait Pool: Send + Sync {
     fn tokens(&self) -> &[Address];
 }
 
-use crate::pools::{UniswapV2Pool, UniswapV3Pool, CurvePool, IdentityPool, AavePool, SkyPool};
+use crate::pools::{UniswapV2Pool, UniswapV3Pool, CurvePool, IdentityPool, AavePool, SkyPool,
+    VelodromeV1VolatilePool, VelodromeV1StablePool,
+    VelodromeV2VolatilePool, VelodromeV2StablePool,
+    VelodromeSlipstreamPool
+};
 
 #[derive(Debug, Clone)]
 pub enum AnyPool {
@@ -68,6 +77,11 @@ pub enum AnyPool {
     Identity(IdentityPool),
     Aave(AavePool),
     Sky(SkyPool),
+    VelodromeV1Volatile(VelodromeV1VolatilePool),
+    VelodromeV1Stable(VelodromeV1StablePool),
+    VelodromeV2Volatile(VelodromeV2VolatilePool),
+    VelodromeV2Stable(VelodromeV2StablePool),
+    VelodromeSlipstream(VelodromeSlipstreamPool),
 }
 
 impl AnyPool {
@@ -79,6 +93,11 @@ impl AnyPool {
             Self::Identity(p) => p.quote_swap(token_in, token_out, amount_in),
             Self::Aave(p) => p.quote_swap(token_in, token_out, amount_in),
             Self::Sky(p) => p.quote_swap(token_in, token_out, amount_in),
+            Self::VelodromeV1Volatile(p) => p.quote_swap(token_in, token_out, amount_in),
+            Self::VelodromeV1Stable(p) => p.quote_swap(token_in, token_out, amount_in),
+            Self::VelodromeV2Volatile(p) => p.quote_swap(token_in, token_out, amount_in),
+            Self::VelodromeV2Stable(p) => p.quote_swap(token_in, token_out, amount_in),
+            Self::VelodromeSlipstream(p) => p.quote_swap(token_in, token_out, amount_in),
         }
     }
     pub fn supports_pair(&self, token_in: Address, token_out: Address) -> bool {
@@ -89,6 +108,11 @@ impl AnyPool {
             Self::Identity(p) => p.supports_pair(token_in, token_out),
             Self::Aave(p) => p.supports_pair(token_in, token_out),
             Self::Sky(p) => p.supports_pair(token_in, token_out),
+            Self::VelodromeV1Volatile(p) => p.supports_pair(token_in, token_out),
+            Self::VelodromeV1Stable(p) => p.supports_pair(token_in, token_out),
+            Self::VelodromeV2Volatile(p) => p.supports_pair(token_in, token_out),
+            Self::VelodromeV2Stable(p) => p.supports_pair(token_in, token_out),
+            Self::VelodromeSlipstream(p) => p.supports_pair(token_in, token_out),
         }
     }
     pub fn metadata(&self) -> PoolMetadata {
@@ -99,6 +123,11 @@ impl AnyPool {
             Self::Identity(p) => p.metadata(),
             Self::Aave(p) => p.metadata(),
             Self::Sky(p) => p.metadata(),
+            Self::VelodromeV1Volatile(p) => p.metadata(),
+            Self::VelodromeV1Stable(p) => p.metadata(),
+            Self::VelodromeV2Volatile(p) => p.metadata(),
+            Self::VelodromeV2Stable(p) => p.metadata(),
+            Self::VelodromeSlipstream(p) => p.metadata(),
         }
     }
     pub fn pool_type(&self) -> PoolType {
@@ -109,6 +138,11 @@ impl AnyPool {
             Self::Identity(p) => p.pool_type(),
             Self::Aave(p) => p.pool_type(),
             Self::Sky(p) => p.pool_type(),
+            Self::VelodromeV1Volatile(p) => p.pool_type(),
+            Self::VelodromeV1Stable(p) => p.pool_type(),
+            Self::VelodromeV2Volatile(p) => p.pool_type(),
+            Self::VelodromeV2Stable(p) => p.pool_type(),
+            Self::VelodromeSlipstream(p) => p.pool_type(),
         }
     }
     pub fn is_stale(&self) -> bool {
@@ -119,6 +153,11 @@ impl AnyPool {
             Self::Identity(p) => p.is_stale(),
             Self::Aave(p) => p.is_stale(),
             Self::Sky(p) => p.is_stale(),
+            Self::VelodromeV1Volatile(p) => p.is_stale(),
+            Self::VelodromeV1Stable(p) => p.is_stale(),
+            Self::VelodromeV2Volatile(p) => p.is_stale(),
+            Self::VelodromeV2Stable(p) => p.is_stale(),
+            Self::VelodromeSlipstream(p) => p.is_stale(),
         }
     }
     pub fn reserves(&self) -> (U256, U256) {
@@ -129,6 +168,11 @@ impl AnyPool {
             Self::Identity(p) => p.reserves(),
             Self::Aave(p) => p.reserves(),
             Self::Sky(p) => p.reserves(),
+            Self::VelodromeV1Volatile(p) => p.reserves(),
+            Self::VelodromeV1Stable(p) => p.reserves(),
+            Self::VelodromeV2Volatile(p) => p.reserves(),
+            Self::VelodromeV2Stable(p) => p.reserves(),
+            Self::VelodromeSlipstream(p) => p.reserves(),
         }
     }
     pub fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
@@ -139,6 +183,11 @@ impl AnyPool {
             Self::Identity(p) => p.compute_delta(p0, p1),
             Self::Aave(p) => p.compute_delta(p0, p1),
             Self::Sky(p) => p.compute_delta(p0, p1),
+            Self::VelodromeV1Volatile(p) => p.compute_delta(p0, p1),
+            Self::VelodromeV1Stable(p) => p.compute_delta(p0, p1),
+            Self::VelodromeV2Volatile(p) => p.compute_delta(p0, p1),
+            Self::VelodromeV2Stable(p) => p.compute_delta(p0, p1),
+            Self::VelodromeSlipstream(p) => p.compute_delta(p0, p1),
         }
     }
 
@@ -150,6 +199,11 @@ impl AnyPool {
             Self::Identity(p) => p.tokens(),
             Self::Aave(p) => p.tokens(),
             Self::Sky(p) => p.tokens(),
+            Self::VelodromeV1Volatile(p) => p.tokens(),
+            Self::VelodromeV1Stable(p) => p.tokens(),
+            Self::VelodromeV2Volatile(p) => p.tokens(),
+            Self::VelodromeV2Stable(p) => p.tokens(),
+            Self::VelodromeSlipstream(p) => p.tokens(),
         }
     }
 
@@ -161,6 +215,11 @@ impl AnyPool {
             Self::Identity(p) => p.refresh(provider).await,
             Self::Aave(p) => p.refresh(provider).await,
             Self::Sky(p) => p.refresh(provider).await,
+            Self::VelodromeV1Volatile(p) => p.refresh(provider).await,
+            Self::VelodromeV1Stable(p) => p.refresh(provider).await,
+            Self::VelodromeV2Volatile(p) => p.refresh(provider).await,
+            Self::VelodromeV2Stable(p) => p.refresh(provider).await,
+            Self::VelodromeSlipstream(p) => p.refresh(provider).await,
         }
     }
 
@@ -172,6 +231,11 @@ impl AnyPool {
             Self::Identity(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
             Self::Aave(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
             Self::Sky(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
+            Self::VelodromeV1Volatile(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
+            Self::VelodromeV1Stable(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
+            Self::VelodromeV2Volatile(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
+            Self::VelodromeV2Stable(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
+            Self::VelodromeSlipstream(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
         }
     }
 
@@ -183,6 +247,11 @@ impl AnyPool {
             Self::Identity(p) => p.balance_of(provider, token).await,
             Self::Aave(p) => p.balance_of(provider, token).await,
             Self::Sky(p) => p.balance_of(provider, token).await,
+            Self::VelodromeV1Volatile(p) => p.balance_of(provider, token).await,
+            Self::VelodromeV1Stable(p) => p.balance_of(provider, token).await,
+            Self::VelodromeV2Volatile(p) => p.balance_of(provider, token).await,
+            Self::VelodromeV2Stable(p) => p.balance_of(provider, token).await,
+            Self::VelodromeSlipstream(p) => p.balance_of(provider, token).await,
         }
     }
 }
