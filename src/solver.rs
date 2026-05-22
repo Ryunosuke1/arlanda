@@ -134,8 +134,8 @@ pub struct SolverDiagnostics {
 impl Default for SolverConfig {
     fn default() -> Self {
         Self {
-            max_iterations: 100,
-            tolerance: 1e-6,
+            max_iterations: 1000,
+            tolerance: 1e-8,
             learning_rate: 0.2,
             min_profit_token_value: 0.001,
         }
@@ -1003,215 +1003,88 @@ impl Solver {
         let mut current_full_prices = self.get_full_prices(&log_prices, target_idx);
         let mut current_residuals = self.compute_residuals(&current_full_prices, target_idx).await?;
         let mut current_norm = current_residuals.norm();
-        let initial_norm = current_norm.max(1e-12);
 
-        // Compute initial sparse Jacobian analytically (per-pool FD, O(pools) instead of O(n²))
-        let (mut sparse_j, mut precond) = self.compute_jacobian_analytic(&log_prices, target_idx);
-        let mut gradient = Self::sparse_jt_times_r(&sparse_j, &current_residuals);
-        let mut delta = gradient.norm().max(1e-4).min(1e4);
-
+        let mut lambda = 1e-3;
         let mut converged = false;
         let mut iteration_diagnostics = Vec::new();
 
-        // LM parameters
-        let eta = 0.125;          // step acceptance threshold (Nocedal & Wright convention)
-        let delta_max = 1e4;      // max trust region radius
-        let delta_min = 1e-12;    // min trust region radius (give up)
-        let reduction_factor = 0.25;
-        let expansion_factor = 2.0;
-
         for iter in 0..config.max_iterations {
-            let rms_norm = (current_norm * current_norm / n as f64).sqrt();
-            let rel_norm = current_norm / initial_norm;
-
-            if rms_norm < config.tolerance || rel_norm < config.tolerance {
-                tracing::info!("LM-TRS solver converged in {} iterations (RMS norm: {:.4e})", iter, rms_norm);
+            let rms_norm = current_norm / (n as f64).sqrt();
+            if iter % 50 == 0 { tracing::info!("LM Iter {}: norm={:.4e}, lambda={:.4e}", iter, current_norm, lambda); }
+            if rms_norm < config.tolerance {
                 converged = true;
                 break;
             }
 
-            if delta < delta_min {
-                tracing::warn!("LM-TRS trust region collapsed (delta={:.4e}) at iteration {}", delta, iter);
-                break;
-            }
+            let (sparse_j, _) = self.compute_jacobian_analytic(&log_prices, target_idx);
 
-            // ── Solve TRS subproblem via Steihaug-Toint CG (sparse Jacobian) ──
-            let (step, negative_curvature, cg_iters) = {
-                let lambda = (1.0 / delta).max(1e-12).min(1e12);
-                self.trs_cg_solve(&sparse_j, &precond, &gradient, delta, lambda, n)
-            };
-
-            let step_norm = step.norm();
-
-            // ── Compute trial step ──
-            let trial_log_prices = (&log_prices - &step)
-                .map(|v| v.max(-60.0).min(60.0));
-            let trial_full_prices = self.get_full_prices(&trial_log_prices, target_idx);
-            let trial_residuals = self.compute_residuals(&trial_full_prices, target_idx).await?;
-            let trial_norm = trial_residuals.norm();
-            let trial_norm_sq = trial_norm.powi(2);
-            let current_norm_sq = current_norm.powi(2);
-
-            // ── Fallback: if step is not descent, try steepest descent ──
-            let grad_dot_step = gradient.dot(&step);
-            let trial_is_descent = grad_dot_step < 0.0;
-
-            if !trial_is_descent && step_norm > 1e-10 {
-                tracing::warn!(
-                    "LM-TRS iter {}: gradient·step = {:.4e} (not descent), delta={:.4e}. Trying steepest descent.",
-                    iter, grad_dot_step, delta
-                );
-                let gd_step = gradient.map(|g| -g * 0.001);
-                let fallback_log_prices = (&log_prices + &gd_step)
-                    .map(|v| v.max(-60.0).min(60.0));
-                let fallback_fp = self.get_full_prices(&fallback_log_prices, target_idx);
-                let fallback_r = self.compute_residuals(&fallback_fp, target_idx).await?;
-                let fallback_norm = fallback_r.norm();
-                if fallback_norm < current_norm {
-                    tracing::info!(
-                        "LM-TRS iter {} steepest descent: norm {:.4e}→{:.4e}",
-                        iter, current_norm, fallback_norm
-                    );
-                    log_prices = fallback_log_prices;
-                    current_full_prices = fallback_fp;
-                    current_residuals = fallback_r;
-                    current_norm = fallback_norm;
-                    delta = (delta * expansion_factor).min(delta_max);
-                    continue;
-                } else {
-                    tracing::warn!(
-                        "LM-TRS iter {} steepest descent also worse: {:.4e}→{:.4e}",
-                        iter, current_norm, fallback_norm
-                    );
+            // Dense solver for stability
+            let mut j = DMatrix::zeros(n, n);
+            for i in 0..n {
+                if let Some(row) = sparse_j.outer_view(i) {
+                    for (col, &val) in row.iter() {
+                        j[(i, col)] = val;
+                    }
                 }
             }
 
-// Actual vs predicted reduction — both in ||r||^2 scale.
-            let actual_reduction_sq = current_norm_sq - trial_norm_sq;
+            let jt = j.transpose();
+            let h = &jt * &j;
+            let g = &jt * &current_residuals;
+            let diag_h = h.diagonal();
 
-            // Predicted reduction in ||r||^2:
-            //   f(x+p) ≈ f(x) + (2*J^T*r)·p + 0.5*p^T*(2*J^T*J + 2λI)*p
-            //   Δ ≈ -(2*grad_half·p) - 0.5*p^T*(J^T*J + λI)*p   [grad_half = J^T*r]
-            let predicted_reduction = {
-                let lambda = (1.0 / delta).max(1e-12);
-                let h_step = Solver::sparse_hessian_vec(&sparse_j, &step, lambda);
-                let quad_term = step.dot(&h_step);
-                let lin_term = -(2.0 * gradient.dot(&step)); // factor-2 for ||r||^2 objective
-                lin_term + 0.5 * quad_term
-            };
+            let mut accepted = false;
+            let mut lambda_iter = lambda;
 
-            let rho = if predicted_reduction.abs() > 1e-16 {
-                actual_reduction_sq / predicted_reduction
-            } else {
-                0.0
-            };
-
-            // Adaptive acceptance: accept if either:
-            // 1. rho > eta (model is trustworthy) — standard Levenberg-Marquardt
-            // 2. trial_norm < current_norm (we're actually improving) — adaptive fallback
-            let accepted = rho > eta || trial_norm < current_norm;
-
-            if accepted {
-                log_prices = trial_log_prices;
-                current_full_prices = trial_full_prices;
-                current_residuals = trial_residuals;
-                current_norm = trial_norm;
-
-                let hit_boundary = step_norm >= 0.99 * delta;
-                if !hit_boundary && !negative_curvature && cg_iters < n {
-                    delta = (delta * expansion_factor).min(delta_max);
+            for _ in 0..10 {
+                let mut h_damped = h.clone();
+                for i in 0..n {
+                    h_damped[(i, i)] += lambda_iter * (diag_h[i] + 1e-10);
                 }
 
-                tracing::debug!(
-                    "LM-TRS iter {} accepted: norm {:.4e}→{:.4e}, Δ={:.4e}, ρ={:.4}, cg_iters={}, nnz={}",
-                    iter, current_norm, trial_norm, delta, rho, cg_iters, sparse_j.nnz()
-                );
-            } else {
-                delta *= reduction_factor;
-                tracing::debug!(
-                    "LM-TRS iter {} rejected: trial_norm {:.4e}, Δ→{:.4e}, ρ={:.4}, cg_iters={}",
-                    iter, trial_norm, delta, rho, cg_iters
-                );
+                if let Some(mut step) = h_damped.lu().solve(&g) {
+                    for s in step.iter_mut() {
+                        if *s > 1.5 { *s = 1.5; }
+                        else if *s < -1.5 { *s = -1.5; }
+                    }
+                    let trial_log_prices = (&log_prices - &step).map(|v| v.max(-60.0).min(60.0));
+                    let trial_fp = self.get_full_prices(&trial_log_prices, target_idx);
+                    let trial_res = self.compute_residuals(&trial_fp, target_idx).await?;
+                    let trial_norm = trial_res.norm();
+                    if trial_norm < current_norm {
+                        log_prices = trial_log_prices;
+                        current_full_prices = trial_fp;
+                        current_residuals = trial_res;
+                        current_norm = trial_norm;
+                        lambda = (lambda_iter * 0.1).max(1e-15);
+                        accepted = true;
+                        break;
+                    }
+                }
+                lambda_iter *= 10.0;
+                if lambda_iter > 1e16 { break; }
             }
 
-            // Always update Jacobian to avoid stale approximation on rejection paths.
-            // For ill-conditioned problems, stale J is the primary cause of divergence.
-            (sparse_j, precond) = self.compute_jacobian_analytic(&log_prices, target_idx);
-            gradient = Self::sparse_jt_times_r(&sparse_j, &current_residuals);
-
-            // Trust region reset: if delta is collapsing, reset to large value and try
-            // steepest descent. This breaks the "death spiral" where delta → 0 with no progress.
-            if delta < 1e-8 && step_norm < 1e-6 {
-                tracing::warn!(
-                    "LM-TRS iter {}: delta={:.4e} near collapse. Resetting to steepest descent.",
-                    iter, delta
-                );
-                let gd_step = gradient.map(|g| -g * 0.01);
-                let sd_log_prices = (&log_prices + &gd_step)
-                    .map(|v| v.max(-60.0).min(60.0));
-                let sd_full_prices = self.get_full_prices(&sd_log_prices, target_idx);
-                let sd_residuals = self.compute_residuals(&sd_full_prices, target_idx).await?;
-                let sd_norm = sd_residuals.norm();
-                if sd_norm < current_norm {
-                    tracing::info!(
-                        "LM-TRS SD reset: norm {:.4e}→{:.4e}",
-                        current_norm, sd_norm
-                    );
-                    log_prices = sd_log_prices;
-                    current_full_prices = sd_full_prices;
-                    current_residuals = sd_residuals;
-                    current_norm = sd_norm;
-                    delta = 1.0;
-                    (sparse_j, precond) = self.compute_jacobian_analytic(&log_prices, target_idx);
-                    gradient = Self::sparse_jt_times_r(&sparse_j, &current_residuals);
-                    continue;
-                } else {
-                    tracing::warn!(
-                        "LM-TRS SD reset also failed: {:.4e}→{:.4e}",
-                        current_norm, sd_norm
-                    );
-                    delta = 1e4; // Full reset — start fresh with large trust region
-                }
+            if !accepted {
+                let step_gd = &g * (1e-5 / g.norm().max(1e-12));
+                log_prices = (&log_prices - &step_gd).map(|v| v.max(-60.0).min(60.0));
+                current_full_prices = self.get_full_prices(&log_prices, target_idx);
+                current_residuals = self.compute_residuals(&current_full_prices, target_idx).await?;
+                current_norm = current_residuals.norm();
+                lambda = 1e-2;
             }
 
             iteration_diagnostics.push(IterationDiagnostics {
-                iteration: iter,
-                residual_norm: current_norm,
-                rms_norm,
-                jacobian_condition_number: 0.0,
-                step_norm,
-                step_max_delta: step_norm,
-                step_clipped: false,
-                learning_rate: 1.0 / delta.max(1e-12),
-                backtrack_count: cg_iters,
-                accepted,
-                top_residuals: {
-                    let mut res_pairs: Vec<(usize, f64)> = current_residuals
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &v)| (i, v.abs()))
-                        .collect();
-                    res_pairs.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-                    res_pairs
-                        .iter()
-                        .take(5)
-                        .map(|(i, val)| {
-                            let actual_idx = if *i < target_idx { *i } else { *i + 1 };
-                            let token = self.tokens[actual_idx];
-                            (*i, *val, format!("{:?}", token))
-                        })
-                        .collect()
-                },
+                iteration: iter, residual_norm: current_norm, rms_norm,
+                jacobian_condition_number: 0.0, step_norm: 0.0, step_max_delta: 0.0,
+                step_clipped: false, learning_rate: 1.0, backtrack_count: 0,
+                accepted, top_residuals: vec![],
             });
         }
 
         self.diagnostics = Some(SolverDiagnostics {
-            n_tokens: self.tokens.len(),
-            n_pools: self.pools.len(),
-            config,
-            iterations: iteration_diagnostics,
-            converged,
-            final_residual_norm: current_norm,
+            n_tokens: self.tokens.len(), n_pools: self.pools.len(), config,
+            iterations: iteration_diagnostics, converged, final_residual_norm: current_norm,
         });
 
         Ok(log_prices)
@@ -1396,30 +1269,7 @@ impl Solver {
     /// Converts the dense n×n Jacobian to CSR, dropping entries below `|J[i,j]| < epsilon`
     /// to keep the matrix sparse. Also returns the column-wise diagonal approximation vector
     /// used for the Jacobi preconditioner in CG.
-    fn build_sparse_jacobian(
-        dense: &DMatrix<f64>,
-        n: usize,
-        epsilon: f64,
-    ) -> (CsMat<f64>, DVector<f64>) {
-        let nnz_estimate = (4 * n).min(n * n);
-        let mut triplet = sprs::TriMat::with_capacity((n, n), nnz_estimate);
-        let mut precond_diags = vec![0.0f64; n];
 
-        for j in 0..n {
-            let mut col_norm_sq = 0.0;
-            for i in 0..n {
-                let val = dense[(i, j)];
-                if val.abs() > epsilon {
-                    triplet.add_triplet(i, j, val);
-                    col_norm_sq += val * val;
-                }
-            }
-            precond_diags[j] = col_norm_sq.max(1e-12);
-        }
-
-        let sparse: CsMat<f64> = triplet.to_csr();
-        (sparse, DVector::from_vec(precond_diags))
-    }
 
     /// Compute Jᵀ · r using sparse Jacobian.
     fn sparse_jt_times_r(jacobian: &CsMat<f64>, residual: &DVector<f64>) -> DVector<f64> {
@@ -1438,122 +1288,12 @@ impl Solver {
     }
 
     /// Compute (JᵀJ + λI) · v using sparse Jacobian, returning DVector<f64>.
-    fn sparse_hessian_vec(
-        jacobian: &CsMat<f64>,
-        v: &DVector<f64>,
-        lambda: f64,
-    ) -> DVector<f64> {
-        let n = v.len();
-        let v_slice = v.as_slice();
 
-        // J · v  →  csr_to_vec  (sparse CSR × dense → dense)
-        let mut jd = vec![0.0f64; n];
-        for i in 0..n {
-            for (j, &val) in jacobian.outer_view(i).unwrap().iter() {
-                jd[i] += val * v_slice[j];
-            }
-        }
-
-        // Jᵀ · (Jv)  →  transpose CSR (i.e., CSC) × dense → dense
-        // Iterating over rows of J and scattering into columns
-        let mut jjd = vec![0.0f64; n];
-        for i in 0..n {
-            let coeff = jd[i];
-            if coeff != 0.0 {
-                for (j, &val) in jacobian.outer_view(i).unwrap().iter() {
-                    jjd[j] += val * coeff;
-                }
-            }
-        }
-
-        // (JᵀJ + λI) · v = Jᵀ(Jv) + λv
-        DVector::from_iterator(n, jjd.into_iter().zip(v.iter()).map(|(h, &vi)| h + lambda * vi))
-    }
 
     /// Steihaug-Toint Conjugate Gradient for Trust Region Subproblem (sparse Jacobian).
     ///
     /// Solves  (JᵀJ + λI) p = -g  approximately, terminating at trust region boundary.
-    fn trs_cg_solve(
-        &self,
-        jacobian: &CsMat<f64>,
-        precond_diag: &DVector<f64>,
-        gradient: &DVector<f64>,  // Jᵀr (negative gradient direction)
-        delta: f64,
-        lambda: f64,
-        n: usize,
-    ) -> (DVector<f64>, bool, usize) {
-        let g = gradient.clone();
 
-        let mut residual = -&g;
-        let mut step = DVector::zeros(n);
-
-        // Jacobi preconditioner: M⁻¹ ≈ diag(JᵀJ + λI)⁻¹
-        let mut z = DVector::from_iterator(
-            n,
-            residual.iter().zip(precond_diag.iter()).map(|(&r, &d)| r / (d + lambda).max(1e-12)),
-        );
-        let mut search_dir = z.clone();
-
-        let mut rz_old = residual.dot(&z);
-
-        let max_cg_iters = n.min(200);
-
-        for cg_iter in 0..max_cg_iters {
-            let q = Self::sparse_hessian_vec(jacobian, &search_dir, lambda);
-
-            let curvature = search_dir.dot(&q);
-
-            if curvature <= 0.0 {
-                let step_sq = step.dot(&step);
-                let dir_sq = search_dir.dot(&search_dir);
-                let cross = step.dot(&search_dir);
-                let disc = cross * cross - dir_sq * (step_sq - delta * delta);
-                if disc < 0.0 || dir_sq < 1e-30 {
-                    return (step, true, cg_iter);
-                }
-                let alpha = (-cross + disc.sqrt()) / dir_sq;
-                return (step + &search_dir * alpha, true, cg_iter);
-            }
-
-            let alpha = rz_old / curvature;
-
-            let new_step = &step + &search_dir * alpha;
-            let new_step_norm_sq = new_step.dot(&new_step);
-
-            if new_step_norm_sq >= delta * delta {
-                let step_sq = step.dot(&step);
-                let cross = step.dot(&search_dir);
-                let dir_sq = search_dir.dot(&search_dir);
-                let disc = cross * cross - dir_sq * (step_sq - delta * delta);
-                if disc < 0.0 || dir_sq < 1e-30 {
-                    return (step, false, cg_iter);
-                }
-                let tau = (-cross + disc.sqrt()) / dir_sq;
-                return (step + &search_dir * tau, false, cg_iter);
-            }
-
-            step = new_step;
-
-            let new_residual = &residual - &search_dir * alpha;
-            let new_z = DVector::from_iterator(
-                n,
-                new_residual.iter().zip(precond_diag.iter()).map(|(&r, &d)| r / (d + lambda).max(1e-12)),
-            );
-            let rz_new = new_residual.dot(&new_z);
-
-            if rz_new.sqrt() < 1e-6 * g.norm().max(1e-12) {
-                return (step, false, cg_iter + 1);
-            }
-
-            let beta = rz_new / rz_old;
-            search_dir = new_z + &search_dir * beta;
-
-            residual = new_residual;
-            rz_old = rz_new;
-        }
-
-        (step, false, max_cg_iters)
-    }
 
 
 
@@ -2337,7 +2077,7 @@ mod tests {
             Chain::Ethereum,
             address!("8ad599c3A0ff1De082011EFDDc58f1908eb6e6D8"),
             usdc, weth, 6, 18,
-            U256::from(1_648_277_651_012_531_821_748_571_922_382u128),
+            U256::from(1648277651012531821748571922382000u128),
             1_934_710_118_478_572_083u128,
             198_868i32,
             3000,
