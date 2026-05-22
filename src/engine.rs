@@ -246,7 +246,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
 
         // 6b. Decompose the aggregate flow into atomic cycles using the peeling method.
         // Uses the full pool graph to bridge disconnected instructions into complete cycles.
-        let reconstructed_cycles = tx_decomposer::decompose_flow_with_pools(&instructions, &solver.pools);
+        let reconstructed_cycles = tx_decomposer::decompose_flow_with_pools(&instructions, &solver.pools, profit_token);
         tracing::info!("decomposed flow into {} atomic cycles", reconstructed_cycles.len());
 
         let mut final_reconstructed_cycles = Vec::new();
