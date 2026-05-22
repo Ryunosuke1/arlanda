@@ -89,7 +89,7 @@ async fn test_extreme_values_decomposition() {
         amount_in: U256::from_str_radix("1000000000000000000000000000000000000", 10).unwrap(), // 10^36
         amount_out: U256::from_str_radix("1000000000000000000000000000000000000", 10).unwrap(),
     };
-    let instructions = solver.extract_arbitrage(&full_prices);
+    let instructions = solver.extract_arbitrage(&full_prices, 1e-6);
     println!("Extracted {} instructions", instructions.len());
     for (i, inst) in instructions.iter().enumerate() {
         println!("  Instruction {}: pool={:?}, in={:?}, out={:?}, amount_in={}, amount_out={}",
