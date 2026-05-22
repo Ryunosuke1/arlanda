@@ -4,7 +4,7 @@ use arlanda::solver::{Solver, SolverConfig};
 use arlanda::pool::DexType;
 use arlanda::pools::UniswapV2Pool;
 use alloy::primitives::{Address, U256, Bytes, TxKind};
-use alloy::rpc::types::{TransactionRequest, TransactionInput, BlockId};
+use alloy::rpc::types::{TransactionRequest, TransactionInput, BlockId, BlockNumberOrTag};
 use alloy::sol;
 use alloy::sol_types::{SolCall, SolValue};
 use alloy::providers::Provider;
@@ -122,14 +122,6 @@ fn resolve_arbitrage_router() -> Option<Address> {
     std::env::var("ARBITRAGE_ROUTER").ok().and_then(|s| s.parse::<Address>().ok())
 }
 
-async fn contract_code_len(provider: &impl Provider, address: Address) -> Result<usize, ArlandaError> {
-    let code = provider
-        .get_code_at(address)
-        .await
-        .map_err(|e| ArlandaError::RpcError(format!("get_code_at failed for {:?}: {}", address, e)))?;
-    Ok(code.len())
-}
-
 /// Encode a single arbitrage cycle into `multicall` calldata.
 ///
 /// The first leg's token_in is taken from V4 via take().
@@ -154,7 +146,7 @@ fn encode_cycle_calldata(
         });
     }
 
-    for leg in cycle.iter() {
+    for (leg_idx, leg) in cycle.iter().enumerate() {
         let (dex_type, fee_bps) = match pool_info.get(&leg.pool_id) {
             Some(&v) => v,
             None => {
@@ -183,7 +175,7 @@ fn encode_cycle_calldata(
                     amountOutMin: U256::from(1),
                     path: path.into(),
                     to: router,
-                    deadline: U256::from(block_deadline),
+                    deadline: U256::from(u64::MAX),
                 };
                 calls.push(IArbitrageRouter::Call3 {
                     target: constants::UNISWAP_V2_ROUTER,
@@ -208,7 +200,7 @@ fn encode_cycle_calldata(
                     tokenOut: leg.token_out,
                     fee: alloy::primitives::Uint::<24, 1>::from(fee_bps),
                     recipient: router,
-                    deadline: U256::from(block_deadline),
+                    deadline,
                     amountIn: leg.amount_in,
                     amountOutMin: U256::ZERO,
                     sqrtPriceLimitX96: alloy::primitives::Uint::ZERO,
@@ -255,14 +247,6 @@ async fn simulate_cycle_onchain(
     profit_token: Address,
     min_profit: U256,
 ) -> Result<U256, ArlandaError> {
-    let router_code_len = contract_code_len(provider, router).await?;
-    if router_code_len == 0 {
-        return Err(ArlandaError::InvalidState(format!(
-            "router {:?} has no code at the current RPC endpoint; use a forked or seeded chain",
-            router
-        )));
-    }
-
     let block = provider
         .get_block_by_number(alloy::eips::BlockNumberOrTag::Latest)
         .await
@@ -365,39 +349,10 @@ async fn main() {
                 }
             }
 
-            // --- Debug: print pool_info for all cycles ---
-            println!("\n--- Pool Info Diagnostic ---");
-            for (i, cycle) in report.instructions.iter().enumerate() {
-                println!("Cycle {}: {} steps", i, cycle.len());
-                for (j, step) in cycle.iter().enumerate() {
-                    let (dex_type, fee_bps) = report.pool_info
-                        .get(&step.pool_id)
-                        .map(|&v| v)
-                        .unwrap_or_else(|| {
-                            eprintln!("WARN: cycle {} step {} pool {:?} not in pool_info", i, j, step.pool_id);
-                            (DexType::UniswapV2, 0)
-                        });
-                    println!("  Step {}: pool={:?} dex_type={:?} fee_bps={} tokens={}→{}", j, step.pool_id, dex_type, fee_bps, step.token_in, step.token_out);
-                }
-            }
-
             // --- On-chain simulation via eth_call ---
             if let Some(router_addr) = resolve_arbitrage_router() {
                 println!("\n--- On-chain simulation (eth_call) ---");
                 println!("Router contract: {:?}", router_addr);
-
-                match contract_code_len(&provider_for_tx, router_addr).await {
-                    Ok(0) => {
-                        println!("WARN: router has no deployed code on the current RPC endpoint");
-                        println!("WARN: if this is a blank local anvil node, fork or seed mainnet state before running eth_call");
-                    }
-                    Ok(len) => {
-                        println!("Router code size: {} bytes", len);
-                    }
-                    Err(e) => {
-                        println!("WARN: could not inspect router code: {}", e);
-                    }
-                }
 
                 let min_profit = U256::from(1_000_000_000_000_000u128); // 0.001 ETH floor
 

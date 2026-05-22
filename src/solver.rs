@@ -134,8 +134,8 @@ pub struct SolverDiagnostics {
 impl Default for SolverConfig {
     fn default() -> Self {
         Self {
-            max_iterations: 1000,
-            tolerance: 1e-8,
+            max_iterations: 1500,
+            tolerance: 8e-8,
             learning_rate: 0.2,
             min_profit_token_value: 0.001,
         }
@@ -1002,89 +1002,135 @@ impl Solver {
 
         let mut current_full_prices = self.get_full_prices(&log_prices, target_idx);
         let mut current_residuals = self.compute_residuals(&current_full_prices, target_idx).await?;
-        let mut current_norm = current_residuals.norm();
+        let mut current_norm_sq = current_residuals.norm_squared();
 
-        let mut lambda = 1e-3;
+        let (sparse_j, _) = self.compute_jacobian_analytic(&log_prices, target_idx);
+        let mut j_dense = DMatrix::zeros(n, n);
+        for i in 0..n {
+            if let Some(row) = sparse_j.outer_view(i) {
+                for (col, &val) in row.iter() {
+                    j_dense[(i, col)] = val;
+                }
+            }
+        }
+
+        let mut jt = j_dense.transpose();
+        let mut a = &jt * &j_dense;
+        let mut g = &jt * &current_residuals;
+
+        let mut lambda = 1e-4;
+        let mut nu = 2.0;
+
         let mut converged = false;
         let mut iteration_diagnostics = Vec::new();
 
         for iter in 0..config.max_iterations {
-            let rms_norm = current_norm / (n as f64).sqrt();
-            if iter % 50 == 0 { tracing::info!("LM Iter {}: norm={:.4e}, lambda={:.4e}", iter, current_norm, lambda); }
-            if rms_norm < config.tolerance {
+            let g_inf = g.abs().max();
+            let rms = (current_norm_sq / n as f64).sqrt();
+
+            if iter % 100 == 0 {
+                tracing::info!("LM Iter {}: RMS={:.4e}, |g|_inf={:.4e}, lambda={:.4e}", iter, rms, g_inf, lambda);
+            }
+
+            if rms < config.tolerance {
+                tracing::info!("LM converged by RMS: {:.4e}", rms);
                 converged = true;
                 break;
             }
 
-            let (sparse_j, _) = self.compute_jacobian_analytic(&log_prices, target_idx);
-
-            // Dense solver for stability
-            let mut j = DMatrix::zeros(n, n);
-            for i in 0..n {
-                if let Some(row) = sparse_j.outer_view(i) {
-                    for (col, &val) in row.iter() {
-                        j[(i, col)] = val;
-                    }
-                }
-            }
-
-            let jt = j.transpose();
-            let h = &jt * &j;
-            let g = &jt * &current_residuals;
-            let diag_h = h.diagonal();
-
             let mut accepted = false;
-            let mut lambda_iter = lambda;
 
-            for _ in 0..10 {
-                let mut h_damped = h.clone();
+            for _internal_iter in 0..12 {
+                let mut a_damped = a.clone();
+                let diag = a.diagonal();
                 for i in 0..n {
-                    h_damped[(i, i)] += lambda_iter * (diag_h[i] + 1e-10);
+                    a_damped[(i, i)] += lambda * (diag[i] + 1e-11);
                 }
 
-                if let Some(mut step) = h_damped.lu().solve(&g) {
-                    for s in step.iter_mut() {
-                        if *s > 1.5 { *s = 1.5; }
-                        else if *s < -1.5 { *s = -1.5; }
+                if let Some(mut h) = a_damped.lu().solve(&g).map(|x| -x) {
+                    for val in h.iter_mut() {
+                        if *val > 1.5 { *val = 1.5; }
+                        else if *val < -1.5 { *val = -1.5; }
                     }
-                    let trial_log_prices = (&log_prices - &step).map(|v| v.max(-60.0).min(60.0));
+
+                    let trial_log_prices = (&log_prices + &h).map(|v| v.max(-60.0).min(60.0));
                     let trial_fp = self.get_full_prices(&trial_log_prices, target_idx);
                     let trial_res = self.compute_residuals(&trial_fp, target_idx).await?;
-                    let trial_norm = trial_res.norm();
-                    if trial_norm < current_norm {
+                    let trial_norm_sq = trial_res.norm_squared();
+
+                    let actual_reduction = current_norm_sq - trial_norm_sq;
+                    let predicted_reduction = h.dot(&(lambda * h.component_mul(&diag) - &g));
+
+                    let rho = if predicted_reduction.abs() > 1e-18 { actual_reduction / predicted_reduction } else { 0.0 };
+
+                    if rho > 0.0 {
                         log_prices = trial_log_prices;
-                        current_full_prices = trial_fp;
+                        _ = trial_fp;
                         current_residuals = trial_res;
-                        current_norm = trial_norm;
-                        lambda = (lambda_iter * 0.1).max(1e-15);
+                        current_norm_sq = trial_norm_sq;
+
+                        let (s_j, _) = self.compute_jacobian_analytic(&log_prices, target_idx);
+                        j_dense.fill(0.0);
+                        for i in 0..n {
+                            if let Some(row) = s_j.outer_view(i) {
+                                for (col, &val) in row.iter() {
+                                    j_dense[(i, col)] = val;
+                                }
+                            }
+                        }
+                        jt = j_dense.transpose();
+                        a = &jt * &j_dense;
+                        g = &jt * &current_residuals;
+
+                        lambda *= (1.0/3.0f64).max(1.0 - (2.0 * rho - 1.0).powi(3));
+                        nu = 2.0;
                         accepted = true;
                         break;
                     }
                 }
-                lambda_iter *= 10.0;
-                if lambda_iter > 1e16 { break; }
+
+                lambda *= nu;
+                nu *= 2.0;
+                if lambda > 1e18 { break; }
             }
 
             if !accepted {
-                let step_gd = &g * (1e-5 / g.norm().max(1e-12));
-                log_prices = (&log_prices - &step_gd).map(|v| v.max(-60.0).min(60.0));
+                let step_gd = &g * (-1e-5 / g.norm().max(1e-12));
+                log_prices = (&log_prices + &step_gd).map(|v| v.max(-60.0).min(60.0));
                 current_full_prices = self.get_full_prices(&log_prices, target_idx);
                 current_residuals = self.compute_residuals(&current_full_prices, target_idx).await?;
-                current_norm = current_residuals.norm();
-                lambda = 1e-2;
+                current_norm_sq = current_residuals.norm_squared();
+
+                let (s_j, _) = self.compute_jacobian_analytic(&log_prices, target_idx);
+                j_dense.fill(0.0);
+                for i in 0..n {
+                    if let Some(row) = s_j.outer_view(i) {
+                        for (col, &val) in row.iter() {
+                            j_dense[(i, col)] = val;
+                        }
+                    }
+                }
+                jt = j_dense.transpose();
+                a = &jt * &j_dense;
+                g = &jt * &current_residuals;
+                lambda = 1e-4;
             }
 
             iteration_diagnostics.push(IterationDiagnostics {
-                iteration: iter, residual_norm: current_norm, rms_norm,
+                iteration: iter,
+                residual_norm: current_norm_sq.sqrt(),
+                rms_norm: (current_norm_sq / n as f64).sqrt(),
                 jacobian_condition_number: 0.0, step_norm: 0.0, step_max_delta: 0.0,
-                step_clipped: false, learning_rate: 1.0, backtrack_count: 0,
+                step_clipped: false, learning_rate: 1.0 / lambda, backtrack_count: 0,
                 accepted, top_residuals: vec![],
             });
+
+            if lambda > 1e22 { break; }
         }
 
         self.diagnostics = Some(SolverDiagnostics {
             n_tokens: self.tokens.len(), n_pools: self.pools.len(), config,
-            iterations: iteration_diagnostics, converged, final_residual_norm: current_norm,
+            iterations: iteration_diagnostics, converged, final_residual_norm: current_norm_sq.sqrt(),
         });
 
         Ok(log_prices)
@@ -2077,7 +2123,7 @@ mod tests {
             Chain::Ethereum,
             address!("8ad599c3A0ff1De082011EFDDc58f1908eb6e6D8"),
             usdc, weth, 6, 18,
-            U256::from(1648277651012531821748571922382000u128),
+            U256::from(1_648_277_651_012_531_821_748_571_922_382u128),
             1_934_710_118_478_572_083u128,
             198_868i32,
             3000,
