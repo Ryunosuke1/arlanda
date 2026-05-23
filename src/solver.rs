@@ -15,8 +15,10 @@ use crate::errors::ArlandaError;
 use crate::accelerator::wgpu_backend::WgpuAccelerator;
 use crate::accelerator::GpuPool;
 use crate::constants;
+use crate::oracles;
 use rayon::prelude::*;
 use alloy::sol_types::SolCall;
+use reqwest::Client;
 
 #[cfg(feature = "ipopt-solver")]
 use ipopt::{BasicProblem, ConstrainedProblem, Index, Ipopt, Number, SolveStatus};
@@ -33,6 +35,18 @@ sol! {
             uint80 answeredInRound
         );
         function decimals(address base, address quote) external view returns (uint8);
+    }
+
+    #[sol(rpc)]
+    interface IChainlinkFeed {
+        function latestRoundData() external view returns (
+            uint80 roundId,
+            int256 answer,
+            uint256 startedAt,
+            uint256 updatedAt,
+            uint80 answeredInRound
+        );
+        function decimals() external view returns (uint8);
     }
 }
 
@@ -153,13 +167,13 @@ fn estimate_condition_number(mat: &DMatrix<f64>) -> f64 {
 
 impl Solver {
     /// Get default Chainlink Feed Registry contract address for Ethereum mainnet.
-    pub fn get_default_chainlink_feed_registry() -> Address {
-        constants::CHAINLINK_FEED_REGISTRY
+    pub fn get_default_chainlink_feed_registry(chain: crate::engine::Chain) -> Option<Address> {
+        oracles::chainlink_feed_registry(chain)
     }
 
     /// Get Chainlink USD quote denomination address used by Feed Registry.
     pub fn get_chainlink_usd_quote_address() -> Address {
-        constants::CHAINLINK_USD_QUOTE
+        oracles::CHAINLINK_USD_QUOTE
     }
 
     pub fn new(pools: Vec<AnyPool>, chain: crate::engine::Chain) -> Result<Self, ArlandaError> {
@@ -604,17 +618,158 @@ impl Solver {
         Ok(prices)
     }
 
+    /// Fetch prices from direct Chainlink feed contracts.
+    ///
+    /// This is useful for chains where we know the feed proxy address for a token
+    /// but do not have a feed registry available.
+    async fn fetch_price_from_chainlink_feeds<P: Provider>(
+        &self,
+        provider: &P,
+        feed_pairs: &[(Address, Address)],
+        tokens: &[Address],
+    ) -> Result<HashMap<Address, f64>, ArlandaError> {
+        let mut prices: HashMap<Address, f64> = HashMap::new();
+        if tokens.is_empty() || feed_pairs.is_empty() {
+            return Ok(prices);
+        }
+
+        let feed_map: HashMap<Address, Address> = feed_pairs.iter().copied().collect();
+        let multicall_address: Address = "0xcA11bde05977b3631167028862bE2a173976CA11".parse().unwrap();
+        let multicall = IMulticall3::new(multicall_address, provider);
+
+        for chunk in tokens.chunks(100) {
+            let mut calls = Vec::with_capacity(chunk.len() * 2);
+            let mut chunk_tokens = Vec::with_capacity(chunk.len());
+
+            for &token in chunk {
+                let Some(&feed_address) = feed_map.get(&token) else {
+                    continue;
+                };
+
+                chunk_tokens.push((token, feed_address));
+                calls.push(IMulticall3::Call3 {
+                    target: feed_address,
+                    allowFailure: true,
+                    callData: IChainlinkFeed::latestRoundDataCall {}.abi_encode().into(),
+                });
+                calls.push(IMulticall3::Call3 {
+                    target: feed_address,
+                    allowFailure: true,
+                    callData: IChainlinkFeed::decimalsCall {}.abi_encode().into(),
+                });
+            }
+
+            if calls.is_empty() {
+                continue;
+            }
+
+            match multicall.aggregate3(calls).call().await {
+                Ok(results) => {
+                    for (i, (token, _feed_address)) in chunk_tokens.iter().enumerate() {
+                        let res_data = &results[i * 2];
+                        let res_decimals = &results[i * 2 + 1];
+
+                        if res_data.success && res_decimals.success {
+                            if let Ok(round_data) = IChainlinkFeed::latestRoundDataCall::abi_decode_returns(&res_data.returnData) {
+                                let decimals = IChainlinkFeed::decimalsCall::abi_decode_returns(&res_decimals.returnData).unwrap_or(8);
+
+                                if round_data.answer.is_positive() {
+                                    let answer_f = i128::try_from(round_data.answer).unwrap_or(0) as f64;
+                                    let price = answer_f / 10_f64.powi(decimals as i32);
+                                    if price.is_finite() && price > 0.0 {
+                                        prices.insert(*token, price);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Multicall failed for direct feed chunk: {}", e);
+                }
+            }
+        }
+
+        Ok(prices)
+    }
+
+    /// Fetch token prices from the Coingecko simple token price API.
+    ///
+    /// This is an offchain fallback for chains where we do not have a Chainlink
+    /// registry or do not want to manage token-specific feed addresses.
+    async fn fetch_price_from_coingecko(
+        &self,
+        tokens: &[Address],
+    ) -> Result<HashMap<Address, f64>, ArlandaError> {
+        let mut prices: HashMap<Address, f64> = HashMap::new();
+        let Some(platform_id) = oracles::coingecko_platform_id(self.chain) else {
+            return Ok(prices);
+        };
+
+        if tokens.is_empty() {
+            return Ok(prices);
+        }
+
+        let client = Client::new();
+        let contract_addresses = tokens
+            .iter()
+            .map(|address| format!("{:#x}", address))
+            .collect::<Vec<_>>()
+            .join(",");
+
+        let url = format!(
+            "https://api.coingecko.com/api/v3/simple/token_price/{}?contract_addresses={}&vs_currencies=usd",
+            platform_id,
+            contract_addresses
+        );
+
+        let response = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| ArlandaError::RpcError(format!("Coingecko request failed: {}", e)))?;
+
+        if !response.status().is_success() {
+            return Err(ArlandaError::RpcError(format!(
+                "Coingecko returned HTTP {}",
+                response.status()
+            )));
+        }
+
+        let body: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| ArlandaError::RpcError(format!("Coingecko JSON parse failed: {}", e)))?;
+
+        for &token in tokens {
+            let key = format!("{:#x}", token);
+            if let Some(price) = body
+                .get(&key)
+                .and_then(|entry| entry.get("usd"))
+                .and_then(|usd| usd.as_f64())
+            {
+                if price.is_finite() && price > 0.0 {
+                    prices.insert(token, price);
+                }
+            }
+        }
+
+        Ok(prices)
+    }
+
     /// Fetch initial log-prices with a 3-stage fallback strategy:
     /// 1. Uniswap V3 TWAP (observe for 30-min price)
     /// 2. Chainlink price feeds (latestRoundData)
-    /// 3. Zero initialization (slow but safe convergence)
+    /// 3. Coingecko offchain token prices
+    /// 4. Zero initialization (slow but safe convergence)
     ///
     /// This method is per-token resilient: if one token fails at stage N,
     /// it tries stage N+1 for that token only. Other tokens proceed independently.
-    pub async fn fetch_initial_log_prices_with_fallback<P: Provider>(
+    pub async fn fetch_initial_log_prices_with_fallback<P: Provider, C: Provider>(
         &mut self,
         provider: &P,
-        chainlink_registry: Address,
+        chainlink_provider: &C,
+        chainlink_registry: Option<Address>,
         target_token: Address,
     ) -> Result<DVector<f64>, ArlandaError> {
         let mut final_prices: HashMap<Address, f64> = HashMap::new();
@@ -647,29 +802,83 @@ impl Solver {
 
         if !tokens_to_fetch.is_empty() {
             let usd_quote = Self::get_chainlink_usd_quote_address();
+            if let Some(chainlink_registry) = chainlink_registry {
+                match self
+                    .fetch_price_from_chainlink_registry(
+                        chainlink_provider,
+                        chainlink_registry,
+                        usd_quote,
+                        &tokens_to_fetch,
+                    )
+                    .await
+                {
+                    Ok(cl_prices) => {
+                        for (&token, price) in &cl_prices {
+                            if price.is_finite() && *price > 0.0 {
+                                final_prices.insert(token, *price);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("Chainlink fetch failed: {:?}", e);
+                    }
+                }
+            } else {
+                tracing::info!("Skipping Chainlink stage: no registry configured for chain {:?}", self.chain);
+            }
+        }
+
+        let tokens_to_fetch: Vec<Address> = self
+            .tokens
+            .iter()
+            .filter(|&t| !final_prices.contains_key(t))
+            .copied()
+            .collect();
+
+        if !tokens_to_fetch.is_empty() {
+            let direct_feeds = oracles::OPTIMISM_CHAINLINK_FEEDS;
             match self
-                .fetch_price_from_chainlink_registry(
-                    provider,
-                    chainlink_registry,
-                    usd_quote,
-                    &tokens_to_fetch,
-                )
+                .fetch_price_from_chainlink_feeds(chainlink_provider, direct_feeds, &tokens_to_fetch)
                 .await
             {
-                Ok(cl_prices) => {
-                    for (&token, price) in &cl_prices {
+                Ok(direct_prices) => {
+                    for (&token, price) in &direct_prices {
                         if price.is_finite() && *price > 0.0 {
                             final_prices.insert(token, *price);
                         }
                     }
                 }
                 Err(e) => {
-                    tracing::warn!("Chainlink fetch failed: {:?}", e);
+                    tracing::warn!("Direct Chainlink feed fetch failed: {:?}", e);
+                }
+            }
+        }
+
+        tracing::info!("Target token {:?} price after direct feeds: {:?}", target_token, final_prices.get(&target_token));
+
+        let tokens_to_fetch: Vec<Address> = self
+            .tokens
+            .iter()
+            .filter(|&t| !final_prices.contains_key(t))
+            .copied()
+            .collect();
+
+        if !tokens_to_fetch.is_empty() {
+            match self.fetch_price_from_coingecko(&tokens_to_fetch).await {
+                Ok(cg_prices) => {
+                    for (&token, price) in &cg_prices {
+                        if price.is_finite() && *price > 0.0 {
+                            final_prices.insert(token, *price);
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Coingecko fetch failed: {:?}", e);
                 }
             }
         }
         
-        tracing::info!("Target token {:?} price after Chainlink: {:?}", target_token, final_prices.get(&target_token));
+        tracing::info!("Target token {:?} price after Coingecko: {:?}", target_token, final_prices.get(&target_token));
 
         // Final sanity check for target token price.
         // We avoid inserting made-up prices — if the target token has no oracle price,
@@ -1911,7 +2120,7 @@ mod tests {
         }
 
         println!("Testing Fallback Registry...");
-        let registry = Solver::get_default_chainlink_feed_registry();
+        let registry = Solver::get_default_chainlink_feed_registry(Chain::Ethereum).unwrap();
         let usd_quote = Solver::get_chainlink_usd_quote_address();
         let cl_prices = solver.fetch_price_from_chainlink_registry(&provider, registry, usd_quote, &[weth]).await.unwrap();
         println!("Chainlink Prices: {:?}", cl_prices);

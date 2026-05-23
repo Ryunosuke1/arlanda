@@ -16,6 +16,8 @@ pub struct ChainConfig {
     pub uniswap_v2_subgraph_id: Option<&'static str>,
     /// Subgraph ID for Uniswap V3 (Decentralized Gateway)
     pub uniswap_v3_subgraph_id: Option<&'static str>,
+    /// Subgraph ID for Velodrome (Decentralized Gateway)
+    pub velodrome_subgraph_id: Option<&'static str>,
     /// Chainlink Feed Registry address (primarily Ethereum)
     pub chainlink_feed_registry: Option<Address>,
     /// Default RPC endpoints for this chain
@@ -31,6 +33,7 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
     susds: Some(address!("a3931d71877C0E7a3148CB7Eb4463524FEc27fbD")),
     uniswap_v2_subgraph_id: Some("A3Np3RQbaBA6oKJgiwDJeo5T3zrYfGHPWFYayMwtNDum"),
     uniswap_v3_subgraph_id: Some("5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV"),
+    velodrome_subgraph_id: None,
     chainlink_feed_registry: Some(address!("47Fb2585D2C56Fe188D0E6ec628a38b74fCeeeDf")),
     default_rpc_endpoints: &[
         "https://eth-mainnet.g.alchemy.com/v2/scuUU20T7Pi3WXSfgvkrZp1DpdoY1dW5",
@@ -48,10 +51,11 @@ pub const ARBITRUM_CONFIG: ChainConfig = ChainConfig {
     susds: None,
     uniswap_v2_subgraph_id: None, // V2 is not prominent on Arbitrum
     uniswap_v3_subgraph_id: Some("FQ6JYszEKApsBpAmiHesRsd9Ygc6mzmpNRANeVQFYoVX"),
+    velodrome_subgraph_id: None,
     chainlink_feed_registry: Some(address!("47Fb2585D2C56Fe188D0E6ec628a38b74fCeeeDf")), // Arbitrum has a registry
     default_rpc_endpoints: &[
-        "https://arb-mainnet.g.alchemy.com/v2/your-key",
-        "https://arbitrum.drpc.live",
+        "https://arb-mainnet.g.alchemy.com/v2/scuUU20T7Pi3WXSfgvkrZp1DpdoY1dW5",
+        "https://arbitrum.drpc.live/arbitrum/Ag6ugRad9kCbiihkxUOZOMd99pjKwlwR765ZIlZWwHzR",
     ],
 };
 
@@ -63,11 +67,12 @@ pub const OPTIMISM_CONFIG: ChainConfig = ChainConfig {
     usds: None,
     susds: None,
     uniswap_v2_subgraph_id: None,
-    uniswap_v3_subgraph_id: Some("EgnS9YE1avupkvCNj9fHnJxppfEmNNywYJtghqiu2pd9"),
+    uniswap_v3_subgraph_id: Some("Cghf4LfVqPiFw6fp6Y5X5Ubc8UpmUhSfJL82zwiBFLaj"),
+    velodrome_subgraph_id: Some("BsBDqDf6rJJyxKACZrCHAa8Gaf384cmL2hxfLaDuB8XM"),
     chainlink_feed_registry: None,
     default_rpc_endpoints: &[
-        "https://opt-mainnet.g.alchemy.com/v2/your-key",
-        "https://optimism.drpc.live",
+        "https://opt-mainnet.g.alchemy.com/v2/scuUU20T7Pi3WXSfgvkrZp1DpdoY1dW5",
+        "https://optimism.drpc.live/optimism/Ag6ugRad9kCbiihkxUOZOMd99pjKwlwR765ZIlZWwHzR",
         "https://mainnet.optimism.io",
     ],
 };
@@ -81,10 +86,11 @@ pub const BASE_CONFIG: ChainConfig = ChainConfig {
     susds: None,
     uniswap_v2_subgraph_id: None,
     uniswap_v3_subgraph_id: Some("FUbEPQw1oMghy39fwWBFY5fE6MXPXZQtjncQy2cXdrNS"),
+    velodrome_subgraph_id: None,
     chainlink_feed_registry: None,
     default_rpc_endpoints: &[
-        "https://base-mainnet.g.alchemy.com/v2/your-key",
-        "https://base.drpc.live",
+        "https://base-mainnet.g.alchemy.com/v2/scuUU20T7Pi3WXSfgvkrZp1DpdoY1dW5",
+        "https://base.drpc.live/base/Ag6ugRad9kCbiihkxUOZOMd99pjKwlwR765ZIlZWwHzR",
     ],
 };
 
@@ -97,10 +103,11 @@ pub const POLYGON_CONFIG: ChainConfig = ChainConfig {
     susds: None,
     uniswap_v2_subgraph_id: Some("763927..."), // Placeholder
     uniswap_v3_subgraph_id: Some("3hCPRGf4z88VC5rsBKU5AA9FBBq5nF3jbKJG7VZCbhjm"),
+    velodrome_subgraph_id: None,
     chainlink_feed_registry: None,
     default_rpc_endpoints: &[
-        "https://polygon-mainnet.g.alchemy.com/v2/your-key",
-        "https://polygon.drpc.live",
+        "https://polygon-mainnet.g.alchemy.com/v2/scuUU20T7Pi3WXSfgvkrZp1DpdoY1dW5",
+        "https://polygon.drpc.live/polygon/Ag6ugRad9kCbiihkxUOZOMd99pjKwlwR765ZIlZWwHzR",
     ],
 };
 
@@ -129,8 +136,6 @@ pub const WETH_ADDRESS: Address = ETHEREUM_CONFIG.weth;
 pub const USDC_ADDRESS: Address = ETHEREUM_CONFIG.usdc;
 pub const USDS_ADDRESS: Address = ETHEREUM_CONFIG.usds.unwrap();
 pub const SUSDS_ADDRESS: Address = ETHEREUM_CONFIG.susds.unwrap();
-pub const CHAINLINK_FEED_REGISTRY: Address = ETHEREUM_CONFIG.chainlink_feed_registry.unwrap();
-pub const CHAINLINK_USD_QUOTE: Address = address!("0000000000000000000000000000000000000348");
 pub const DEFAULT_RPC_ENDPOINTS: &[&str] = ETHEREUM_CONFIG.default_rpc_endpoints;
 pub const UNISWAP_V2_SUBGRAPH_URL: &str = "https://gateway.thegraph.com/api/1002e50af6d7c36e73dd4025908b89b7/subgraphs/id/A3Np3RQbaBA6oKJgiwDJeo5T3zrYfGHPWFYayMwtNDum";
 pub const UNISWAP_V3_SUBGRAPH_URL: &str = "https://gateway.thegraph.com/api/1002e50af6d7c36e73dd4025908b89b7/subgraphs/id/5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV";
