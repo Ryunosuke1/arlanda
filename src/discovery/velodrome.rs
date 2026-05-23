@@ -29,32 +29,29 @@ struct GraphQLQuery {
 
 #[derive(Deserialize)]
 struct SubgraphResponse {
-    data: SubgraphData,
+    data: Option<SubgraphData>,
+    errors: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Deserialize)]
 struct SubgraphData {
-    pairs: Vec<SubgraphPair>,
+    pools: Vec<SubgraphPool>,
 }
 
 #[derive(Deserialize)]
-struct SubgraphPair {
+struct SubgraphPool {
     id: String,
     token0: SubgraphToken,
     token1: SubgraphToken,
-    stable: bool,
-    #[serde(rename = "reserve0")]
-    _reserve0: String,
-    #[serde(rename = "reserve1")]
-    _reserve1: String,
-    #[serde(rename = "isSlipstream")]
-    is_slipstream: Option<bool>,
+    #[serde(rename = "feeTier")]
+    fee_tier: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct SubgraphToken {
     id: String,
-    decimals: String,
+    #[serde(default)]
+    decimals: Option<String>,
 }
 
 impl PoolDiscovery for VelodromeDiscovery {
@@ -67,14 +64,11 @@ impl PoolDiscovery for VelodromeDiscovery {
 
         loop {
             let query = format!(r#"{{
-                pairs(first: {}, skip: {}, orderBy: reserveUSD, orderDirection: desc, where: {{ reserveUSD_gt: 100000 }}) {{
+                pools(first: {}, skip: {}, orderBy: totalValueLockedUSD, orderDirection: desc, where: {{ totalValueLockedUSD_gt: 100000 }}) {{
                     id
                     token0 {{ id decimals }}
                     token1 {{ id decimals }}
-                    stable
-                    reserve0
-                    reserve1
-                    isSlipstream
+                    feeTier
                 }}
             }}"#, limit, skip);
 
@@ -90,59 +84,48 @@ impl PoolDiscovery for VelodromeDiscovery {
                 .await
                 .map_err(|e| ArlandaError::RpcError(format!("Failed to parse Subgraph response: {}", e)))?;
 
-            let len = data.data.pairs.len();
+            if let Some(errors) = &data.errors {
+                if !errors.is_empty() {
+                    return Err(ArlandaError::RpcError(format!("Subgraph returned errors: {:?}", errors)));
+                }
+            }
 
-            for pair in data.data.pairs {
-                let id = pair.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid pool address from subgraph".to_string()))?;
-                let token0 = pair.token0.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token0 address from subgraph".to_string()))?;
-                let token1 = pair.token1.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid token1 address from subgraph".to_string()))?;
-                let token0_decimals = pair.token0.decimals.parse::<u8>().unwrap_or(18);
-                let token1_decimals = pair.token1.decimals.parse::<u8>().unwrap_or(18);
-                
-                // Velodrome uses 1 bps (0.01%) for most pairs
-                let fee_bps = 1u32;
+            let subgraph_data = data.data.ok_or_else(|| ArlandaError::RpcError("No data in Subgraph response".to_string()))?;
+            let len = subgraph_data.pools.len();
 
-                // Note: Reserves and other state will be updated later by PoolEnumerator::refresh_pools
+            for pool in subgraph_data.pools {
+                let id = pool.id.parse::<Address>()
+                    .map_err(|_| ArlandaError::Internal("Invalid pool address from subgraph".to_string()))?;
+                let token0 = pool.token0.id.parse::<Address>()
+                    .map_err(|_| ArlandaError::Internal("Invalid token0 address from subgraph".to_string()))?;
+                let token1 = pool.token1.id.parse::<Address>()
+                    .map_err(|_| ArlandaError::Internal("Invalid token1 address from subgraph".to_string()))?;
                 
-                // Determine which pool type to create based on pair characteristics
-                let pool = if pair.is_slipstream.unwrap_or(false) {
-                    AnyPool::VelodromeSlipstream(VelodromeSlipstreamPool::new(
-                        chain,
-                        id,
-                        token0,
-                        token1,
-                        token0_decimals,
-                        token1_decimals,
-                        U256::ZERO,
-                        0u128,
-                        0i32,
-                        fee_bps,
-                    ))
-                } else if pair.stable {
-                    AnyPool::VelodromeV2Stable(VelodromeV2StablePool::new(
-                        chain,
-                        id,
-                        token0,
-                        token1,
-                        token0_decimals,
-                        token1_decimals,
-                        U256::ZERO,
-                        U256::ZERO,
-                        fee_bps,
-                    ))
-                } else {
-                    AnyPool::VelodromeV2Volatile(VelodromeV2VolatilePool::new(
-                        chain,
-                        id,
-                        token0,
-                        token1,
-                        token0_decimals,
-                        token1_decimals,
-                        U256::ZERO,
-                        U256::ZERO,
-                        fee_bps,
-                    ))
-                };
+                let token0_decimals = pool.token0.decimals
+                    .and_then(|d| d.parse::<u8>().ok())
+                    .unwrap_or(18);
+                let token1_decimals = pool.token1.decimals
+                    .and_then(|d| d.parse::<u8>().ok())
+                    .unwrap_or(18);
+                
+                // Extract fee from feeTier (e.g., "500" => 500 bps = 5%)
+                let fee_bps = pool.fee_tier
+                    .and_then(|f| f.parse::<u32>().ok())
+                    .unwrap_or(1u32);
+
+                // Velodrome pools are either Stable (concentrated) or Volatile (constant product)
+                // For now, treat all as Volatile V2 pools (they handle both)
+                let pool = AnyPool::VelodromeV2Volatile(VelodromeV2VolatilePool::new(
+                    chain,
+                    id,
+                    token0,
+                    token1,
+                    token0_decimals,
+                    token1_decimals,
+                    U256::ZERO,
+                    U256::ZERO,
+                    fee_bps,
+                ));
                 
                 pools.push(pool);
             }
