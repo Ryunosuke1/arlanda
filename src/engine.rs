@@ -82,10 +82,11 @@ impl<P: Provider + Clone + 'static> Engine<P> {
     /// Orchestrates the end-to-end flow to find the best trade route.
     ///
     /// This is the primary method for bot developers.
-    pub async fn find_best_route(
+    pub async fn find_best_route<C: Provider>(
         &self,
         _chain: Chain,
         profit_token: Address,
+        chainlink_provider: &C,
     ) -> Result<RouteReport, ArlandaError> {
         let provider = &self.enumerator.provider;
         let mut pools: Vec<AnyPool> = vec![];
@@ -195,11 +196,16 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         let min_profit = config.min_profit_token_value;
         
         // Use Chainlink Feed Registry (mainnet) for dynamic base/quote resolution.
-        let chainlink_registry = Solver::get_default_chainlink_feed_registry();
+        let chainlink_registry = Solver::get_default_chainlink_feed_registry(_chain);
         tracing::info!("using chainlink feed registry: {:?}", chainlink_registry);
 
         let initial_log_prices_opt = match solver
-            .fetch_initial_log_prices_with_fallback(provider, chainlink_registry, profit_token)
+            .fetch_initial_log_prices_with_fallback(
+                provider,
+                chainlink_provider,
+                chainlink_registry,
+                profit_token,
+            )
             .await
         {
             Ok(v) => Some(v),

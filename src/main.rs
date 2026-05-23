@@ -1,5 +1,5 @@
-use arlanda::{Chain, Engine, UniswapV2Discovery, UniswapV3Discovery, constants, TradeInstruction, ArlandaError};
-use arlanda::discovery::AnyDiscovery;
+use arlanda::{ArlandaError, Chain, CurveDiscovery, Engine, TradeInstruction, UniswapV2Discovery, UniswapV3Discovery, constants};
+use arlanda::discovery::{AnyDiscovery, velodrome::VelodromeDiscovery};
 use arlanda::solver::{Solver, SolverConfig};
 use arlanda::pool::DexType;
 use arlanda::pools::UniswapV2Pool;
@@ -329,6 +329,14 @@ async fn main() {
         alloy::providers::ProviderBuilder::new().connect_client(client)
     };
 
+    let chainlink_provider = if let Ok(rpc_url) = std::env::var("CHAINLINK_RPC_URL") {
+        let url = Url::parse(&rpc_url).expect("invalid CHAINLINK_RPC_URL");
+        alloy::providers::ProviderBuilder::new()
+            .connect_http(url)
+    } else {
+        provider.clone()
+    };
+
     // Clone provider before moving it into Engine — we need it for eth_call later.
     let provider_for_tx = provider.clone();
 
@@ -344,6 +352,12 @@ async fn main() {
             .unwrap_or_else(|| constants::UNISWAP_V3_SUBGRAPH_URL.to_string())
     });
     
+    let velodrome_subgraph_url = std::env::var("VELODROME_SUBGRAPH_URL").unwrap_or_else(|_| {
+        config.velodrome_subgraph_id
+            .map(|id| constants::build_subgraph_url(id, "REDACTED"))
+            .unwrap_or_default()
+    });
+    
     let weth_address = config.weth;
     
     let profit_token: Address = std::env::var("PROFIT_TOKEN")
@@ -354,8 +368,12 @@ async fn main() {
     let mut engine = Engine::new(provider);
     engine.add_discovery(AnyDiscovery::UniswapV2(UniswapV2Discovery::new(&subgraph_url)));
     engine.add_discovery(AnyDiscovery::UniswapV3(UniswapV3Discovery::new(&v3_subgraph_url)));
+    
+    if !velodrome_subgraph_url.is_empty() {
+        engine.add_discovery(AnyDiscovery::Velodrome(VelodromeDiscovery::new(&velodrome_subgraph_url)));
+    }
 
-    match engine.find_best_route(chain, profit_token).await {
+    match engine.find_best_route(chain, profit_token, &chainlink_provider).await {
         Ok(report) => {
             println!("Engine route found. cycles={} estimated_profit={}", report.instructions.len(), report.estimated_net_profit);
             for (i, cycle) in report.instructions.iter().enumerate() {

@@ -12,6 +12,7 @@ pub mod identity;
 pub mod curve;
 pub mod aave;
 pub mod sky;
+pub mod velodrome;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveryConfig {
@@ -40,6 +41,7 @@ pub enum AnyDiscovery {
     Curve(curve::CurveDiscovery),
     Aave(aave::AaveDiscovery),
     Sky(sky::SkyDiscovery),
+    Velodrome(velodrome::VelodromeDiscovery),
 }
 
 impl AnyDiscovery {
@@ -55,6 +57,7 @@ impl AnyDiscovery {
             Self::Curve(d) => d.discover(provider, chain).await,
             Self::Aave(d) => d.discover(provider, chain).await,
             Self::Sky(d) => d.discover(provider, chain).await,
+            Self::Velodrome(d) => d.discover(provider, chain).await,
         }?;
 
         if let Some(allowed) = &config.allowed_tokens {
