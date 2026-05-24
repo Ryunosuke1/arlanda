@@ -238,7 +238,7 @@ impl Solver {
                 },
                 token0_idx: self.token_to_idx[&meta.tokens[0]] as u32,
                 token1_idx: self.token_to_idx[&meta.tokens[1]] as u32,
-                fee_bps: meta.fee_ppm,
+                fee_ppm: meta.fee_ppm,
                 reserve0: match p {
                     crate::pool::AnyPool::UniswapV3(v3) => v3.liquidity as f32,
                     _ => crate::pool::u256_to_f64(r0) as f32,
