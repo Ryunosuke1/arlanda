@@ -25,13 +25,13 @@ pub struct UniswapV3Pool {
     pub sqrt_price_x96: U256,
     pub liquidity: u128,
     pub tick: i32,
-    pub fee_bps: u32,
+    pub fee_ppm: u32,
     pub stale: bool,
 }
 
 impl UniswapV3Pool {
-    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, sqrt_price_x96: U256, liquidity: u128, tick: i32, fee_bps: u32) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_bps, stale: false }
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, sqrt_price_x96: U256, liquidity: u128, tick: i32, fee_ppm: u32) -> Self {
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_ppm, stale: false }
     }
 
     pub async fn refresh_many<P: Provider + Clone + 'static>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
@@ -102,7 +102,7 @@ impl Pool for UniswapV3Pool {
             return Ok(QuoteResponse { amount_out: U256::ZERO, fee: U256::ZERO, price_impact_bps: 0 });
         }
         let amount_in_f = crate::pool::u256_to_f64(amount_in);
-        let fee_factor = 1.0 - (self.fee_bps as f64 / 1000000.0);
+        let fee_factor = 1.0 - (self.fee_ppm as f64 / 1000000.0);
         let amount_in_after_fee = amount_in_f * fee_factor;
 
         let amount_out_f = if token_in == self.tokens[0] {
@@ -129,7 +129,7 @@ impl Pool for UniswapV3Pool {
     }
 
     fn metadata(&self) -> PoolMetadata {
-        PoolMetadata { id: self.id, dex_type: DexType::UniswapV3, tokens: [self.tokens[0], self.tokens[1]], token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_ppm: self.fee_bps }
+        PoolMetadata { id: self.id, dex_type: DexType::UniswapV3, tokens: [self.tokens[0], self.tokens[1]], token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_ppm: self.fee_ppm }
     }
 
     fn pool_type(&self) -> PoolType { PoolType::AMM }
