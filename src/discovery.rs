@@ -12,7 +12,8 @@ pub mod identity;
 pub mod curve;
 pub mod aave;
 pub mod sky;
-pub mod velodrome;
+pub mod velodrome_slipstream;
+pub mod velodrome_v2;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveryConfig {
@@ -41,7 +42,7 @@ pub enum AnyDiscovery {
     Curve(curve::CurveDiscovery),
     Aave(aave::AaveDiscovery),
     Sky(sky::SkyDiscovery),
-    Velodrome(velodrome::VelodromeDiscovery),
+    Velodrome(velodrome_v2::VelodromeDiscovery),
 }
 
 impl AnyDiscovery {

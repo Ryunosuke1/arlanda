@@ -42,7 +42,7 @@ pub struct PoolMetadata {
     pub tokens: [Address; 2],
     pub token0_decimals: u8,
     pub token1_decimals: u8,
-    pub fee_bps: u32,
+    pub fee_ppm: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

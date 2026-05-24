@@ -236,7 +236,7 @@ impl Pool for SkyPool {
             tokens: [self.tokens[0], self.tokens[1]],
             token0_decimals: self.token0_decimals,
             token1_decimals: self.token1_decimals,
-            fee_bps: self.fee_bps,
+            fee_ppm: 0,
         }
     }
 
