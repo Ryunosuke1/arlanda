@@ -1,5 +1,5 @@
 use arlanda::{ArlandaError, Chain, CurveDiscovery, Engine, TradeInstruction, UniswapV2Discovery, UniswapV3Discovery, constants};
-use arlanda::discovery::{AnyDiscovery, velodrome::VelodromeDiscovery};
+use arlanda::discovery::{AnyDiscovery, velodrome_v2::VelodromeDiscovery};
 use arlanda::solver::{Solver, SolverConfig};
 use arlanda::pool::DexType;
 use arlanda::pools::UniswapV2Pool;

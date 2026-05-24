@@ -95,7 +95,7 @@ impl Pool for IdentityPool {
         Ok(QuoteResponse { amount_out: amount_in, fee: U256::ZERO, price_impact_bps: 0 })
     }
     fn supports_pair(&self, token_in: Address, token_out: Address) -> bool { (token_in == self.tokens[0] && token_out == self.tokens[1]) || (token_in == self.tokens[1] && token_out == self.tokens[0]) }
-    fn metadata(&self) -> PoolMetadata { PoolMetadata { id: self.id, dex_type: DexType::Identity, tokens: [self.tokens[0], self.tokens[1]], token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_bps: 0 } }
+    fn metadata(&self) -> PoolMetadata { PoolMetadata { id: self.id, dex_type: DexType::Identity, tokens: [self.tokens[0], self.tokens[1]], token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_ppm: 0 } }
     fn pool_type(&self) -> PoolType { PoolType::Identity }
     fn is_stale(&self) -> bool { self.stale }
     fn reserves(&self) -> (U256, U256) { (self.balance0, self.balance1) }

@@ -90,7 +90,7 @@ impl Pool for VelodromeV1VolatilePool {
     }
 
     fn supports_pair(&self, token_in: Address, token_out: Address) -> bool { (token_in == self.tokens[0] && token_out == self.tokens[1]) || (token_in == self.tokens[1] && token_out == self.tokens[0]) }
-    fn metadata(&self) -> PoolMetadata { PoolMetadata { id: self.id, dex_type: DexType::VelodromeV1Volatile, tokens: [self.tokens[0], self.tokens[1]], token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_bps: self.fee_bps } }
+    fn metadata(&self) -> PoolMetadata { PoolMetadata { id: self.id, dex_type: DexType::VelodromeV1Volatile, tokens: [self.tokens[0], self.tokens[1]], token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_ppm: self.fee_bps * 100 } }
     fn pool_type(&self) -> PoolType { PoolType::AMM }
     fn is_stale(&self) -> bool { self.stale }
     fn reserves(&self) -> (U256, U256) { (self.reserve0, self.reserve1) }

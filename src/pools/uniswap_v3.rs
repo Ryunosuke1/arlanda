@@ -129,7 +129,7 @@ impl Pool for UniswapV3Pool {
     }
 
     fn metadata(&self) -> PoolMetadata {
-        PoolMetadata { id: self.id, dex_type: DexType::UniswapV3, tokens: [self.tokens[0], self.tokens[1]], token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_bps: self.fee_bps }
+        PoolMetadata { id: self.id, dex_type: DexType::UniswapV3, tokens: [self.tokens[0], self.tokens[1]], token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_ppm: self.fee_bps }
     }
 
     fn pool_type(&self) -> PoolType { PoolType::AMM }
