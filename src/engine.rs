@@ -355,7 +355,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                         sp: Some(format!("{}", v3.sqrt_price_x96)),
                         liq: Some(format!("{}", v3.liquidity)),
                         tick: Some(format!("{}", v3.tick)),
-                        fee: Some(v3.fee_bps),
+                        fee: Some(v3.fee_ppm),
                     },
                     _ => PoolDump {
                         dex: "?", id: hex(meta.id),
@@ -384,7 +384,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             let meta = p.metadata();
             let fee = match meta.dex_type {
                 DexType::UniswapV3 => {
-                    if let AnyPool::UniswapV3(v3) = p { v3.fee_bps } else { 0 }
+                    if let AnyPool::UniswapV3(v3) = p { v3.fee_ppm } else { 0 }
                 }
                 _ => 0,
             };
