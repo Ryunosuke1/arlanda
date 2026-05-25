@@ -86,7 +86,7 @@ impl PoolDiscovery for AaveDiscovery {
                     let token0_decimals = reserve1.decimals as u8;
                     let token1_decimals = reserve2.decimals as u8;
 
-                    let fee_bps = 25; // Aave variable 0.25% fee
+                    let fee_ppm = 2500; // 2500 ppm = 0.25% fee
 
                     pools.push(AnyPool::Aave(AavePool::new(
                         chain,
@@ -97,7 +97,7 @@ impl PoolDiscovery for AaveDiscovery {
                         token1_decimals,
                         U256::ZERO,
                         U256::ZERO,
-                        fee_bps,
+                        fee_ppm,
                     )));
                 }
             }

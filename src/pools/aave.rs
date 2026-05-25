@@ -34,13 +34,13 @@ pub struct AavePool {
     pub token1_decimals: u8,
     pub reserve0: U256,
     pub reserve1: U256,
-    pub fee_bps: u32,
+    pub fee_ppm: u32,
     pub stale: bool,
 }
 
 impl AavePool {
-    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, fee_bps: u32) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, fee_bps, stale: false }
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, fee_ppm: u32) -> Self {
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, fee_ppm, stale: false }
     }
 
     pub async fn refresh_many<P: Provider>(_provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
@@ -81,7 +81,7 @@ impl AavePool {
         } else {
             (U256::from(reserve1.liquidityIndex), U256::from(reserve0.liquidityIndex))
         };
-        let fee = (amount_in * U256::from(self.fee_bps)) / U256::from(10000);
+        let fee = (amount_in * U256::from(self.fee_ppm)) / U256::from(1_000_000);
         let amount_after_fee = amount_in - fee;
         let numerator = amount_after_fee * r_out;
         let denominator = r_in + amount_after_fee;
@@ -98,7 +98,7 @@ impl Pool for AavePool {
         }
 
         // Simplified quote: fee deducted from amount in
-        let fee = (amount_in * U256::from(self.fee_bps)) / U256::from(10000);
+        let fee = (amount_in * U256::from(self.fee_ppm)) / U256::from(1_000_000);
         let amount_after_fee = amount_in - fee;
 
         // Basic AMM formula: x * y = k
@@ -139,7 +139,7 @@ impl Pool for AavePool {
             tokens: [self.tokens[0], self.tokens[1]],
             token0_decimals: self.token0_decimals,
             token1_decimals: self.token1_decimals,
-            fee_ppm: self.fee_bps * 100,
+            fee_ppm: self.fee_ppm,
         }
     }
 
@@ -163,7 +163,7 @@ impl Pool for AavePool {
         let target = (p0 / p1) * 10.0f64.powi(self.token1_decimals as i32 - self.token0_decimals as i32);
         if !target.is_finite() || target <= 0.0 { return (0.0, 0.0); }
         let current = r1 / r0;
-        let gamma = 1.0 - (self.fee_bps as f64 / 10000.0);
+        let gamma = 1.0 - (self.fee_ppm as f64 / 1_000_000.0);
         if target < gamma * current {
             let next_r0 = (gamma * r0 * r1 / target).sqrt();
             let d0 = (next_r0 - r0) / gamma;
@@ -191,7 +191,7 @@ mod tests {
             Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
             U256::from(1000) * U256::from(10u128.pow(18)),
             U256::from(1000) * U256::from(10u128.pow(18)),
-            25 // 25 bps fee
+            2500 // 2500 ppm = 0.25% fee
         );
 
         let amount_in = U256::from(10u128.pow(18));
