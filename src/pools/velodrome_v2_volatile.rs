@@ -127,6 +127,23 @@ mod tests {
     use crate::engine::Chain;
 
     #[test]
+    fn test_velodrome_v2_volatile_fee_ppm() {
+        use alloy::primitives::Address;
+        let pool = VelodromeV2VolatilePool {
+            id: Address::ZERO,
+            chain: crate::engine::Chain::Ethereum,
+            tokens: [Address::ZERO, Address::ZERO],
+            token0_decimals: 18,
+            token1_decimals: 18,
+            fee_ppm: 3000,
+            reserve0: U256::ZERO,
+            reserve1: U256::ZERO,
+            stale: false,
+        };
+        assert_eq!(pool.metadata().fee_ppm, 3000, "VelodromeV2Volatile with 30bps fee should report 3000 ppm");
+    }
+
+    #[test]
     fn test_velodrome_v2_volatile_quote() {
         let t0 = Address::repeat_byte(1);
         let t1 = Address::repeat_byte(2);

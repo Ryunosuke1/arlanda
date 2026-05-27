@@ -178,6 +178,22 @@ mod tests {
     }
 
     #[test]
+    fn test_uniswap_v2_fee_ppm() {
+        use alloy::primitives::Address;
+        let pool = UniswapV2Pool {
+            id: Address::ZERO,
+            tokens: [Address::ZERO, Address::ZERO],
+            reserve0: U256::from(1_000_000u64),
+            reserve1: U256::from(1_000_000u64),
+            token0_decimals: 18,
+            token1_decimals: 18,
+            chain: crate::engine::Chain::Ethereum,
+            stale: false,
+        };
+        assert_eq!(pool.metadata().fee_ppm, 3000, "UniswapV2 fee should be 3000 ppm (0.3%)");
+    }
+
+    #[test]
     fn test_uniswap_v2_shitcoin() {
         let t0 = crate::constants::WETH_ADDRESS;
         let t1 = address!("6982508145454ce325ddbe47a25d4ec3d2311933"); // PEPE
