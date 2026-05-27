@@ -26,13 +26,13 @@ pub struct VelodromeSlipstreamPool {
     pub sqrt_price_x96: U256,
     pub liquidity: u128,
     pub tick: i32,
-    pub fee_bps: u32,
+    pub fee_ppm: u32,
     pub stale: bool,
 }
 
 impl VelodromeSlipstreamPool {
-    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, sqrt_price_x96: U256, liquidity: u128, tick: i32, fee_bps: u32) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_bps, stale: false }
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, sqrt_price_x96: U256, liquidity: u128, tick: i32, fee_ppm: u32) -> Self {
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_ppm, stale: false }
     }
 
     pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
@@ -43,7 +43,7 @@ impl VelodromeSlipstreamPool {
         self.sqrt_price_x96 = U256::from(slot0.sqrtPriceX96);
         self.tick = slot0.tick.as_i32();
         self.liquidity = liq;
-        self.fee_bps = fee.to::<u32>();
+        self.fee_ppm = fee.to::<u32>();
         self.stale = false;
         Ok(())
     }
@@ -67,7 +67,7 @@ impl VelodromeSlipstreamPool {
                 pool.sqrt_price_x96 = U256::from(slot0_results[i].sqrtPriceX96);
                 pool.tick = slot0_results[i].tick.as_i32();
                 pool.liquidity = liq_results[i];
-                pool.fee_bps = fee_results[i].to::<u32>();
+                pool.fee_ppm = fee_results[i].to::<u32>();
                 pool.stale = false;
             }
         }
@@ -93,7 +93,7 @@ impl Pool for VelodromeSlipstreamPool {
         let liq = self.liquidity as f64;
         if liq <= 0.0 || sqrt_p <= 0.0 { return Ok(QuoteResponse { amount_out: U256::ZERO, fee: U256::ZERO, price_impact_bps: 0 }); }
         let amount_in_f = crate::pool::u256_to_f64(amount_in);
-        let fee_factor = 1.0 - (self.fee_bps as f64 / 1000000.0);
+        let fee_factor = 1.0 - (self.fee_ppm as f64 / 1000000.0);
         let amount_in_after_fee = amount_in_f * fee_factor;
         let amount_out_f = if token_in == self.tokens[0] {
             let p = sqrt_p * sqrt_p;
@@ -108,7 +108,7 @@ impl Pool for VelodromeSlipstreamPool {
         Ok(QuoteResponse { amount_out, fee: U256::ZERO, price_impact_bps: 0 })
     }
     fn supports_pair(&self, token_in: Address, token_out: Address) -> bool { (token_in == self.tokens[0] && token_out == self.tokens[1]) || (token_in == self.tokens[1] && token_out == self.tokens[0]) }
-    fn metadata(&self) -> PoolMetadata { PoolMetadata { id: self.id, dex_type: DexType::VelodromeSlipstream, tokens: [self.tokens[0], self.tokens[1]], token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_ppm: self.fee_bps } }
+    fn metadata(&self) -> PoolMetadata { PoolMetadata { id: self.id, dex_type: DexType::VelodromeSlipstream, tokens: [self.tokens[0], self.tokens[1]], token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_ppm: self.fee_ppm } }
     fn pool_type(&self) -> PoolType { PoolType::AMM }
     fn is_stale(&self) -> bool { self.stale }
     fn reserves(&self) -> (U256, U256) {
@@ -126,6 +126,14 @@ impl Pool for VelodromeSlipstreamPool {
         let current_sqrt_p = crate::pool::u256_to_f64(self.sqrt_price_x96) / (2.0f64.powi(96));
         let liq = self.liquidity as f64;
         if liq == 0.0 || current_sqrt_p == 0.0 { return (0.0, 0.0); }
+
+        // Dead zone: no trade if price difference smaller than fee
+        let gamma = (1_000_000 - self.fee_ppm) as f64 / 1_000_000.0;
+        let current_price = current_sqrt_p * current_sqrt_p;
+        if target_price > gamma * current_price && target_price < current_price / gamma {
+            return (0.0, 0.0);
+        }
+
         let target_sqrt_p = target_price.sqrt();
         let delta_x = liq * (1.0 / target_sqrt_p - 1.0 / current_sqrt_p);
         let delta_y = liq * (target_sqrt_p - current_sqrt_p);
@@ -136,13 +144,53 @@ impl Pool for VelodromeSlipstreamPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::Chain;
+    use alloy::primitives::{Address, U256};
+
+    fn make_slipstream_pool(fee_ppm: u32, sqrt_price_x96: U256, liquidity: u128) -> VelodromeSlipstreamPool {
+        VelodromeSlipstreamPool {
+            id: Address::ZERO,
+            tokens: [Address::ZERO, Address::ZERO],
+            sqrt_price_x96,
+            liquidity,
+            tick: 0,
+            fee_ppm,
+            token0_decimals: 18,
+            token1_decimals: 18,
+            chain: crate::engine::Chain::Ethereum,
+            stale: false,
+        }
+    }
+
+    #[test]
+    fn test_compute_delta_dead_zone_below_fee() {
+        // 500 ppm fee (0.05%), current price ≈ 1.0
+        // sqrt_price_x96 for price=1.0: sqrt(1.0) * 2^96
+        let sqrt_p = (2.0f64.powi(96)) as u128;
+        let pool = make_slipstream_pool(500, U256::from(sqrt_p), 1_000_000_000_000_000_000u128);
+        // Perturb by 0.04% — inside fee band → expect (0.0, 0.0)
+        let p0 = 1.0004_f64;
+        let p1 = 1.0_f64;
+        let (dx, dy) = pool.compute_delta(p0, p1);
+        assert_eq!((dx, dy), (0.0, 0.0), "sub-fee perturbation should return zero delta");
+    }
+
+    #[test]
+    fn test_compute_delta_dead_zone_above_fee() {
+        let sqrt_p = (2.0f64.powi(96)) as u128;
+        let pool = make_slipstream_pool(500, U256::from(sqrt_p), 1_000_000_000_000_000_000u128);
+        // Perturb by 0.06% — outside fee band → expect non-zero delta
+        let p0 = 1.0006_f64;
+        let p1 = 1.0_f64;
+        let (dx, dy) = pool.compute_delta(p0, p1);
+        assert!(dx.abs() > 0.0 || dy.abs() > 0.0, "super-fee perturbation should return non-zero delta");
+    }
+
     #[test]
     fn test_velodrome_slipstream_quote() {
         let t0 = Address::repeat_byte(1);
         let t1 = Address::repeat_byte(2);
         let sqrt_p_96 = U256::from(1) << 96;
-        let pool = VelodromeSlipstreamPool::new(Chain::Optimism, Address::ZERO, t0, t1, 18, 18, sqrt_p_96, 1000 * 10u128.pow(18), 0, 3000);
+        let pool = VelodromeSlipstreamPool::new(crate::engine::Chain::Optimism, Address::ZERO, t0, t1, 18, 18, sqrt_p_96, 1000 * 10u128.pow(18), 0, 3000);
         let amount_in = U256::from(10u128.pow(18));
         let res = pool.quote_swap(t0, t1, amount_in).unwrap();
         assert!(res.amount_out > U256::ZERO);
