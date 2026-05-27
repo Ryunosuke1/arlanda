@@ -21,7 +21,7 @@ pub struct SkyPool {
     pub token1_decimals: u8,
     pub reserve0: U256,
     pub reserve1: U256,
-    pub fee_bps: u32,
+    pub fee_ppm: u32,
     pub stale: bool,
     /// Rate for variable-rate pairs (e.g., sUSDS/USDS)
     /// Represented as RAY (1 RAY = 1e27)
@@ -31,8 +31,8 @@ pub struct SkyPool {
 const RAY: u128 = 1_000_000_000_000_000_000_000_000_000u128;
 
 impl SkyPool {
-    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, fee_bps: u32) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, fee_bps, stale: false, rate: None }
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, fee_ppm: u32) -> Self {
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, fee_ppm, stale: false, rate: None }
     }
 
     /// Create a 1:1 USDS/USDC pair
@@ -42,7 +42,7 @@ impl SkyPool {
             token1_decimals,
             reserve0: U256::MAX,
             reserve1: U256::MAX,
-            fee_bps: 0,
+            fee_ppm: 0,
             stale: false,
             rate: None,
         }
@@ -58,7 +58,7 @@ impl SkyPool {
             token1_decimals: usds_decimals,
             reserve0: U256::MAX,
             reserve1: U256::MAX,
-            fee_bps: 0,
+            fee_ppm: 0,
             stale: false,
             rate: Some(rate),
         }
@@ -138,6 +138,36 @@ impl SkyPool {
     }
 }
 
+impl SkyPool {
+    pub async fn eth_call_quote<P: Provider>(&self, provider: &P, token_in: Address, _token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
+        let fee = U256::ZERO;
+        if let Some(_) = self.rate {
+            let sky = ISky::new(self.tokens[0], provider);
+            let resp = sky.convertToAssets(amount_in).call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+            let amount_out = if token_in == self.tokens[0] {
+                resp
+            } else {
+                (amount_in * U256::from(1_000_000_000_000_000_000_000_000_000u128)) / self.rate.unwrap_or(U256::from(1_000_000_000_000_000_000_000_000_000u128))
+            };
+            return Ok(QuoteResponse { amount_out, fee, price_impact_bps: 0 });
+        }
+        let amount_out = if token_in == self.tokens[0] {
+            if self.token0_decimals >= self.token1_decimals {
+                amount_in / U256::from(10u128.pow((self.token0_decimals - self.token1_decimals) as u32))
+            } else {
+                amount_in * U256::from(10u128.pow((self.token1_decimals - self.token0_decimals) as u32))
+            }
+        } else {
+            if self.token1_decimals >= self.token0_decimals {
+                amount_in / U256::from(10u128.pow((self.token1_decimals - self.token0_decimals) as u32))
+            } else {
+                amount_in * U256::from(10u128.pow((self.token0_decimals - self.token1_decimals) as u32))
+            }
+        };
+        Ok(QuoteResponse { amount_out, fee, price_impact_bps: 0 })
+    }
+}
+
 impl Pool for SkyPool {
     fn tokens(&self) -> &[Address] { &self.tokens }
     fn quote_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
@@ -206,7 +236,7 @@ impl Pool for SkyPool {
             tokens: [self.tokens[0], self.tokens[1]],
             token0_decimals: self.token0_decimals,
             token1_decimals: self.token1_decimals,
-            fee_bps: self.fee_bps,
+            fee_ppm: self.fee_ppm,
         }
     }
 

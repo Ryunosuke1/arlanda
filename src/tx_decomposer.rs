@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
 use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
@@ -103,15 +103,7 @@ pub fn split_instruction(
     Ok(legs)
 }
 
-/// Simulate the given instructions using `eth_call` semantics.
-///
-/// Implementation strategy:
-/// - If a matching `Pool` object is supplied (same `pool_id`), call its
-///   `quote_swap` implementation to deterministically compute the expected
-///   `amount_out` (no on-chain submission required).
-/// - If no local pool object exists, this function currently returns an error
-///   entry for that instruction. Future work can try to ABI-encode a view
-///   call and use `provider.call`.
+/// Simulate the given instructions using local `quote_swap`.
 pub async fn simulate_calls<P: Provider>(
     _provider: &P,
     instructions: &[TradeInstruction],
@@ -120,7 +112,6 @@ pub async fn simulate_calls<P: Provider>(
     let mut results = Vec::with_capacity(instructions.len());
 
     for instr in instructions {
-        // find pool by id
         let mut maybe_pool: Option<&AnyPool> = None;
         for p in pools {
             let meta = p.metadata();
@@ -304,6 +295,58 @@ pub fn simulate_cycle_amount(
     Ok((current_in, simulated_legs))
 }
 
+/// Simulate a cycle by propagating `initial_amount_in` through each leg using
+/// on-chain `eth_call` via `AnyPool::eth_call_quote`. Debug-build only.
+pub async fn simulate_cycle_amount_onchain<P: Provider>(
+    initial_amount_in: U256,
+    cycle: &[TradeInstruction],
+    pools: &[AnyPool],
+    provider: &P,
+) -> Result<(U256, Vec<TradeInstruction>), ArlandaError> {
+    let mut current_in = initial_amount_in;
+    let mut simulated_legs = Vec::with_capacity(cycle.len());
+
+    for leg in cycle {
+        let mut maybe_pool: Option<&AnyPool> = None;
+        for p in pools {
+            if p.metadata().id == leg.pool_id {
+                maybe_pool = Some(p);
+                break;
+            }
+        }
+        let pool = match maybe_pool {
+            Some(p) => p,
+            None => return Err(ArlandaError::Internal("pool missing for onchain cycle simulation".to_string())),
+        };
+
+        let q = pool
+            .eth_call_quote(provider, leg.token_in, leg.token_out, current_in)
+            .await
+            .map_err(|e| {
+                ArlandaError::RpcError(format!(
+                    "pool eth_call failed: pool={:?} token_in={:?} token_out={:?} amount_in={} error={}",
+                    leg.pool_id,
+                    leg.token_in,
+                    leg.token_out,
+                    current_in,
+                    e
+                ))
+            })?;
+
+        simulated_legs.push(TradeInstruction {
+            pool_id: leg.pool_id,
+            token_in: leg.token_in,
+            token_out: leg.token_out,
+            amount_in: current_in,
+            amount_out: q.amount_out,
+        });
+
+        current_in = q.amount_out;
+        if current_in.is_zero() { break; }
+    }
+    Ok((current_in, simulated_legs))
+}
+
 /// Attempt to reconstruct a single instruction as a non-negative combination of cycles.
 /// Greedy algorithm: probe each cycle efficiency and allocate input from the instruction
 /// starting with most efficient cycles until target amount_out is met or input exhausted.
@@ -389,200 +432,255 @@ fn project_onto_nonneg_simplex_inplace(v: &mut [f64], s: f64, u: &mut [f64]) {
     for x in v.iter_mut() { *x = (*x - theta).max(0.0); }
 }
 
-/// Build a token adjacency map from the full pool list for route bridging.
-fn build_pool_adjacency(pools: &[AnyPool]) -> HashMap<Address, Vec<(Address, Address)>> {
-    let mut adj: HashMap<Address, Vec<(Address, Address)>> = HashMap::new();
-    for pool in pools {
-        let meta = pool.metadata();
-        adj.entry(meta.tokens[0]).or_default().push((meta.id, meta.tokens[1]));
-        adj.entry(meta.tokens[1]).or_default().push((meta.id, meta.tokens[0]));
-    }
-    adj
-}
-
-/// BFS on the full pool graph to find a bridging path from `from_token` to `to_token`.
-/// Returns `None` if no path exists within `max_hops`.
-fn find_bridge_path(
-    from_token: Address,
-    to_token: Address,
-    pool_adj: &HashMap<Address, Vec<(Address, Address)>>,
-    max_hops: usize,
-    avoid_pools: &HashSet<Address>,
-) -> Option<Vec<(Address, Address, Address)>> {
-    if from_token == to_token {
-        return Some(vec![]);
-    }
-
-    let mut queue = VecDeque::new();
-    let mut visited = HashSet::new();
-    let mut came_from: HashMap<Address, (Address, Address, Address)> = HashMap::new();
-
-    queue.push_back(from_token);
-    visited.insert(from_token);
-
-    while let Some(current) = queue.pop_front() {
-        if let Some(neighbors) = pool_adj.get(&current) {
-            for &(pool_id, next) in neighbors {
-                if !visited.contains(&next) {
-                    visited.insert(next);
-                    came_from.insert(next, (current, pool_id, next));
-                    if next == to_token {
-                        // reconstruct path
-                        let mut path = Vec::new();
-                        let mut t = next;
-                        while t != from_token {
-                            if let Some(&(prev, pid, nt)) = came_from.get(&t) {
-                                if !avoid_pools.contains(&pid) {
-                                    path.push((prev, pid, nt));
-                                }
-                            }
-                            t = came_from.get(&t).map(|&(p, _, _)| p)?;
-                        }
-                        path.reverse();
-                        return Some(path);
-                    }
-                    if came_from.len() < max_hops {
-                        queue.push_back(next);
-                    }
-                }
-            }
+/// Recursive DFS helper to find a simple cycle starting at `current` and ending at `profit_token`.
+fn find_cycle_dfs(
+    current: Address,
+    profit_token: Address,
+    residual_flow: &HashMap<(Address, Address, Address), f64>,
+    token_decimals: &HashMap<Address, u8>,
+    visited: &mut HashSet<Address>,
+    path: &mut Vec<(Address, Address, Address)>,
+) -> bool {
+    let get_dust_threshold = |token: Address| -> f64 {
+        if let Some(&dec) = token_decimals.get(&token) {
+            10.0f64.powi(dec as i32 - 6).max(1.0)
+        } else {
+            1000.0 // fallback
         }
+    };
+
+    // Find outgoing active edges
+    let mut outgoing: Vec<(&(Address, Address, Address), &f64)> = residual_flow
+        .iter()
+        .filter(|&(&(_pid, tin, _tout), &f)| tin == current && f > get_dust_threshold(tin))
+        .collect();
+
+    // Sort by flow descending, then by pool_id and token_out to ensure determinism
+    outgoing.sort_by(|a, b| {
+        b.1.partial_cmp(a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.0.cmp(&b.0.0))
+            .then_with(|| a.0.2.cmp(&b.0.2))
+    });
+
+    for (&edge, _) in outgoing {
+        let (_pid, _tin, tout) = edge;
+        if tout == profit_token {
+            // We successfully closed the cycle!
+            path.push(edge);
+            return true;
+        }
+
+        if visited.contains(&tout) {
+            // Avoid internal loops that do not contain profit_token.
+            continue;
+        }
+
+        visited.insert(tout);
+        path.push(edge);
+        if find_cycle_dfs(tout, profit_token, residual_flow, token_decimals, visited, path) {
+            return true;
+        }
+        // Backtrack
+        path.pop();
+        visited.remove(&tout);
     }
-    None
+
+    false
 }
 
 /// Decompose a set of trade instructions into atomic cycles using the peeling method.
-///
-/// When a path dead-ends (no follow-on instruction), this version bridges through
-/// the full pool graph to find a return path, allowing disconnected instructions
-/// to form complete cycles.
 pub fn decompose_flow(
     instructions: &[TradeInstruction],
+    profit_token: Address,
 ) -> Vec<Vec<TradeInstruction>> {
-    decompose_flow_inner(instructions, None)
+    decompose_flow_inner(instructions, None, profit_token)
 }
 
 /// Like `decompose_flow` but uses the full pool graph to bridge disconnected paths.
 pub fn decompose_flow_with_pools(
     instructions: &[TradeInstruction],
     pools: &[AnyPool],
+    profit_token: Address,
 ) -> Vec<Vec<TradeInstruction>> {
-    decompose_flow_inner(instructions, Some(pools))
+    decompose_flow_inner(instructions, Some(pools), profit_token)
 }
 
 fn decompose_flow_inner(
     instructions: &[TradeInstruction],
     pools: Option<&[AnyPool]>,
+    profit_token: Address,
 ) -> Vec<Vec<TradeInstruction>> {
-    let pool_adj = pools.map(build_pool_adjacency);
+    // 1. Build token decimals map from pools
+    let mut token_decimals = HashMap::new();
+    if let Some(p_list) = pools {
+        for p in p_list {
+            let meta = p.metadata();
+            token_decimals.insert(meta.tokens[0], meta.token0_decimals);
+            token_decimals.insert(meta.tokens[1], meta.token1_decimals);
+        }
+    }
 
-    let mut residual_flow: HashMap<(Address, Address, Address), f64> = HashMap::new();
+    let get_dust_threshold = |token: Address| -> f64 {
+        if let Some(&dec) = token_decimals.get(&token) {
+            10.0f64.powi(dec as i32 - 6).max(1.0)
+        } else {
+            1000.0 // fallback
+        }
+    };
+
+    // 2. Aggregate total amount_in and amount_out by key (pool_id, token_in, token_out)
+    // to correctly compute the swap rate.
+    let mut total_in: HashMap<(Address, Address, Address), f64> = HashMap::new();
+    let mut total_out: HashMap<(Address, Address, Address), f64> = HashMap::new();
     for i in instructions {
         let key = (i.pool_id, i.token_in, i.token_out);
-        *residual_flow.entry(key).or_default() += crate::pool::u256_to_f64(i.amount_in);
+        *total_in.entry(key).or_default() += crate::pool::u256_to_f64(i.amount_in);
+        *total_out.entry(key).or_default() += crate::pool::u256_to_f64(i.amount_out);
     }
+
+    let mut residual_flow = total_in.clone();
 
     let mut decomposed_cycles = Vec::new();
-    let dust_threshold = 1000.0;
+    let start_time = std::time::Instant::now();
+    let mut cycles_extracted = 0usize;
 
-    loop {
-        let start_edge = residual_flow.iter().find(|&(_, &f)| f > dust_threshold);
-        let (&(p_init, t_in_init, t_out_init), _) = match start_edge {
-            Some(e) => e,
-            None => break,
-        };
+    tracing::debug!("decompose_flow_inner: starting with {} instructions, pools={}", instructions.len(), pools.is_some());
 
-        let mut path = vec![(p_init, t_in_init, t_out_init)];
-        let mut visited_tokens: HashMap<Address, usize> = HashMap::new();
-        visited_tokens.insert(t_in_init, 0);
+    // Safety cap to prevent timeout/infinite loops
+    let max_outer_iterations = 5000;
 
-        let mut current_token = t_out_init;
-        let mut found_cycle = None;
+    for outer_iter in 0..max_outer_iterations {
+        let mut path = Vec::new();
+        let mut visited = HashSet::new();
+        visited.insert(profit_token);
 
-        while !visited_tokens.contains_key(&current_token) {
-            visited_tokens.insert(current_token, path.len());
+        if !find_cycle_dfs(
+            profit_token,
+            profit_token,
+            &residual_flow,
+            &token_decimals,
+            &mut visited,
+            &mut path,
+        ) {
+            // No more cycles starting/ending at profit_token can be traced.
+            break;
+        }
 
-            let next_edge = residual_flow.iter().find(|&(&(_p, tin, _tout), &f)| {
-                tin == current_token && f > dust_threshold
-            });
-
-            if let Some((&(p, tin, tout), _)) = next_edge {
-                path.push((p, tin, tout));
-                current_token = tout;
-            } else if let Some(ref adj) = pool_adj {
-                // Dead end — try to bridge through the full pool graph
-                let avoid_pools: HashSet<Address> = path.iter().map(|&(pid, _, _)| pid).collect();
-                let bridge = find_bridge_path(current_token, t_in_init, adj, 4, &avoid_pools);
-                if let Some(bridge_path) = bridge {
-                    for &(bt, bpid, btout) in &bridge_path {
-                        path.push((bpid, bt, btout));
-                    }
-                    found_cycle = Some(path.clone());
-                    break;
-                }
-                // Try bridging back to any earlier visited token
-                let mut bridged = false;
-                for (&tok, &idx) in &visited_tokens {
-                    if tok == current_token { continue; }
-                    if let Some(bridge_path) = find_bridge_path(current_token, tok, adj, 4, &avoid_pools) {
-                        for &(bt, bpid, btout) in &bridge_path {
-                            path.push((bpid, bt, btout));
-                        }
-                        found_cycle = Some(path[idx..].to_vec());
-                        bridged = true;
-                        break;
-                    }
-                }
-                if bridged { break; }
-
-                for edge in &path {
-                    residual_flow.insert(*edge, 0.0);
-                }
-                break;
+        // We found a cycle path!
+        // Compute path scaling factors (X_j) starting with X_0 = 1.0.
+        let mut x_factors = Vec::with_capacity(path.len());
+        let mut current_x = 1.0f64;
+        x_factors.push(current_x);
+        
+        for i in 0..path.len() - 1 {
+            let edge = path[i];
+            let rate = if pools.is_some() {
+                total_out.get(&edge).copied().unwrap_or(0.0)
+                    / total_in.get(&edge).copied().unwrap_or(1.0).max(1e-18)
             } else {
-                for edge in &path {
-                    residual_flow.insert(*edge, 0.0);
-                }
-                break;
-            }
+                1.0
+            };
+            current_x *= rate;
+            x_factors.push(current_x);
+        }
 
-            if let Some(&start_idx) = visited_tokens.get(&current_token) {
-                found_cycle = Some(path[start_idx..].to_vec());
-                break;
+        // Calculate starting bottleneck capacity in profit_token units.
+        let mut bottleneck_profit_token = f64::INFINITY;
+        for (i, &edge) in path.iter().enumerate() {
+            if let Some(&flow) = residual_flow.get(&edge) {
+                let limit = flow / x_factors[i].max(1e-18);
+                bottleneck_profit_token = bottleneck_profit_token.min(limit);
             }
         }
 
-        if let Some(cycle_edges) = found_cycle {
-            let mut bottleneck = f64::INFINITY;
-            for edge in &cycle_edges {
-                bottleneck = bottleneck.min(*residual_flow.get(edge).unwrap_or(&f64::INFINITY));
+        let profit_token_dust = get_dust_threshold(profit_token);
+        if bottleneck_profit_token <= profit_token_dust || !bottleneck_profit_token.is_finite() {
+            // Safety fallback: prune the path edges to 0 to prevent infinite loops.
+            for edge in &path {
+                residual_flow.insert(*edge, 0.0);
             }
+            continue;
+        }
 
-            if bottleneck > dust_threshold && bottleneck.is_finite() {
-                let mut cycle_instructions = Vec::with_capacity(cycle_edges.len());
-                for edge in &cycle_edges {
-                    let (pid, tin, tout) = *edge;
-                    if !residual_flow.contains_key(&edge) {
-                        residual_flow.insert((pid, tin, tout), 0.0);
-                    }
-                    *residual_flow.get_mut(&edge).unwrap() -= bottleneck;
-
-                    cycle_instructions.push(TradeInstruction {
-                        pool_id: pid,
-                        token_in: tin,
-                        token_out: tout,
-                        amount_in: U256::from(bottleneck as u128),
-                        amount_out: U256::ZERO,
-                    });
-                }
-                decomposed_cycles.push(cycle_instructions);
+        // Construct cycle instructions with proportional amounts.
+        let mut cycle_instructions = Vec::with_capacity(path.len());
+        for (i, &edge) in path.iter().enumerate() {
+            let (pid, tin, tout) = edge;
+            let leg_in = bottleneck_profit_token * x_factors[i];
+            let rate = if pools.is_some() {
+                total_out.get(&edge).copied().unwrap_or(0.0)
+                    / total_in.get(&edge).copied().unwrap_or(1.0).max(1e-18)
             } else {
-                for edge in &path { residual_flow.insert(*edge, 0.0); }
+                1.0
+            };
+            let leg_out = leg_in * rate;
+            cycle_instructions.push(TradeInstruction {
+                pool_id: pid,
+                token_in: tin,
+                token_out: tout,
+                amount_in: U256::from(leg_in as u128),
+                amount_out: U256::from(leg_out as u128),
+            });
+        }
+
+        // Subtract bottleneck capacity from all edges in the path proportionally
+        for (i, &edge) in path.iter().enumerate() {
+            if let Some(flow) = residual_flow.get_mut(&edge) {
+                let subtracted = bottleneck_profit_token * x_factors[i];
+                *flow -= subtracted;
+                if *flow < 0.0 {
+                    *flow = 0.0;
+                }
+            }
+        }
+
+        // Simulate if pools are provided
+        if let Some(p) = pools {
+            let initial_in_u256 = U256::from(bottleneck_profit_token as u128);
+            match simulate_cycle_amount(initial_in_u256, &cycle_instructions, p) {
+                Ok((sim_out, simulated_legs)) => {
+                    let profitable = sim_out > initial_in_u256;
+                    tracing::debug!(
+                        "[decompose] outer={} EXTRACT cycle edges={} bottleneck_profit_token={:.1} sim_out={} profitable={}",
+                        outer_iter,
+                        path.len(),
+                        bottleneck_profit_token,
+                        sim_out,
+                        profitable
+                    );
+                    decomposed_cycles.push(simulated_legs);
+                    cycles_extracted += 1;
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        "[decompose] outer={} SIM_FAILED cycle_edges={} bottleneck_profit_token={:.1} error={}",
+                        outer_iter,
+                        path.len(),
+                        bottleneck_profit_token,
+                        e
+                    );
+                }
             }
         } else {
-            for edge in &path { residual_flow.insert(*edge, 0.0); }
+            // Fallback (no pools or simulation not requested): keep the bottleneck-based cycle instructions
+            tracing::debug!(
+                "[decompose] outer={} extract_cycle edges={} bottleneck_profit_token={:.1} (no_pools/fallback)",
+                outer_iter,
+                path.len(),
+                bottleneck_profit_token
+            );
+            decomposed_cycles.push(cycle_instructions);
+            cycles_extracted += 1;
         }
     }
+
+    tracing::info!(
+        "decompose_flow_inner: extracted {} cycles in {:?}, instructions={}",
+        cycles_extracted,
+        start_time.elapsed(),
+        instructions.len()
+    );
 
     decomposed_cycles
 }
@@ -797,7 +895,7 @@ mod tests {
             },
         ];
 
-        let cycles = decompose_flow(&instr);
+        let cycles = decompose_flow(&instr, addr(1));
         assert_eq!(cycles.len(), 1);
         assert_eq!(cycles[0].len(), 2);
         assert_eq!(cycles[0][0].amount_in, U256::from(1000000));
@@ -816,11 +914,54 @@ mod tests {
             TradeInstruction { pool_id: addr(105), token_in: addr(4), token_out: addr(1), amount_in: U256::from(5000), amount_out: U256::ZERO },
         ];
 
-        let cycles = decompose_flow(&instr);
+        let cycles = decompose_flow(&instr, addr(1));
         assert_eq!(cycles.len(), 2);
 
         let total_legs: usize = cycles.iter().map(|c| c.len()).sum();
         assert_eq!(total_legs, 5);
+    }
+
+    #[test]
+    fn test_decompose_flow_horizontal_slicing() {
+        // Let's create a branching flow starting from addr(1)
+        // Flow 1: 1 -> 2 -> 1 (capacity 10000)
+        // Flow 2: 1 -> 3 -> 1 (capacity 5000)
+        // Flow 3 (branching): 1 -> 4 -> 5 -> 1 (capacity 3000)
+        let instr = vec![
+            TradeInstruction { pool_id: addr(101), token_in: addr(1), token_out: addr(2), amount_in: U256::from(10000), amount_out: U256::ZERO },
+            TradeInstruction { pool_id: addr(102), token_in: addr(2), token_out: addr(1), amount_in: U256::from(10000), amount_out: U256::ZERO },
+            TradeInstruction { pool_id: addr(103), token_in: addr(1), token_out: addr(3), amount_in: U256::from(5000), amount_out: U256::ZERO },
+            TradeInstruction { pool_id: addr(104), token_in: addr(3), token_out: addr(1), amount_in: U256::from(5000), amount_out: U256::ZERO },
+            TradeInstruction { pool_id: addr(105), token_in: addr(1), token_out: addr(4), amount_in: U256::from(3000), amount_out: U256::ZERO },
+            TradeInstruction { pool_id: addr(106), token_in: addr(4), token_out: addr(5), amount_in: U256::from(3000), amount_out: U256::ZERO },
+            TradeInstruction { pool_id: addr(107), token_in: addr(5), token_out: addr(1), amount_in: U256::from(3000), amount_out: U256::ZERO },
+        ];
+
+        let cycles = decompose_flow(&instr, addr(1));
+        
+        // Should find exactly 3 cycles
+        assert_eq!(cycles.len(), 3);
+
+        // All cycles must start and end with addr(1)
+        for cycle in &cycles {
+            assert_eq!(cycle.first().unwrap().token_in, addr(1));
+            assert_eq!(cycle.last().unwrap().token_out, addr(1));
+        }
+
+        // The first cycle traced should be the one with the largest capacity: 1 -> 2 -> 1 (capacity 10000)
+        assert_eq!(cycles[0].len(), 2);
+        assert_eq!(cycles[0][0].pool_id, addr(101));
+        assert_eq!(cycles[0][0].amount_in, U256::from(10000));
+
+        // The second cycle: 1 -> 3 -> 1 (capacity 5000)
+        assert_eq!(cycles[1].len(), 2);
+        assert_eq!(cycles[1][0].pool_id, addr(103));
+        assert_eq!(cycles[1][0].amount_in, U256::from(5000));
+
+        // The third cycle: 1 -> 4 -> 5 -> 1 (capacity 3000)
+        assert_eq!(cycles[2].len(), 3);
+        assert_eq!(cycles[2][0].pool_id, addr(105));
+        assert_eq!(cycles[2][0].amount_in, U256::from(3000));
     }
 
     #[test]
@@ -882,5 +1023,94 @@ mod tests {
         let result = reconstruct_instruction_nnls(&instr, &[cycle1], &[p1, p2], 100).unwrap();
         assert!(!result.is_empty());
         assert!(result[0][0].amount_in > U256::ZERO);
+    }
+
+    #[test]
+    fn test_decompose_flow_mixed_decimals() {
+        use crate::pools::UniswapV2Pool;
+        use crate::engine::Chain;
+
+        let weth = addr(1);
+        let usdc = addr(2);
+        let dai = addr(3);
+
+        let ten_pow_18 = U256::from(10).pow(U256::from(18));
+        let ten_pow_17 = U256::from(10).pow(U256::from(17));
+        let ten_pow_6 = U256::from(10).pow(U256::from(6));
+
+        // Mock pools:
+        // pool 1: WETH/USDC (18 dec, 6 dec). reserve0 = 100 WETH, reserve1 = 300,000 USDC
+        let pool1 = AnyPool::UniswapV2(UniswapV2Pool::new(
+            Chain::Ethereum, addr(101), weth, usdc, 18, 6,
+            U256::from(100) * ten_pow_18, U256::from(300_000) * ten_pow_6
+        ));
+
+        // pool 2: USDC/DAI (6 dec, 18 dec). reserve0 = 300,000 USDC, reserve1 = 300,000 DAI
+        let pool2 = AnyPool::UniswapV2(UniswapV2Pool::new(
+            Chain::Ethereum, addr(102), usdc, dai, 6, 18,
+            U256::from(300_000) * ten_pow_6, U256::from(300_000) * ten_pow_18
+        ));
+
+        // pool 3: DAI/WETH (18 dec, 18 dec). reserve0 = 300,000 DAI, reserve1 = 105 WETH (slight WETH premium/profit)
+        let pool3 = AnyPool::UniswapV2(UniswapV2Pool::new(
+            Chain::Ethereum, addr(103), dai, weth, 18, 18,
+            U256::from(300_000) * ten_pow_18, U256::from(105) * ten_pow_18
+        ));
+
+        let pools = vec![pool1, pool2, pool3];
+
+        // Let's create trade instructions:
+        // WETH -> USDC (amount_in = 1 WETH)
+        // USDC -> DAI (amount_in = 2970 USDC)
+        // DAI -> WETH (amount_in = 2960 DAI)
+        let instr = vec![
+            TradeInstruction {
+                pool_id: addr(101),
+                token_in: weth,
+                token_out: usdc,
+                amount_in: ten_pow_18, // 1 WETH
+                amount_out: U256::from(2970) * ten_pow_6,
+            },
+            TradeInstruction {
+                pool_id: addr(102),
+                token_in: usdc,
+                token_out: dai,
+                amount_in: U256::from(2970) * ten_pow_6,
+                amount_out: U256::from(2960) * ten_pow_18,
+            },
+            TradeInstruction {
+                pool_id: addr(103),
+                token_in: dai,
+                token_out: weth,
+                amount_in: U256::from(2960) * ten_pow_18,
+                amount_out: U256::from(103) * ten_pow_17, // 1.03 WETH
+            },
+        ];
+
+        let cycles = decompose_flow_with_pools(&instr, &pools, weth);
+        
+        // Should find exactly 1 cycle
+        assert_eq!(cycles.len(), 1);
+        assert_eq!(cycles[0].len(), 3);
+
+        // Verify the cycle details:
+        // The first leg should be WETH -> USDC
+        assert_eq!(cycles[0][0].pool_id, addr(101));
+        assert_eq!(cycles[0][0].token_in, weth);
+        assert_eq!(cycles[0][0].token_out, usdc);
+        // amount_in of the first leg should be close to 1 WETH (since it's peeled)
+        assert!(cycles[0][0].amount_in > U256::from(9) * ten_pow_17); // > 0.9 WETH
+        
+        // Second leg should be USDC -> DAI
+        assert_eq!(cycles[0][1].pool_id, addr(102));
+        assert_eq!(cycles[0][1].token_in, usdc);
+        assert_eq!(cycles[0][1].token_out, dai);
+        // amount_in of second leg should be around 2970 USDC (which is ~2.97 * 10^9 raw units)
+        assert!(cycles[0][1].amount_in > U256::from(2900) * ten_pow_6);
+
+        // Third leg should be DAI -> WETH
+        assert_eq!(cycles[0][2].pool_id, addr(103));
+        assert_eq!(cycles[0][2].token_in, dai);
+        assert_eq!(cycles[0][2].token_out, weth);
     }
 }

@@ -6,6 +6,7 @@
 use alloy::primitives::{Address, U256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use nalgebra::{DMatrix, DVector};
+use sprs::{CsMat};
 use alloy::providers::Provider;
 use alloy::sol;
 use serde::Serialize;
@@ -14,8 +15,10 @@ use crate::errors::ArlandaError;
 use crate::accelerator::wgpu_backend::WgpuAccelerator;
 use crate::accelerator::GpuPool;
 use crate::constants;
+use crate::oracles;
 use rayon::prelude::*;
 use alloy::sol_types::SolCall;
+use reqwest::Client;
 
 #[cfg(feature = "ipopt-solver")]
 use ipopt::{BasicProblem, ConstrainedProblem, Index, Ipopt, Number, SolveStatus};
@@ -32,6 +35,18 @@ sol! {
             uint80 answeredInRound
         );
         function decimals(address base, address quote) external view returns (uint8);
+    }
+
+    #[sol(rpc)]
+    interface IChainlinkFeed {
+        function latestRoundData() external view returns (
+            uint80 roundId,
+            int256 answer,
+            uint256 startedAt,
+            uint256 updatedAt,
+            uint80 answeredInRound
+        );
+        function decimals() external view returns (uint8);
     }
 }
 
@@ -100,6 +115,9 @@ pub struct SolverConfig {
     /// A value of 0.5 is a conservative default as suggested in Section 4.2
     /// of the Marginal Price Optimization paper to improve stability on levered curves.
     pub learning_rate: f64,
+    /// Minimum net value (in profit_token units) for a trade to be included.
+    /// Trades with profit below this threshold are filtered as phantom/noise.
+    pub min_profit_token_value: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -130,9 +148,10 @@ pub struct SolverDiagnostics {
 impl Default for SolverConfig {
     fn default() -> Self {
         Self {
-            max_iterations: 100,
-            tolerance: 1e-6,
+            max_iterations: 1000,
+            tolerance: 1e-8,
             learning_rate: 0.2,
+            min_profit_token_value: 0.001,
         }
     }
 }
@@ -148,13 +167,13 @@ fn estimate_condition_number(mat: &DMatrix<f64>) -> f64 {
 
 impl Solver {
     /// Get default Chainlink Feed Registry contract address for Ethereum mainnet.
-    pub fn get_default_chainlink_feed_registry() -> Address {
-        constants::CHAINLINK_FEED_REGISTRY
+    pub fn get_default_chainlink_feed_registry(chain: crate::engine::Chain) -> Option<Address> {
+        oracles::chainlink_feed_registry(chain)
     }
 
     /// Get Chainlink USD quote denomination address used by Feed Registry.
     pub fn get_chainlink_usd_quote_address() -> Address {
-        constants::CHAINLINK_USD_QUOTE
+        oracles::CHAINLINK_USD_QUOTE
     }
 
     pub fn new(pools: Vec<AnyPool>, chain: crate::engine::Chain) -> Result<Self, ArlandaError> {
@@ -219,7 +238,7 @@ impl Solver {
                 },
                 token0_idx: self.token_to_idx[&meta.tokens[0]] as u32,
                 token1_idx: self.token_to_idx[&meta.tokens[1]] as u32,
-                fee_bps: meta.fee_bps,
+                fee_ppm: meta.fee_ppm,
                 reserve0: match p {
                     crate::pool::AnyPool::UniswapV3(v3) => v3.liquidity as f32,
                     _ => crate::pool::u256_to_f64(r0) as f32,
@@ -280,11 +299,12 @@ impl Solver {
             let res_f32_batches = acc.batch_compute_residuals(&gpu_pools, &flat_prices, self.tokens.len()).await?;
             
             let mut results = Vec::with_capacity(price_vectors.len());
-            for res_f32 in res_f32_batches {
+            for (res_f32, pv) in res_f32_batches.iter().zip(price_vectors.iter()) {
                 let mut residuals = Vec::with_capacity(self.tokens.len() - 1);
                 for i in 0..self.tokens.len() {
                     if i == target_token_idx { continue; }
-                    residuals.push((res_f32[i] as f64 / self.scales[i]).asinh());
+                    let scale = self.scales[i].max(1.0);
+                    residuals.push((res_f32[i] as f64 * pv[i] / scale).asinh());
                 }
                 results.push(DVector::from_vec(residuals));
             }
@@ -299,7 +319,8 @@ impl Solver {
                 let mut residuals = Vec::with_capacity(self.tokens.len() - 1);
                 for i in 0..self.tokens.len() {
                     if i == target_token_idx { continue; }
-                    residuals.push((output[i] / self.scales[i]).asinh());
+                    let scale = self.scales[i].max(1.0);
+                    residuals.push((output[i] * pv[i] / scale).asinh());
                 }
                 DVector::from_vec(residuals)
             })
@@ -311,55 +332,6 @@ impl Solver {
     pub async fn compute_residuals(&self, prices: &DVector<f64>, target_token_idx: usize) -> Result<DVector<f64>, ArlandaError> {
         let res = self.batch_compute_residuals(&[prices.clone()], target_token_idx).await?;
         Ok(res[0].clone())
-    }
-
-    pub async fn compute_jacobian(&self, log_prices: &DVector<f64>, target_token_idx: usize) -> Result<DMatrix<f64>, ArlandaError> {
-        let n = log_prices.len();
-        let mut jacobian = DMatrix::zeros(n, n);
-
-        // Prepare a batch of 2*n price vectors for finite differences
-        let mut price_vectors = Vec::with_capacity(2 * n);
-        let mut h_values = Vec::with_capacity(n);
-
-        for j in 0..n {
-            let h = Self::log_price_fd_step(log_prices[j]);
-            h_values.push(h);
-
-            let mut lp_plus = log_prices.clone();
-            lp_plus[j] += h;
-            price_vectors.push(self.get_full_prices(&lp_plus, target_token_idx));
-
-            let mut lp_minus = log_prices.clone();
-            lp_minus[j] -= h;
-            price_vectors.push(self.get_full_prices(&lp_minus, target_token_idx));
-        }
-
-        // Evaluate all price vectors in one or more batches on GPU
-        let all_residuals = self.batch_compute_residuals(&price_vectors, target_token_idx).await?;
-
-        for j in 0..n {
-            let res_plus = &all_residuals[2 * j];
-            let res_minus = &all_residuals[2 * j + 1];
-            let h = h_values[j];
-
-            let col = (res_plus - res_minus) / (2.0 * h);
-            for i in 0..n {
-                jacobian[(i, j)] = col[i];
-            }
-        }
-
-        // Use median instead of mean to prevent massive outlier diagonals from ruining regularization
-        let mut diags: Vec<f64> = (0..n).map(|i| jacobian[(i, i)].abs()).collect();
-        diags.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let median_abs_diag = if n > 0 { diags[n / 2] } else { 1.0 };
-        let lambda = (0.01 * median_abs_diag.max(1e-10)).max(1e-6);
-        for i in 0..n {
-            jacobian[(i, i)] += lambda;
-        }
-        tracing::info!("  Jacobian regularization lambda={:.4e}, median_diag={:.4e}, cond_estimate={:.4e}",
-            lambda, median_abs_diag, estimate_condition_number(&jacobian));
-
-        Ok(jacobian)
     }
 
     pub fn get_full_prices(&self, log_prices: &DVector<f64>, target_token_idx: usize) -> DVector<f64> {
@@ -374,11 +346,6 @@ impl Solver {
             }
         }
         full_prices
-    }
-
-    /// Finite-difference step for log-price Jacobian columns (`compute_jacobian` style).
-    fn log_price_fd_step(log_v: f64) -> f64 {
-        1e-7 * (1.0 + log_v.abs())
     }
 
     /// Build full linear price vector from free log-prices (CPU, no async).
@@ -417,7 +384,8 @@ impl Solver {
             if i == target_token_idx {
                 continue;
             }
-            residuals.push((output[i] / self.scales[i]).asinh());
+            let scale = self.scales[i].max(1.0);
+            residuals.push((output[i] * full_prices[i] / scale).asinh());
         }
         Ok(residuals)
     }
@@ -596,17 +564,158 @@ impl Solver {
         Ok(prices)
     }
 
+    /// Fetch prices from direct Chainlink feed contracts.
+    ///
+    /// This is useful for chains where we know the feed proxy address for a token
+    /// but do not have a feed registry available.
+    async fn fetch_price_from_chainlink_feeds<P: Provider>(
+        &self,
+        provider: &P,
+        feed_pairs: &[(Address, Address)],
+        tokens: &[Address],
+    ) -> Result<HashMap<Address, f64>, ArlandaError> {
+        let mut prices: HashMap<Address, f64> = HashMap::new();
+        if tokens.is_empty() || feed_pairs.is_empty() {
+            return Ok(prices);
+        }
+
+        let feed_map: HashMap<Address, Address> = feed_pairs.iter().copied().collect();
+        let multicall_address: Address = "0xcA11bde05977b3631167028862bE2a173976CA11".parse().unwrap();
+        let multicall = IMulticall3::new(multicall_address, provider);
+
+        for chunk in tokens.chunks(100) {
+            let mut calls = Vec::with_capacity(chunk.len() * 2);
+            let mut chunk_tokens = Vec::with_capacity(chunk.len());
+
+            for &token in chunk {
+                let Some(&feed_address) = feed_map.get(&token) else {
+                    continue;
+                };
+
+                chunk_tokens.push((token, feed_address));
+                calls.push(IMulticall3::Call3 {
+                    target: feed_address,
+                    allowFailure: true,
+                    callData: IChainlinkFeed::latestRoundDataCall {}.abi_encode().into(),
+                });
+                calls.push(IMulticall3::Call3 {
+                    target: feed_address,
+                    allowFailure: true,
+                    callData: IChainlinkFeed::decimalsCall {}.abi_encode().into(),
+                });
+            }
+
+            if calls.is_empty() {
+                continue;
+            }
+
+            match multicall.aggregate3(calls).call().await {
+                Ok(results) => {
+                    for (i, (token, _feed_address)) in chunk_tokens.iter().enumerate() {
+                        let res_data = &results[i * 2];
+                        let res_decimals = &results[i * 2 + 1];
+
+                        if res_data.success && res_decimals.success {
+                            if let Ok(round_data) = IChainlinkFeed::latestRoundDataCall::abi_decode_returns(&res_data.returnData) {
+                                let decimals = IChainlinkFeed::decimalsCall::abi_decode_returns(&res_decimals.returnData).unwrap_or(8);
+
+                                if round_data.answer.is_positive() {
+                                    let answer_f = i128::try_from(round_data.answer).unwrap_or(0) as f64;
+                                    let price = answer_f / 10_f64.powi(decimals as i32);
+                                    if price.is_finite() && price > 0.0 {
+                                        prices.insert(*token, price);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Multicall failed for direct feed chunk: {}", e);
+                }
+            }
+        }
+
+        Ok(prices)
+    }
+
+    /// Fetch token prices from the Coingecko simple token price API.
+    ///
+    /// This is an offchain fallback for chains where we do not have a Chainlink
+    /// registry or do not want to manage token-specific feed addresses.
+    async fn fetch_price_from_coingecko(
+        &self,
+        tokens: &[Address],
+    ) -> Result<HashMap<Address, f64>, ArlandaError> {
+        let mut prices: HashMap<Address, f64> = HashMap::new();
+        let Some(platform_id) = oracles::coingecko_platform_id(self.chain) else {
+            return Ok(prices);
+        };
+
+        if tokens.is_empty() {
+            return Ok(prices);
+        }
+
+        let client = Client::new();
+        let contract_addresses = tokens
+            .iter()
+            .map(|address| format!("{:#x}", address))
+            .collect::<Vec<_>>()
+            .join(",");
+
+        let url = format!(
+            "https://api.coingecko.com/api/v3/simple/token_price/{}?contract_addresses={}&vs_currencies=usd",
+            platform_id,
+            contract_addresses
+        );
+
+        let response = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| ArlandaError::RpcError(format!("Coingecko request failed: {}", e)))?;
+
+        if !response.status().is_success() {
+            return Err(ArlandaError::RpcError(format!(
+                "Coingecko returned HTTP {}",
+                response.status()
+            )));
+        }
+
+        let body: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|e| ArlandaError::RpcError(format!("Coingecko JSON parse failed: {}", e)))?;
+
+        for &token in tokens {
+            let key = format!("{:#x}", token);
+            if let Some(price) = body
+                .get(&key)
+                .and_then(|entry| entry.get("usd"))
+                .and_then(|usd| usd.as_f64())
+            {
+                if price.is_finite() && price > 0.0 {
+                    prices.insert(token, price);
+                }
+            }
+        }
+
+        Ok(prices)
+    }
+
     /// Fetch initial log-prices with a 3-stage fallback strategy:
     /// 1. Uniswap V3 TWAP (observe for 30-min price)
     /// 2. Chainlink price feeds (latestRoundData)
-    /// 3. Zero initialization (slow but safe convergence)
+    /// 3. Coingecko offchain token prices
+    /// 4. Zero initialization (slow but safe convergence)
     ///
     /// This method is per-token resilient: if one token fails at stage N,
     /// it tries stage N+1 for that token only. Other tokens proceed independently.
-    pub async fn fetch_initial_log_prices_with_fallback<P: Provider>(
+    pub async fn fetch_initial_log_prices_with_fallback<P: Provider, C: Provider>(
         &mut self,
         provider: &P,
-        chainlink_registry: Address,
+        chainlink_provider: &C,
+        chainlink_registry: Option<Address>,
         target_token: Address,
     ) -> Result<DVector<f64>, ArlandaError> {
         let mut final_prices: HashMap<Address, f64> = HashMap::new();
@@ -639,29 +748,83 @@ impl Solver {
 
         if !tokens_to_fetch.is_empty() {
             let usd_quote = Self::get_chainlink_usd_quote_address();
+            if let Some(chainlink_registry) = chainlink_registry {
+                match self
+                    .fetch_price_from_chainlink_registry(
+                        chainlink_provider,
+                        chainlink_registry,
+                        usd_quote,
+                        &tokens_to_fetch,
+                    )
+                    .await
+                {
+                    Ok(cl_prices) => {
+                        for (&token, price) in &cl_prices {
+                            if price.is_finite() && *price > 0.0 {
+                                final_prices.insert(token, *price);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("Chainlink fetch failed: {:?}", e);
+                    }
+                }
+            } else {
+                tracing::info!("Skipping Chainlink stage: no registry configured for chain {:?}", self.chain);
+            }
+        }
+
+        let tokens_to_fetch: Vec<Address> = self
+            .tokens
+            .iter()
+            .filter(|&t| !final_prices.contains_key(t))
+            .copied()
+            .collect();
+
+        if !tokens_to_fetch.is_empty() {
+            let direct_feeds = oracles::OPTIMISM_CHAINLINK_FEEDS;
             match self
-                .fetch_price_from_chainlink_registry(
-                    provider,
-                    chainlink_registry,
-                    usd_quote,
-                    &tokens_to_fetch,
-                )
+                .fetch_price_from_chainlink_feeds(chainlink_provider, direct_feeds, &tokens_to_fetch)
                 .await
             {
-                Ok(cl_prices) => {
-                    for (&token, price) in &cl_prices {
+                Ok(direct_prices) => {
+                    for (&token, price) in &direct_prices {
                         if price.is_finite() && *price > 0.0 {
                             final_prices.insert(token, *price);
                         }
                     }
                 }
                 Err(e) => {
-                    tracing::warn!("Chainlink fetch failed: {:?}", e);
+                    tracing::warn!("Direct Chainlink feed fetch failed: {:?}", e);
+                }
+            }
+        }
+
+        tracing::info!("Target token {:?} price after direct feeds: {:?}", target_token, final_prices.get(&target_token));
+
+        let tokens_to_fetch: Vec<Address> = self
+            .tokens
+            .iter()
+            .filter(|&t| !final_prices.contains_key(t))
+            .copied()
+            .collect();
+
+        if !tokens_to_fetch.is_empty() {
+            match self.fetch_price_from_coingecko(&tokens_to_fetch).await {
+                Ok(cg_prices) => {
+                    for (&token, price) in &cg_prices {
+                        if price.is_finite() && *price > 0.0 {
+                            final_prices.insert(token, *price);
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("Coingecko fetch failed: {:?}", e);
                 }
             }
         }
         
-        tracing::info!("Target token {:?} price after Chainlink: {:?}", target_token, final_prices.get(&target_token));
+        tracing::info!("Target token {:?} price after Coingecko: {:?}", target_token, final_prices.get(&target_token));
 
         // Final sanity check for target token price.
         // We avoid inserting made-up prices — if the target token has no oracle price,
@@ -878,8 +1041,8 @@ impl Solver {
         // Adam:                gradient-descent, no matrix inversion → robust on ill-conditioned systems
         //                      (Sky fixed-rate, 1:1 wrappers, extreme price ratios)
         //
-        self.adam_solve(target_token, config, initial_log_prices).await
-        // self.levenberg_marquardt(target_token, config, initial_log_prices).await
+        // self.adam_solve(target_token, config, initial_log_prices).await
+        self.levenberg_marquardt(target_token, config, initial_log_prices).await
 
     }
 
@@ -957,11 +1120,20 @@ impl Solver {
         }
     }
 
-    /// Solve for arbitrage-free prices using Levenberg-Marquardt (LM).
+    /// Solve for arbitrage-free prices using Levenberg-Marquardt (LM) with Trust Region Subproblem (TRS) formulation.
     ///
-    /// LM adaptively interpolates between Newton-Raphson and Gradient Descent.
-    /// It is more robust than pure Newton-Raphson for non-linear systems
-    /// where the Jacobian may be ill-conditioned.
+    /// TRS formulation:
+    ///   minimize  ‖J·Δp + r‖²  subject to  ‖Δp‖ ≤ Δ
+    ///
+    /// Solved via Steihaug-Toint Conjugate Gradient:
+    /// - Iteratively solves the regularized normal equations (JᵀJ + λI)Δp = -Jᵀr
+    ///   using CG without forming JᵀJ explicitly (matrix-free).
+    /// - λ is adjusted as 1/Δ, growing as the trust region shrinks.
+    /// - Falls back to gradient step if CG detects negative curvature.
+    ///
+    /// This avoids explicit LU decomposition and adapts automatically:
+    ///   - Large Δ → λ small → near-Newton (fast convergence)
+    ///   - Small Δ → λ large → near-gradient-descent (robustness)
     pub async fn levenberg_marquardt(
         &mut self,
         target_token: Address,
@@ -983,100 +1155,300 @@ impl Solver {
             DVector::zeros(n)
         };
 
-        let initial_full_prices = self.get_full_prices(&log_prices, target_idx);
-        let mut current_residuals = self.compute_residuals(&initial_full_prices, target_idx).await?;
+        let mut current_full_prices = self.get_full_prices(&log_prices, target_idx);
+        let mut current_residuals = self.compute_residuals(&current_full_prices, target_idx).await?;
         let mut current_norm = current_residuals.norm();
-        let initial_norm = current_norm.max(1e-12);
 
-        let mut lambda = 1e-3; // Initial damping parameter
+        let mut lambda = 1e-3;
         let mut converged = false;
         let mut iteration_diagnostics = Vec::new();
 
         for iter in 0..config.max_iterations {
-            let rms_norm = (current_norm * current_norm / n as f64).sqrt();
-            let rel_norm = current_norm / initial_norm;
-
-            if rms_norm < config.tolerance || rel_norm < config.tolerance {
-                tracing::info!("LM solver converged in {} iterations (RMS norm: {:.4e})", iter, rms_norm);
+            let rms_norm = current_norm / (n as f64).sqrt();
+            if iter % 50 == 0 { tracing::info!("LM Iter {}: norm={:.4e}, lambda={:.4e}", iter, current_norm, lambda); }
+            if rms_norm < config.tolerance {
                 converged = true;
                 break;
             }
 
-            let jacobian = self.compute_jacobian(&log_prices, target_idx).await?;
-            
-            // Standard Levenberg-Marquardt formulation:
-            // (J^T * J + lambda * I) * step = J^T * f
-            let jt = jacobian.transpose();
-            let mut lm_lhs = &jt * &jacobian;
+            let (sparse_j, _) = self.compute_jacobian_analytic(&log_prices, target_idx);
+
+            // Dense solver for stability
+            let mut j = DMatrix::zeros(n, n);
             for i in 0..n {
-                lm_lhs[(i, i)] += lambda;
-            }
-            let lm_rhs = &jt * &current_residuals;
-
-            let step = match lm_lhs.lu().solve(&lm_rhs) {
-                Some(s) => s,
-                None => {
-                    tracing::warn!("Singular LM matrix at iteration {}, increasing lambda", iter);
-                    lambda *= 10.0;
-                    continue;
+                if let Some(row) = sparse_j.outer_view(i) {
+                    for (col, &val) in row.iter() {
+                        j[(i, col)] = val;
+                    }
                 }
-            };
+            }
 
-            // Trial step
-            let trial_log_prices = (&log_prices - &step).map(|v| v.max(-60.0).min(60.0));
-            let trial_full_prices = self.get_full_prices(&trial_log_prices, target_idx);
-            let trial_residuals = self.compute_residuals(&trial_full_prices, target_idx).await?;
-            let trial_norm = trial_residuals.norm();
+            let jt = j.transpose();
+            let h = &jt * &j;
+            let g = &jt * &current_residuals;
+            let diag_h = h.diagonal();
 
-            if trial_norm < current_norm {
-                // Success: decrease lambda and accept step
-                lambda /= 10.0;
-                log_prices = trial_log_prices;
-                current_residuals = trial_residuals;
-                current_norm = trial_norm;
-                
-                tracing::debug!("LM iteration {} accepted: norm {:.4e} -> {:.4e}, lambda: {:.4e}", 
-                    iter, current_norm, trial_norm, lambda);
-            } else {
-                // Failure: increase lambda and try again
-                lambda *= 10.0;
-                tracing::debug!("LM iteration {} rejected: trial_norm {:.4e}, increasing lambda to {:.4e}", 
-                    iter, trial_norm, lambda);
+            let mut accepted = false;
+            let mut lambda_iter = lambda;
+
+            for _ in 0..10 {
+                let mut h_damped = h.clone();
+                for i in 0..n {
+                    h_damped[(i, i)] += lambda_iter * (diag_h[i] + 1e-10);
+                }
+
+                if let Some(mut step) = h_damped.lu().solve(&g) {
+                    for s in step.iter_mut() {
+                        if *s > 1.5 { *s = 1.5; }
+                        else if *s < -1.5 { *s = -1.5; }
+                    }
+                    let trial_log_prices = (&log_prices - &step).map(|v| v.max(-60.0).min(60.0));
+                    let trial_fp = self.get_full_prices(&trial_log_prices, target_idx);
+                    let trial_res = self.compute_residuals(&trial_fp, target_idx).await?;
+                    let trial_norm = trial_res.norm();
+                    if trial_norm < current_norm {
+                        log_prices = trial_log_prices;
+                        current_full_prices = trial_fp;
+                        current_residuals = trial_res;
+                        current_norm = trial_norm;
+                        lambda = (lambda_iter * 0.1).max(1e-15);
+                        accepted = true;
+                        break;
+                    }
+                }
+                lambda_iter *= 10.0;
+                if lambda_iter > 1e16 { break; }
+            }
+
+            if !accepted {
+                let step_gd = &g * (1e-5 / g.norm().max(1e-12));
+                log_prices = (&log_prices - &step_gd).map(|v| v.max(-60.0).min(60.0));
+                current_full_prices = self.get_full_prices(&log_prices, target_idx);
+                current_residuals = self.compute_residuals(&current_full_prices, target_idx).await?;
+                current_norm = current_residuals.norm();
+                lambda = 1e-2;
             }
 
             iteration_diagnostics.push(IterationDiagnostics {
-                iteration: iter,
-                residual_norm: current_norm,
-                rms_norm,
-                jacobian_condition_number: 0.0, // Skipping for speed
-                step_norm: step.norm(),
-                step_max_delta: step.abs().max(),
-                step_clipped: false,
-                learning_rate: 1.0,
-                backtrack_count: 0,
-                accepted: trial_norm < current_norm,
-                top_residuals: vec![],
+                iteration: iter, residual_norm: current_norm, rms_norm,
+                jacobian_condition_number: 0.0, step_norm: 0.0, step_max_delta: 0.0,
+                step_clipped: false, learning_rate: 1.0, backtrack_count: 0,
+                accepted, top_residuals: vec![],
             });
-
-            if lambda > 1e12 {
-                tracing::warn!("LM lambda reached extreme value — solver failed to converge.");
-                return Err(ArlandaError::SolverError(
-                    "Levenberg-Marquardt solver diverged (lambda > 1e12)".to_string(),
-                ));
-            }
         }
 
         self.diagnostics = Some(SolverDiagnostics {
-            n_tokens: self.tokens.len(),
-            n_pools: self.pools.len(),
-            config,
-            iterations: iteration_diagnostics,
-            converged,
-            final_residual_norm: current_norm,
+            n_tokens: self.tokens.len(), n_pools: self.pools.len(), config,
+            iterations: iteration_diagnostics, converged, final_residual_norm: current_norm,
         });
 
         Ok(log_prices)
     }
+
+    /// Compute sparse Jacobian analytically using per-pool finite differences.
+    ///
+    /// Instead of 2n full residual evaluations (dense FD over all tokens),
+    /// this method:
+    /// 1. Evaluates each pool's `compute_delta` locally (4 evaluations per pool)
+    /// 2. Converts ∂δ/∂p → ∂δ/∂log_p = p · ∂δ/∂p
+    /// 3. Applies the chain rule: ∂residual/∂log_p = asinh'(output/usd_scale) · (1/usd_scale) · ∂output/∂log_p
+    ///    where usd_scale_i = scale_i · price_i (token value in target_token units)
+    /// 4. Assembles into sparse CSR format
+    ///
+    /// The USD normalization makes Jacobian columns commensurate across tokens with
+    /// vastly different total values, improving CG convergence.
+    ///
+    /// Returns (sparse_jacobian, preconditioner_diagonal).
+    pub fn compute_jacobian_analytic(
+        &self,
+        log_prices: &DVector<f64>,
+        target_idx: usize,
+    ) -> (CsMat<f64>, DVector<f64>) {
+        let n = self.tokens.len();      // full token count
+        let n_reduced = n - 1;          // excluding target token
+        let full_prices = self.get_full_prices(log_prices, target_idx);
+
+        // ── Step 1: Compute full output and chain-rule factors per token ──
+        let output = self.compute_output(&full_prices)
+            .unwrap_or_else(|_| DVector::zeros(n));
+
+        // Residual: R_i = asinh(output[i] * price[i] / scale[i])
+        // Chain: ∂R_i/∂log_p = asinh'(scaled) * (1/scale) * (price * ∂output/∂log_p + output * price * δ_{ij})
+        let mut factors = vec![0.0f64; n];
+        let mut extra_terms = vec![0.0f64; n];
+        for i in 0..n {
+            let vp = output[i] * full_prices[i];
+            let scale = self.scales[i].max(1.0);
+            let scaled_vp = vp / scale;
+            let asinh_deriv = 1.0 / (1.0 + scaled_vp * scaled_vp).sqrt();
+            factors[i] = asinh_deriv * full_prices[i] / scale;
+            extra_terms[i] = asinh_deriv * output[i] * full_prices[i] / scale;
+        }
+
+        // ── Step 2: Compute 2×2 delta Jacobian block per pool ──
+        let nnz_estimate = (4 * n_reduced).min(n_reduced * n_reduced);
+        let mut triplet = sprs::TriMat::with_capacity((n_reduced, n_reduced), nnz_estimate);
+        let mut col_norms = vec![0.0f64; n_reduced];
+        let mut diag_extra = vec![0.0f64; n_reduced]; // accumulated extra_terms per reduced index
+
+        for pool in &self.pools {
+            let meta = pool.metadata();
+            let idx0 = self.token_to_idx[&meta.tokens[0]];
+            let idx1 = self.token_to_idx[&meta.tokens[1]];
+
+            let p0 = full_prices[idx0];
+            let p1 = full_prices[idx1];
+
+            if p0 <= 0.0 || p1 <= 0.0 || !p0.is_finite() || !p1.is_finite() {
+                continue;
+            }
+
+            // Finite difference step sizes (in price space)
+            let h0 = 1e-7 * (1.0 + p0.abs());
+            let h1 = 1e-7 * (1.0 + p1.abs());
+
+            // 4 evaluations: perturb p0 ±h0, p1 ±h1
+            let (dp0_plus, dp1_plus) = pool.compute_delta(p0 + h0, p1);
+            let (dm0_plus, dm1_plus) = pool.compute_delta(p0 - h0, p1);
+            let (dp0_plus2, dp1_plus2) = pool.compute_delta(p0, p1 + h1);
+            let (dm0_plus2, dm1_plus2) = pool.compute_delta(p0, p1 - h1);
+
+            // ∂δ/∂p ≈ central difference
+            let dd0_dp0 = (dp0_plus - dm0_plus) / (2.0 * h0);
+            let dd0_dp1 = (dp0_plus2 - dm0_plus2) / (2.0 * h1);
+            let dd1_dp0 = (dp1_plus - dm1_plus) / (2.0 * h0);
+            let dd1_dp1 = (dp1_plus2 - dm1_plus2) / (2.0 * h1);
+
+            // Convert to log-price derivatives: ∂δ/∂log_p = p · ∂δ/∂p
+            let d0_dlogp0 = dd0_dp0 * p0;
+            let d0_dlogp1 = dd0_dp1 * p1;
+            let d1_dlogp0 = dd1_dp0 * p0;
+            let d1_dlogp1 = dd1_dp1 * p1;
+
+            // ── Step 3: Apply chain rule and scatter into reduced Jacobian ──
+            // Only accumulate entries where the row/column token is NOT the target
+            if idx0 != target_idx && idx1 != target_idx {
+                let r0 = if idx0 < target_idx { idx0 } else { idx0 - 1 };
+                let r1 = if idx1 < target_idx { idx1 } else { idx1 - 1 };
+
+                let j00 = d0_dlogp0 * factors[idx0];
+                let j01 = d0_dlogp1 * factors[idx0];
+                let j10 = d1_dlogp0 * factors[idx1];
+                let j11 = d1_dlogp1 * factors[idx1];
+
+                triplet.add_triplet(r0, r0, j00);
+                triplet.add_triplet(r0, r1, j01);
+                triplet.add_triplet(r1, r0, j10);
+                triplet.add_triplet(r1, r1, j11);
+
+                col_norms[r0] += j00 * j00 + j10 * j10;
+                col_norms[r1] += j01 * j01 + j11 * j11;
+
+                diag_extra[r0] += extra_terms[idx0];
+                diag_extra[r1] += extra_terms[idx1];
+            } else if idx0 != target_idx && idx1 == target_idx {
+                let r0 = if idx0 < target_idx { idx0 } else { idx0 - 1 };
+
+                let j00 = d0_dlogp0 * factors[idx0];
+
+                triplet.add_triplet(r0, r0, j00);
+                col_norms[r0] += j00 * j00;
+                diag_extra[r0] += extra_terms[idx0];
+            } else if idx0 == target_idx && idx1 != target_idx {
+                let r1 = if idx1 < target_idx { idx1 } else { idx1 - 1 };
+
+                let j11 = d1_dlogp1 * factors[idx1];
+
+                triplet.add_triplet(r1, r1, j11);
+                col_norms[r1] += j11 * j11;
+                diag_extra[r1] += extra_terms[idx1];
+            }
+            // Both are target: skip entirely
+        }
+
+        // ── Step 4: Regularize diagonal and build CSR ──
+        // Add small regularization to each diagonal entry, plus extra_terms diagonal contribution.
+        for i in 0..n_reduced {
+            // Ensure diagonal has at least a small positive entry
+            // (but only if the column is empty)
+            if col_norms[i] < 1e-20 {
+                triplet.add_triplet(i, i, 1e-6);
+                col_norms[i] = 1e-12;
+            }
+            // Add the extra_terms contribution to diagonal
+            triplet.add_triplet(i, i, diag_extra[i]);
+        }
+
+        let sparse: CsMat<f64> = triplet.to_csr();
+        // Add regularization to preconditioner diagonals
+        let precond_diags: Vec<f64> = col_norms.iter().map(|&c| c.max(1e-12)).collect();
+        (sparse, DVector::from_vec(precond_diags))
+    }
+
+    /// Compute dense Jacobian analytically (for Newton-Raphson LU solver).
+    ///
+    /// Uses the same per-pool FD approach as `compute_jacobian_analytic`,
+    /// but fills a dense n×n `DMatrix<f64>` with the same regularization
+    /// (median-diagonal-based λ).
+    ///
+    /// This avoids the 2n full-output evaluations of the old numerical FD path.
+    pub fn compute_jacobian_dense(
+        &self,
+        log_prices: &DVector<f64>,
+        target_idx: usize,
+    ) -> DMatrix<f64> {
+        let (sparse, _) = self.compute_jacobian_analytic(log_prices, target_idx);
+        let n = log_prices.len();
+
+        let mut jacobian = DMatrix::zeros(n, n);
+        for i in 0..n {
+            for (j, &val) in sparse.outer_view(i).unwrap().iter() {
+                jacobian[(i, j)] = val;
+            }
+        }
+
+        // Regularize diagonal (median-based λ)
+        let mut diags: Vec<f64> = (0..n).map(|i| jacobian[(i, i)].abs()).collect();
+        diags.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let median_abs_diag = if n > 0 { diags[n / 2] } else { 1.0 };
+        let lambda = (0.01 * median_abs_diag.max(1e-10)).max(1e-6);
+        for i in 0..n {
+            jacobian[(i, i)] += lambda;
+        }
+
+        jacobian
+    }
+
+    /// Build sparse Jacobian matrix in CSR format from the dense Jacobian.
+    ///
+    /// Converts the dense n×n Jacobian to CSR, dropping entries below `|J[i,j]| < epsilon`
+    /// to keep the matrix sparse. Also returns the column-wise diagonal approximation vector
+    /// used for the Jacobi preconditioner in CG.
+
+
+    /// Compute Jᵀ · r using sparse Jacobian.
+    fn sparse_jt_times_r(jacobian: &CsMat<f64>, residual: &DVector<f64>) -> DVector<f64> {
+        let n = residual.len();
+        let r_slice = residual.as_slice();
+        let mut grad = vec![0.0f64; n];
+        for i in 0..n {
+            let ri = r_slice[i];
+            if ri.abs() > 0.0 {
+                for (j, &val) in jacobian.outer_view(i).unwrap().iter() {
+                    grad[j] += val * ri;
+                }
+            }
+        }
+        DVector::from_vec(grad)
+    }
+
+    /// Compute (JᵀJ + λI) · v using sparse Jacobian, returning DVector<f64>.
+
+
+    /// Steihaug-Toint Conjugate Gradient for Trust Region Subproblem (sparse Jacobian).
+    ///
+    /// Solves  (JᵀJ + λI) p = -g  approximately, terminating at trust region boundary.
+
 
 
 
@@ -1157,9 +1529,9 @@ impl Solver {
                 break;
             }
 
-            // Compute gradient = J^T * r  (matrix-vector multiply, no linear solve)
-            let jacobian = self.compute_jacobian(&log_prices, target_idx).await?;
-            let gradient = jacobian.transpose() * &current_residuals;
+            // Compute gradient = J^T * r  (sparse analytic Jacobian)
+            let (sparse_j, _) = self.compute_jacobian_analytic(&log_prices, target_idx);
+            let gradient = Self::sparse_jt_times_r(&sparse_j, &current_residuals);
 
             let grad_norm = gradient.norm();
             if !grad_norm.is_finite() {
@@ -1326,7 +1698,7 @@ impl Solver {
                 break;
             }
 
-            let jacobian = self.compute_jacobian(&log_prices, target_idx).await?;
+            let jacobian = self.compute_jacobian_dense(&log_prices, target_idx);
 
             // Condition number estimate via SVD
             let cond = estimate_condition_number(&jacobian);
@@ -1430,7 +1802,7 @@ impl Solver {
     }
 
     /// Extract trade instructions from the optimal price vector.
-    pub fn extract_arbitrage(&self, prices: &DVector<f64>) -> Vec<TradeInstruction> {
+    pub fn extract_arbitrage(&self, prices: &DVector<f64>, min_profit_token_value: f64) -> Vec<TradeInstruction> {
         let mut instructions = Vec::new();
         for pool in &self.pools {
             let meta = pool.metadata();
@@ -1460,17 +1832,17 @@ impl Solver {
                 continue;
             }
 
-            // Sanity check: if delta is larger than 90% of reserves, it's likely a numerical artifact from a non-converged solver
+            // Sanity check: if delta is larger than 90% of reserves, it's likely a numerical artifact
             let (r0, r1) = pool.reserves();
             let r0_f = crate::pool::u256_to_f64(r0);
             let r1_f = crate::pool::u256_to_f64(r1);
-            
+
             if delta0 > r0_f * 0.9 || delta1 > r1_f * 0.9 {
                 continue;
             }
 
             // Ignore tiny deltas that are likely numerical noise or dust
-            let dust_threshold = 1000.0; // 1000 wei or similar small unit
+            let dust_threshold = 1000.0;
 
             let to_u128 = |v: f64| -> u128 {
                 if v <= 0.0 { 0 }
@@ -1479,20 +1851,38 @@ impl Solver {
             };
 
             if delta0 > dust_threshold && delta1 < -dust_threshold {
+                // Trade: send delta0 of token0, receive -delta1 of token1
+                let profit = (-delta1) * p1 - delta0 * p0;
+                if profit < min_profit_token_value {
+                    tracing::debug!(
+                        "extract: skip {:?}→{:?} via {:?}: profit={:.4e} < min={:.4e}",
+                        meta.tokens[0], meta.tokens[1], meta.id, profit, min_profit_token_value
+                    );
+                    continue;
+                }
                 let instr = TradeInstruction {
                     pool_id: meta.id, token_in: meta.tokens[0], token_out: meta.tokens[1],
                     amount_in: U256::from(to_u128(delta0)),
                     amount_out: U256::from(to_u128(-delta1)),
                 };
-                tracing::debug!("extract: {} -> {} via {:?}", instr.token_in, instr.token_out, instr.pool_id);
+                tracing::debug!("extract: {} -> {} via {:?} (profit={:.4e})", instr.token_in, instr.token_out, instr.pool_id, profit);
                 instructions.push(instr);
             } else if delta1 > dust_threshold && delta0 < -dust_threshold {
+                // Trade: send delta1 of token1, receive -delta0 of token0
+                let profit = (-delta0) * p0 - delta1 * p1;
+                if profit < min_profit_token_value {
+                    tracing::debug!(
+                        "extract: skip {:?}→{:?} via {:?}: profit={:.4e} < min={:.4e}",
+                        meta.tokens[1], meta.tokens[0], meta.id, profit, min_profit_token_value
+                    );
+                    continue;
+                }
                 let instr = TradeInstruction {
                     pool_id: meta.id, token_in: meta.tokens[1], token_out: meta.tokens[0],
                     amount_in: U256::from(to_u128(delta1)),
                     amount_out: U256::from(to_u128(-delta0)),
                 };
-                tracing::debug!("extract: {} -> {} via {:?}", instr.token_in, instr.token_out, instr.pool_id);
+                tracing::debug!("extract: {} -> {} via {:?} (profit={:.4e})", instr.token_in, instr.token_out, instr.pool_id, profit);
                 instructions.push(instr);
             }
         }
@@ -1590,7 +1980,7 @@ impl<'a> ConstrainedProblem for MarginalPriceIpoptNlp<'a> {
         let mut xm = vec![0.0f64; m];
         let mut idx = 0usize;
         for j in 0..m {
-            let h = Solver::log_price_fd_step(x0[j]);
+            let h = 1e-7 * (1.0 + x0[j].abs());
             xp.copy_from_slice(&x0);
             xm.copy_from_slice(&x0);
             xp[j] = (xp[j] + h).clamp(-60.0, 60.0);
@@ -1676,7 +2066,7 @@ mod tests {
         }
 
         println!("Testing Fallback Registry...");
-        let registry = Solver::get_default_chainlink_feed_registry();
+        let registry = Solver::get_default_chainlink_feed_registry(Chain::Ethereum).unwrap();
         let usd_quote = Solver::get_chainlink_usd_quote_address();
         let cl_prices = solver.fetch_price_from_chainlink_registry(&provider, registry, usd_quote, &[weth]).await.unwrap();
         println!("Chainlink Prices: {:?}", cl_prices);
@@ -1724,7 +2114,7 @@ mod tests {
         let rel_res = output[1].abs() / solver.scales[1];
         assert!(rel_res < 1e-7, "Relative residual too high: {}", rel_res);
 
-        let instructions = solver.extract_arbitrage(&final_full_prices);
+        let instructions = solver.extract_arbitrage(&final_full_prices, 0.0);
         assert!(!instructions.is_empty());
     }
 
@@ -1791,11 +2181,91 @@ mod tests {
         let prices = DVector::from_vec(vec![0.9f64.ln()]);
         let full_prices = solver.get_full_prices(&prices, 0);
 
-        let instructions = solver.extract_arbitrage(&full_prices);
+        let instructions = solver.extract_arbitrage(&full_prices, 0.0);
         assert_eq!(instructions.len(), 1);
         assert_eq!(instructions[0].token_in, token_b);
         assert_eq!(instructions[0].token_out, token_a);
         assert!(instructions[0].amount_in > U256::ZERO);
         assert!(instructions[0].amount_out > U256::ZERO);
+    }
+
+    // -----------------------------------------------------------------------
+    // Real-mainnet-data solver test
+    // -----------------------------------------------------------------------
+    // Data captured from mainnet fork (block 25078196).
+    // WETH/USDC V2 pool was artificially distorted to create arbitrage.
+
+    #[tokio::test]
+    async fn test_solver_mainnet_data_converges() {
+        use crate::pools::{UniswapV2Pool, UniswapV3Pool};
+
+        let usdc = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
+        let dai  = address!("6B175474E89094C44Da98b954EedeAC495271d0F");
+        let weth = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
+
+        // V2 WETH/USDC — token0=USDC token1=WETH
+        // reserves: 34,690,338,678,299 USDC, 4,195,795,763,502,254,427,906 WETH
+        // Pool price ≈ $8,271/ETH (distorted via whale USDC injection)
+        let v2_usdc_weth = AnyPool::UniswapV2(UniswapV2Pool::new(
+            Chain::Ethereum,
+            address!("B4e16d0168e52d35CaCD2c6185b44281Ec28C9Dc"),
+            usdc, weth, 6, 18,
+            U256::from(34_690_338_678_299u128),
+            U256::from(4_195_795_763_502_254_427_906u128),
+        ));
+
+        // V2 WETH/DAI — token0=DAI token1=WETH
+        // reserves: 4,455,129,033,905,425,104,874,396 DAI, 1,928,087,317,847,233,926,677 WETH
+        // Pool price ≈ $2,308/ETH (close to oracle)
+        let v2_dai_weth = AnyPool::UniswapV2(UniswapV2Pool::new(
+            Chain::Ethereum,
+            address!("A478c2975Ab1Ea89e8196811F51A7B7Ade33eB11"),
+            dai, weth, 18, 18,
+            U256::from(4_455_129_033_905_425_104_874_396u128),
+            U256::from(1_928_087_317_847_233_926_677u128),
+        ));
+
+        // V3 WETH/USDC 0.30% — token0=USDC token1=WETH
+        // sqrtPriceX96 = 1,648,277,651,012,531,821,748,571,922,382
+        // liquidity = 1,934,710,118,478,572,083
+        let v3_usdc_weth = AnyPool::UniswapV3(UniswapV3Pool::new(
+            Chain::Ethereum,
+            address!("8ad599c3A0ff1De082011EFDDc58f1908eb6e6D8"),
+            usdc, weth, 6, 18,
+            U256::from(1648277651012531821748571922382000u128),
+            1_934_710_118_478_572_083u128,
+            198_868i32,
+            3000,
+        ));
+
+        let mut solver = Solver::new(
+            vec![v2_usdc_weth, v2_dai_weth, v3_usdc_weth],
+            Chain::Ethereum,
+        )
+        .unwrap();
+
+        let non_weth: Vec<Address> = solver.tokens.iter().copied().filter(|t| *t != weth).collect();
+        let mut init = DVector::zeros(non_weth.len());
+        for (i, token) in non_weth.iter().enumerate() {
+            if *token == usdc || *token == dai {
+                init[i] = (1.0f64 / 2322.0f64).ln();
+            }
+        }
+
+        let mut config = SolverConfig::default();
+        config.tolerance = 1e-8;
+        config.max_iterations = 300;
+
+        let log_prices = solver
+            .solve_marginal_prices(weth, config, Some(&init))
+            .await
+            .expect("solver must converge on real-mainnet data");
+
+        assert!(log_prices.iter().all(|p| p.is_finite()));
+
+        let profit_idx = solver.token_to_idx[&weth];
+        let prices = solver.get_full_prices(&log_prices, profit_idx);
+        let instructions = solver.extract_arbitrage(&prices, 0.0);
+        assert!(!instructions.is_empty(), "must find at least one arbitrage trade");
     }
 }

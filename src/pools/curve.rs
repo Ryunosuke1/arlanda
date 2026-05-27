@@ -9,6 +9,7 @@ sol! {
     #[sol(rpc)]
     interface ICurvePool {
         function balances(uint256 i) external view returns (uint256);
+        function get_dy(int128 i, int128 j, uint256 dx) external view returns (uint256);
     }
 }
 
@@ -22,13 +23,13 @@ pub struct CurvePool {
     pub reserve0: U256,
     pub reserve1: U256,
     pub amp: u64,
-    pub fee_bps: u32,
+    pub fee_ppm: u32,
     pub stale: bool,
 }
 
 impl CurvePool {
-    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, amp: u64, fee_bps: u32) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, amp, fee_bps, stale: false }
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, amp: u64, fee_ppm: u32) -> Self {
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, amp, fee_ppm, stale: false }
     }
 
     pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
@@ -151,6 +152,15 @@ impl CurvePool {
     }
 }
 
+impl CurvePool {
+    pub async fn eth_call_quote<P: Provider>(&self, provider: &P, token_in: Address, _token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
+        let (i, j) = if token_in == self.tokens[0] { (0i128, 1i128) } else { (1i128, 0i128) };
+        let pool = ICurvePool::new(self.id, provider);
+        let amount_out = pool.get_dy(i.into(), j.into(), amount_in).call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+        Ok(QuoteResponse { amount_out, fee: U256::ZERO, price_impact_bps: 0 })
+    }
+}
+
 impl Pool for CurvePool {
     fn tokens(&self) -> &[Address] { &self.tokens }
     fn quote_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
@@ -170,7 +180,7 @@ impl Pool for CurvePool {
         let amount_in_f = crate::pool::u256_to_f64(amount_in) * 10.0f64.powi(18 - decimals_in as i32);
 
         // Apply fee
-        let fee_factor = 1.0 - (self.fee_bps as f64 / 10000.0);
+        let fee_factor = 1.0 - (self.fee_ppm as f64 / 1_000_000.0);
         let amount_in_after_fee = amount_in_f * fee_factor;
 
         // Compute output using stableswap invariant
@@ -205,8 +215,8 @@ impl Pool for CurvePool {
             tokens: [self.tokens[0], self.tokens[1]],
             token0_decimals: self.token0_decimals,
             token1_decimals: self.token1_decimals,
-            fee_bps: self.fee_bps 
-        } 
+            fee_ppm: self.fee_ppm
+        }
     }
 
     fn pool_type(&self) -> PoolType { 
@@ -299,7 +309,7 @@ mod tests {
             U256::from(1000) * U256::from(10u128.pow(18)),
             U256::from(1000) * U256::from(10u128.pow(18)),
             100, // amp
-            4 // 4 bps fee
+            400 // 400 ppm = 0.04% fee
         );
 
         let amount_in = U256::from(10u128.pow(18));
@@ -319,7 +329,7 @@ mod tests {
             U256::from(1000) * U256::from(10u128.pow(18)),
             U256::from(1000) * U256::from(10u128.pow(18)),
             100,
-            4
+            400
         );
 
         let (d0, d1) = pool.compute_delta(1.001, 1.0);
