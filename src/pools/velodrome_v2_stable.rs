@@ -24,13 +24,13 @@ pub struct VelodromeV2StablePool {
     pub token1_decimals: u8,
     pub reserve0: U256,
     pub reserve1: U256,
-    pub fee_bps: u32,
+    pub fee_ppm: u32,
     pub stale: bool,
 }
 
 impl VelodromeV2StablePool {
-    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, fee_bps: u32) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, fee_bps, stale: false }
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, fee_ppm: u32) -> Self {
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, fee_ppm, stale: false }
     }
 
     fn f(x: f64, y: f64) -> f64 {
@@ -57,7 +57,7 @@ impl VelodromeV2StablePool {
         let fee = pool.fee().call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
         self.reserve0 = U256::from(reserves.reserve0);
         self.reserve1 = U256::from(reserves.reserve1);
-        self.fee_bps = fee.to::<u32>();
+        self.fee_ppm = fee.to::<u32>() * 100;
         self.stale = false;
         Ok(())
     }
@@ -86,19 +86,19 @@ impl Pool for VelodromeV2StablePool {
         if r_in <= 0.0 || r_out <= 0.0 { return Err(ArlandaError::InsufficientLiquidity); }
         let k = Self::f(r_in, r_out);
         let amount_in_f = crate::pool::u256_to_f64(amount_in);
-        let fee_multiplier = (10000 - self.fee_bps) as f64 / 10000.0;
+        let fee_multiplier = (1_000_000 - self.fee_ppm) as f64 / 1_000_000.0;
         let amount_in_after_fee = amount_in_f * fee_multiplier;
         let next_r_in = r_in + amount_in_after_fee;
         let next_r_out = Self::solve_y(next_r_in, k);
         let amount_out_f = r_out - next_r_out;
         if amount_out_f <= 0.0 { return Ok(QuoteResponse { amount_out: U256::ZERO, fee: U256::ZERO, price_impact_bps: 0 }); }
         let amount_out = U256::from(amount_out_f as u128);
-        let fee = U256::from((amount_in_f * (self.fee_bps as f64 / 10000.0)) as u128);
+        let fee = U256::from((amount_in_f * (self.fee_ppm as f64 / 1_000_000.0)) as u128);
         Ok(QuoteResponse { amount_out, fee, price_impact_bps: 0 })
     }
 
     fn supports_pair(&self, token_in: Address, token_out: Address) -> bool { (token_in == self.tokens[0] && token_out == self.tokens[1]) || (token_in == self.tokens[1] && token_out == self.tokens[0]) }
-    fn metadata(&self) -> PoolMetadata { PoolMetadata { id: self.id, dex_type: DexType::VelodromeV2Stable, tokens: [self.tokens[0], self.tokens[1]], token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_ppm: self.fee_bps * 100 } }
+    fn metadata(&self) -> PoolMetadata { PoolMetadata { id: self.id, dex_type: DexType::VelodromeV2Stable, tokens: [self.tokens[0], self.tokens[1]], token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_ppm: self.fee_ppm } }
     fn pool_type(&self) -> PoolType { PoolType::StableSwap }
     fn is_stale(&self) -> bool { self.stale }
     fn reserves(&self) -> (U256, U256) { (self.reserve0, self.reserve1) }
@@ -110,7 +110,7 @@ impl Pool for VelodromeV2StablePool {
         let target = (p0 / p1) * 10.0f64.powi(self.token1_decimals as i32 - self.token0_decimals as i32);
         if !target.is_finite() || target <= 0.0 { return (0.0, 0.0); }
         let current_p = (3.0 * r0 * r0 * r1 + r1 * r1 * r1) / (r0 * r0 * r0 + 3.0 * r0 * r1 * r1);
-        let gamma = (10000 - self.fee_bps) as f64 / 10000.0;
+        let gamma = (1_000_000 - self.fee_ppm) as f64 / 1_000_000.0;
         let k = Self::f(r0, r1);
         if target < gamma * current_p {
             let p_goal = target / gamma;
@@ -153,7 +153,7 @@ impl VelodromeV2StablePool {
                 let pool = &mut **pool;
                 pool.reserve0 = U256::from(res_results[i].reserve0);
                 pool.reserve1 = U256::from(res_results[i].reserve1);
-                pool.fee_bps = fee_results[i].to::<u32>();
+                pool.fee_ppm = fee_results[i].to::<u32>() * 100;
                 pool.stale = false;
             }
         }
@@ -174,7 +174,7 @@ mod tests {
             Chain::Optimism, Address::ZERO, t0, t1, 18, 18,
             U256::from(1000) * U256::from(10u128.pow(18)),
             U256::from(1000) * U256::from(10u128.pow(18)),
-            2
+            200
         );
         let amount_in = U256::from(10u128.pow(18));
         let res = pool.quote_swap(t0, t1, amount_in).unwrap();

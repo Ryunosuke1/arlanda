@@ -24,13 +24,13 @@ pub struct VelodromeV2VolatilePool {
     pub token1_decimals: u8,
     pub reserve0: U256,
     pub reserve1: U256,
-    pub fee_bps: u32,
+    pub fee_ppm: u32,
     pub stale: bool,
 }
 
 impl VelodromeV2VolatilePool {
-    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, fee_bps: u32) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, fee_bps, stale: false }
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, fee_ppm: u32) -> Self {
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, fee_ppm, stale: false }
     }
 
     pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
@@ -39,7 +39,7 @@ impl VelodromeV2VolatilePool {
         let fee = pool.fee().call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
         self.reserve0 = U256::from(reserves.reserve0);
         self.reserve1 = U256::from(reserves.reserve1);
-        self.fee_bps = fee.to::<u32>();
+        self.fee_ppm = fee.to::<u32>() * 100;
         self.stale = false;
         Ok(())
     }
@@ -59,7 +59,7 @@ impl VelodromeV2VolatilePool {
                 let pool = &mut **pool;
                 pool.reserve0 = U256::from(res_results[i].reserve0);
                 pool.reserve1 = U256::from(res_results[i].reserve1);
-                pool.fee_bps = fee_results[i].to::<u32>();
+                pool.fee_ppm = fee_results[i].to::<u32>() * 100;
                 pool.stale = false;
             }
         }
@@ -84,17 +84,17 @@ impl Pool for VelodromeV2VolatilePool {
         if self.stale { return Err(ArlandaError::InvalidState("stale".into())); }
         let (r_in, r_out) = if token_in == self.tokens[0] { (self.reserve0, self.reserve1) } else { (self.reserve1, self.reserve0) };
         if r_in.is_zero() || r_out.is_zero() { return Err(ArlandaError::InsufficientLiquidity); }
-        let fee_multiplier = 10000 - self.fee_bps;
+        let fee_multiplier = 1_000_000 - self.fee_ppm;
         let amount_in_with_fee = amount_in.checked_mul(U256::from(fee_multiplier)).ok_or(ArlandaError::InsufficientLiquidity)?;
         let numerator = amount_in_with_fee.checked_mul(r_out).ok_or(ArlandaError::InsufficientLiquidity)?;
-        let denominator = r_in.checked_mul(U256::from(10000u32)).and_then(|v| v.checked_add(amount_in_with_fee)).ok_or(ArlandaError::InsufficientLiquidity)?;
+        let denominator = r_in.checked_mul(U256::from(1_000_000u32)).and_then(|v| v.checked_add(amount_in_with_fee)).ok_or(ArlandaError::InsufficientLiquidity)?;
         let amount_out = numerator / denominator;
-        let fee = amount_in.checked_mul(U256::from(self.fee_bps)).map(|v| v / U256::from(10000u32)).unwrap_or(U256::ZERO);
+        let fee = amount_in.checked_mul(U256::from(self.fee_ppm)).map(|v| v / U256::from(1_000_000u32)).unwrap_or(U256::ZERO);
         Ok(QuoteResponse { amount_out, fee, price_impact_bps: 0 })
     }
 
     fn supports_pair(&self, token_in: Address, token_out: Address) -> bool { (token_in == self.tokens[0] && token_out == self.tokens[1]) || (token_in == self.tokens[1] && token_out == self.tokens[0]) }
-    fn metadata(&self) -> PoolMetadata { PoolMetadata { id: self.id, dex_type: DexType::VelodromeV2Volatile, tokens: [self.tokens[0], self.tokens[1]], token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_ppm: self.fee_bps * 100 } }
+    fn metadata(&self) -> PoolMetadata { PoolMetadata { id: self.id, dex_type: DexType::VelodromeV2Volatile, tokens: [self.tokens[0], self.tokens[1]], token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_ppm: self.fee_ppm } }
     fn pool_type(&self) -> PoolType { PoolType::AMM }
     fn is_stale(&self) -> bool { self.stale }
     fn reserves(&self) -> (U256, U256) { (self.reserve0, self.reserve1) }
@@ -106,7 +106,7 @@ impl Pool for VelodromeV2VolatilePool {
         let target = (p0 / p1) * 10.0f64.powi(self.token1_decimals as i32 - self.token0_decimals as i32);
         if !target.is_finite() || target <= 0.0 { return (0.0, 0.0); }
         let current = r1 / r0;
-        let gamma = (10000 - self.fee_bps) as f64 / 10000.0;
+        let gamma = (1_000_000 - self.fee_ppm) as f64 / 1_000_000.0;
         if target < gamma * current {
             let next_r0 = (gamma * r0 * r1 / target).sqrt();
             let d0 = (next_r0 - r0) / gamma;
@@ -134,7 +134,7 @@ mod tests {
             Chain::Optimism, Address::ZERO, t0, t1, 18, 18,
             U256::from(1000) * U256::from(10u128.pow(18)),
             U256::from(1000) * U256::from(10u128.pow(18)),
-            2
+            200
         );
         let amount_in = U256::from(10u128.pow(18));
         let res = pool.quote_swap(t0, t1, amount_in).unwrap();
