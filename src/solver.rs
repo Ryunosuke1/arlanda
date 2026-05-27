@@ -334,55 +334,6 @@ impl Solver {
         Ok(res[0].clone())
     }
 
-    pub async fn compute_jacobian(&self, log_prices: &DVector<f64>, target_token_idx: usize) -> Result<DMatrix<f64>, ArlandaError> {
-        let n = log_prices.len();
-        let mut jacobian = DMatrix::zeros(n, n);
-
-        // Prepare a batch of 2*n price vectors for finite differences
-        let mut price_vectors = Vec::with_capacity(2 * n);
-        let mut h_values = Vec::with_capacity(n);
-
-        for j in 0..n {
-            let h = Self::log_price_fd_step(log_prices[j]);
-            h_values.push(h);
-
-            let mut lp_plus = log_prices.clone();
-            lp_plus[j] += h;
-            price_vectors.push(self.get_full_prices(&lp_plus, target_token_idx));
-
-            let mut lp_minus = log_prices.clone();
-            lp_minus[j] -= h;
-            price_vectors.push(self.get_full_prices(&lp_minus, target_token_idx));
-        }
-
-        // Evaluate all price vectors in one or more batches on GPU
-        let all_residuals = self.batch_compute_residuals(&price_vectors, target_token_idx).await?;
-
-        for j in 0..n {
-            let res_plus = &all_residuals[2 * j];
-            let res_minus = &all_residuals[2 * j + 1];
-            let h = h_values[j];
-
-            let col = (res_plus - res_minus) / (2.0 * h);
-            for i in 0..n {
-                jacobian[(i, j)] = col[i];
-            }
-        }
-
-        // Use median instead of mean to prevent massive outlier diagonals from ruining regularization
-        let mut diags: Vec<f64> = (0..n).map(|i| jacobian[(i, i)].abs()).collect();
-        diags.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        let median_abs_diag = if n > 0 { diags[n / 2] } else { 1.0 };
-        let lambda = (0.01 * median_abs_diag.max(1e-10)).max(1e-6);
-        for i in 0..n {
-            jacobian[(i, i)] += lambda;
-        }
-        tracing::info!("  Jacobian regularization lambda={:.4e}, median_diag={:.4e}, cond_estimate={:.4e}",
-            lambda, median_abs_diag, estimate_condition_number(&jacobian));
-
-        Ok(jacobian)
-    }
-
     pub fn get_full_prices(&self, log_prices: &DVector<f64>, target_token_idx: usize) -> DVector<f64> {
         let mut full_prices = DVector::zeros(self.tokens.len());
         let mut k = 0;
@@ -395,11 +346,6 @@ impl Solver {
             }
         }
         full_prices
-    }
-
-    /// Finite-difference step for log-price Jacobian columns (`compute_jacobian` style).
-    fn log_price_fd_step(log_v: f64) -> f64 {
-        1e-7 * (1.0 + log_v.abs())
     }
 
     /// Build full linear price vector from free log-prices (CPU, no async).
@@ -1443,7 +1389,7 @@ impl Solver {
     ///
     /// Uses the same per-pool FD approach as `compute_jacobian_analytic`,
     /// but fills a dense n×n `DMatrix<f64>` with the same regularization
-    /// (median-diagonal-based λ) as the original `compute_jacobian`.
+    /// (median-diagonal-based λ).
     ///
     /// This avoids the 2n full-output evaluations of the old numerical FD path.
     pub fn compute_jacobian_dense(
@@ -1461,7 +1407,7 @@ impl Solver {
             }
         }
 
-        // Regularize diagonal (same logic as original compute_jacobian)
+        // Regularize diagonal (median-based λ)
         let mut diags: Vec<f64> = (0..n).map(|i| jacobian[(i, i)].abs()).collect();
         diags.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let median_abs_diag = if n > 0 { diags[n / 2] } else { 1.0 };
@@ -2034,7 +1980,7 @@ impl<'a> ConstrainedProblem for MarginalPriceIpoptNlp<'a> {
         let mut xm = vec![0.0f64; m];
         let mut idx = 0usize;
         for j in 0..m {
-            let h = Solver::log_price_fd_step(x0[j]);
+            let h = 1e-7 * (1.0 + x0[j].abs());
             xp.copy_from_slice(&x0);
             xm.copy_from_slice(&x0);
             xp[j] = (xp[j] + h).clamp(-60.0, 60.0);
