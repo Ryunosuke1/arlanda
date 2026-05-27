@@ -21,7 +21,7 @@ pub struct SkyPool {
     pub token1_decimals: u8,
     pub reserve0: U256,
     pub reserve1: U256,
-    pub fee_bps: u32,
+    pub fee_ppm: u32,
     pub stale: bool,
     /// Rate for variable-rate pairs (e.g., sUSDS/USDS)
     /// Represented as RAY (1 RAY = 1e27)
@@ -31,8 +31,8 @@ pub struct SkyPool {
 const RAY: u128 = 1_000_000_000_000_000_000_000_000_000u128;
 
 impl SkyPool {
-    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, fee_bps: u32) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, fee_bps, stale: false, rate: None }
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, fee_ppm: u32) -> Self {
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, fee_ppm, stale: false, rate: None }
     }
 
     /// Create a 1:1 USDS/USDC pair
@@ -42,7 +42,7 @@ impl SkyPool {
             token1_decimals,
             reserve0: U256::MAX,
             reserve1: U256::MAX,
-            fee_bps: 0,
+            fee_ppm: 0,
             stale: false,
             rate: None,
         }
@@ -58,7 +58,7 @@ impl SkyPool {
             token1_decimals: usds_decimals,
             reserve0: U256::MAX,
             reserve1: U256::MAX,
-            fee_bps: 0,
+            fee_ppm: 0,
             stale: false,
             rate: Some(rate),
         }
@@ -236,7 +236,7 @@ impl Pool for SkyPool {
             tokens: [self.tokens[0], self.tokens[1]],
             token0_decimals: self.token0_decimals,
             token1_decimals: self.token1_decimals,
-            fee_ppm: self.fee_bps * 100,
+            fee_ppm: self.fee_ppm,
         }
     }
 
