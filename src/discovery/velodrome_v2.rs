@@ -45,6 +45,8 @@ struct SubgraphPool {
     token1: SubgraphToken,
     #[serde(rename = "feeTier")]
     fee_tier: Option<String>,
+    #[serde(rename = "isStable")]
+    is_stable: bool,
 }
 
 #[derive(Deserialize)]
@@ -69,6 +71,7 @@ impl PoolDiscovery for VelodromeDiscovery {
                     token0 {{ id decimals }}
                     token1 {{ id decimals }}
                     feeTier
+                    isStable
                 }}
             }}"#, limit, skip);
 
@@ -113,21 +116,36 @@ impl PoolDiscovery for VelodromeDiscovery {
                     .and_then(|f| f.parse::<u32>().ok())
                     .unwrap_or(1u32);
 
-                // Velodrome pools are either Stable (concentrated) or Volatile (constant product)
-                // For now, treat all as Volatile V2 pools (they handle both)
-                let pool = AnyPool::VelodromeV2Volatile(VelodromeV2VolatilePool::new(
-                    chain,
-                    id,
-                    token0,
-                    token1,
-                    token0_decimals,
-                    token1_decimals,
-                    U256::ZERO,
-                    U256::ZERO,
-                    fee_bps,
-                ));
-                
-                pools.push(pool);
+                let is_stable = pool.is_stable;
+                if is_stable {
+                    let pool = AnyPool::VelodromeV2Stable(VelodromeV2StablePool {
+                        id,
+                        chain,
+                        tokens: [token0, token1],
+                        token0_decimals,
+                        token1_decimals,
+                        fee_ppm: fee_bps * 100,
+                        reserve0: U256::ZERO,
+                        reserve1: U256::ZERO,
+                        stale: true,
+                    });
+
+                    pools.push(pool);
+                } else {
+                    let pool = AnyPool::VelodromeV2Volatile(VelodromeV2VolatilePool {
+                        id,
+                        chain,
+                        tokens: [token0, token1],
+                        token0_decimals,
+                        token1_decimals,
+                        fee_ppm: fee_bps * 100,
+                        reserve0: U256::ZERO,
+                        reserve1: U256::ZERO,
+                        stale: true,
+                    });
+                    
+                    pools.push(pool);
+                }
             }
 
             if len < limit || skip + limit >= 5000 {
