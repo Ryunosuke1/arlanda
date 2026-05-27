@@ -97,7 +97,7 @@ impl PoolDiscovery for CurveDiscovery {
                 let token0_decimals = pool.coins[0].decimals.parse::<u8>().unwrap_or(18);
                 let token1_decimals = pool.coins[1].decimals.parse::<u8>().unwrap_or(18);
 
-                let fee_bps = 4; // Curve typically charges 0.04% fee
+                let fee_ppm = 400; // Curve typically charges 0.04% fee (400 ppm)
 
                 // Note: Reserves will be updated later by PoolEnumerator::refresh_pools
                 pools.push(AnyPool::Curve(CurvePool::new(
@@ -110,7 +110,7 @@ impl PoolDiscovery for CurveDiscovery {
                     U256::ZERO,
                     U256::ZERO,
                     pool.amp,
-                    fee_bps,
+                    fee_ppm,
                 )));
             }
 

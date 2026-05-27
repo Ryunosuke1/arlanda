@@ -25,13 +25,13 @@ pub struct UniswapV3Pool {
     pub sqrt_price_x96: U256,
     pub liquidity: u128,
     pub tick: i32,
-    pub fee_bps: u32,
+    pub fee_ppm: u32,
     pub stale: bool,
 }
 
 impl UniswapV3Pool {
-    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, sqrt_price_x96: U256, liquidity: u128, tick: i32, fee_bps: u32) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_bps, stale: false }
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, sqrt_price_x96: U256, liquidity: u128, tick: i32, fee_ppm: u32) -> Self {
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_ppm, stale: false }
     }
 
     pub async fn refresh_many<P: Provider + Clone + 'static>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
@@ -87,6 +87,12 @@ impl UniswapV3Pool {
     }
 }
 
+impl UniswapV3Pool {
+    pub async fn eth_call_quote<P: Provider>(&self, provider: &P, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
+        self.quote_swap(token_in, token_out, amount_in)
+    }
+}
+
 impl Pool for UniswapV3Pool {
     fn tokens(&self) -> &[Address] { &self.tokens }
     fn quote_swap(&self, token_in: Address, _token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
@@ -96,20 +102,17 @@ impl Pool for UniswapV3Pool {
             return Ok(QuoteResponse { amount_out: U256::ZERO, fee: U256::ZERO, price_impact_bps: 0 });
         }
         let amount_in_f = crate::pool::u256_to_f64(amount_in);
-        let fee_factor = 1.0 - (self.fee_bps as f64 / 1000000.0);
+        let fee_factor = 1.0 - (self.fee_ppm as f64 / 1000000.0);
         let amount_in_after_fee = amount_in_f * fee_factor;
-        let p = sqrt_p * sqrt_p;
 
         let amount_out_f = if token_in == self.tokens[0] {
-            // Selling token0 for token1
-            // Stable formula: Δy = Δx * P / (1 + √P * Δx / L)
-            let denom = 1.0 + sqrt_p * amount_in_after_fee / liq;
-            if denom <= 0.0 { 0.0 } else { amount_in_after_fee * p / denom }
+            let p = sqrt_p * sqrt_p;
+            let denom = liq + sqrt_p * amount_in_after_fee;
+            if denom <= 0.0 { 0.0 } else { p * liq * amount_in_after_fee / denom }
         } else {
-            // Selling token1 for token0
-            // Stable formula: Δx = Δy / (P * (1 + Δy / (L * √P)))
-            let denom = p * (1.0 + amount_in_after_fee / (liq * sqrt_p));
-            if denom <= 0.0 { 0.0 } else { amount_in_after_fee / denom }
+            let p = sqrt_p * sqrt_p;
+            let denom = liq * p - sqrt_p * amount_in_after_fee;
+            if denom <= 0.0 { 0.0 } else { liq * amount_in_after_fee / denom }
         };
 
         let amount_out = if amount_out_f.is_finite() && amount_out_f > 0.0 {
@@ -126,22 +129,20 @@ impl Pool for UniswapV3Pool {
     }
 
     fn metadata(&self) -> PoolMetadata {
-        PoolMetadata { id: self.id, dex_type: DexType::UniswapV3, tokens: [self.tokens[0], self.tokens[1]], token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_bps: self.fee_bps }
+        PoolMetadata { id: self.id, dex_type: DexType::UniswapV3, tokens: [self.tokens[0], self.tokens[1]], token0_decimals: self.token0_decimals, token1_decimals: self.token1_decimals, fee_ppm: self.fee_ppm }
     }
 
     fn pool_type(&self) -> PoolType { PoolType::AMM }
     fn is_stale(&self) -> bool { self.stale }
     fn reserves(&self) -> (U256, U256) {
-        let sqrt_p = crate::pool::u256_to_f64(self.sqrt_price_x96) / (2.0f64.powi(96));
-        if sqrt_p == 0.0 || self.liquidity == 0 { return (U256::ZERO, U256::ZERO); }
-        
-        // Total virtual reserves for concentrated liquidity:
-        // x = L / √P, y = L * √P
-        let liq = self.liquidity as f64;
-        let x = liq / sqrt_p;
-        let y = liq * sqrt_p;
-        
-        (U256::from(x as u128), U256::from(y as u128))
+        if self.liquidity == 0 || self.sqrt_price_x96 == U256::ZERO {
+            return (U256::ZERO, U256::ZERO);
+        }
+        let liq = U256::from(self.liquidity);
+        let two_96 = U256::from(1) << 96;
+        let x = liq * two_96 / self.sqrt_price_x96;
+        let y = liq * self.sqrt_price_x96 / two_96;
+        (x, y)
     }
 
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
@@ -168,17 +169,15 @@ mod tests {
     use crate::engine::Chain;
 
     #[test]
-    fn test_uniswap_v3_quote_swap() {
+    fn test_uniswap_v3_quote_swap_token0_to_token1() {
         let t0 = crate::constants::WETH_ADDRESS;
         let t1 = crate::constants::USDC_ADDRESS;
 
-        // sqrtPriceX96 for 1:1 price is 2^96
         let sqrt_p_96 = U256::from(1) << 96;
-
         let pool = UniswapV3Pool::new(
             Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
             sqrt_p_96,
-            1000 * 10u128.pow(18), // 1000 units of liquidity
+            1000 * 10u128.pow(18),
             0,
             3000
         );
@@ -187,6 +186,56 @@ mod tests {
         let res = pool.quote_swap(t0, t1, amount_in).unwrap();
         assert!(res.amount_out > U256::ZERO);
         assert!(res.amount_out < amount_in);
+    }
+
+    #[test]
+    fn test_uniswap_v3_quote_swap_token1_to_token0() {
+        let t0 = crate::constants::WETH_ADDRESS;
+        let t1 = crate::constants::USDC_ADDRESS;
+
+        let sqrt_p_96 = U256::from(1) << 96;
+        let pool = UniswapV3Pool::new(
+            Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
+            sqrt_p_96,
+            1000 * 10u128.pow(18),
+            0,
+            3000
+        );
+
+        let amount_in = U256::from(10u128.pow(18));
+        let res = pool.quote_swap(t1, t0, amount_in).unwrap();
+        assert!(res.amount_out > U256::ZERO);
+        assert!(res.amount_out < amount_in);
+    }
+
+    #[test]
+    fn test_uniswap_v3_quote_swap_asymmetric() {
+        let t0 = crate::constants::WETH_ADDRESS;
+        let t1 = crate::constants::USDC_ADDRESS;
+
+        // sqrtPriceX96 for 2:1 price (token0 worth twice token1): √2 * 2^96 ≈ 1.414 * 2^96
+        let sqrt_p = (2.0f64).sqrt();
+        let sqrt_p_96 = U256::from((sqrt_p * (2.0f64.powi(96))) as u128);
+
+        let liq_amount = 100_000_000_000_000_000_000u128;
+        let pool = UniswapV3Pool::new(
+            Chain::Ethereum, Address::ZERO, t0, t1, 18, 18,
+            sqrt_p_96,
+            liq_amount,
+            0,
+            0
+        );
+
+        let amount_in = U256::from(10u128.pow(18));
+
+        let res_0_1 = pool.quote_swap(t0, t1, amount_in).unwrap();
+        let res_1_0 = pool.quote_swap(t1, t0, amount_in).unwrap();
+
+        // At P=2, selling token0 (worth 2 token1) should yield ~2x output
+        assert!(res_0_1.amount_out > U256::ZERO);
+        // At P=2, selling token1 (worth 0.5 token0) should yield ~0.5x output
+        assert!(res_1_0.amount_out > U256::ZERO);
+        assert!(res_1_0.amount_out < amount_in);
     }
 
     #[test]
@@ -202,7 +251,6 @@ mod tests {
             3000
         );
 
-        // Price ratio 1.1 (token0 more valuable)
         let (d0, d1) = pool.compute_delta(1.1, 1.0);
         assert!(d0 < 0.0);
         assert!(d1 > 0.0);
