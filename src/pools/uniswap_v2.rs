@@ -179,6 +179,7 @@ mod tests {
 
     #[test]
     fn test_uniswap_v2_fee_ppm() {
+        // Pins the hardcoded 30-bps → 3000-ppm constant against accidental changes.
         use alloy::primitives::Address;
         let pool = UniswapV2Pool {
             id: Address::ZERO,
