@@ -13,5 +13,5 @@ pub use errors::ArlandaError;
 pub use pool::{Pool, PoolMetadata, PoolType, DexType, QuoteResponse};
 pub use solver::{Solver, SolverConfig, TradeInstruction};
 pub use enumerator::PoolEnumerator;
-pub use engine::{Engine, Chain};
-pub use discovery::{PoolDiscovery, DiscoveryConfig, uniswap_v2::UniswapV2Discovery, uniswap_v3::UniswapV3Discovery, curve::CurveDiscovery, aave::AaveDiscovery, sky::SkyDiscovery};
+pub use engine::{Engine, Chain, BackgroundRouteFinder, CachedRoute, RouteReport};
+pub use discovery::{PoolDiscovery, DiscoveryConfig, uniswap_v2::UniswapV2Discovery, uniswap_v3::UniswapV3Discovery, uniswap_v4::UniswapV4Discovery, curve::CurveDiscovery, aave::AaveDiscovery, sky::SkyDiscovery, velodrome_v2::VelodromeDiscovery, velodrome_v2_messari::VelodromeV2MessariDiscovery, velodrome_slipstream::VelodromeSlipstreamDiscovery};

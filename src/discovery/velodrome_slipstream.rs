@@ -54,6 +54,72 @@ struct SubgraphToken {
     decimals: Option<String>,
 }
 
+const SLIPSTREAM_MAX_ATTEMPTS: u32 = 4;
+
+/// Whether a GraphQL error string looks like a transient gateway/indexer issue
+/// worth retrying, as opposed to a permanent query/schema error.
+fn is_transient_subgraph_error(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    m.contains("bad indexers")
+        || m.contains("unavailable")
+        || m.contains("too far behind")
+        || m.contains("timeout")
+}
+
+/// Fetch one page of the subgraph query, retrying transient gateway/indexer
+/// failures with exponential backoff (500ms, 1s, 2s). Permanent errors (e.g.
+/// schema mismatches) fail immediately.
+async fn fetch_page(
+    client: &reqwest::Client,
+    url: &str,
+    query: String,
+) -> Result<SubgraphData, ArlandaError> {
+    let mut attempt = 0u32;
+    loop {
+        attempt += 1;
+        let outcome: Result<SubgraphData, (ArlandaError, bool)> = async {
+            let response = client
+                .post(url)
+                .json(&GraphQLQuery { query: query.clone() })
+                .send()
+                .await
+                .map_err(|e| (ArlandaError::RpcError(format!("The Graph request failed: {}", e)), true))?;
+
+            let data: SubgraphResponse = response
+                .json()
+                .await
+                .map_err(|e| (ArlandaError::RpcError(format!("Failed to parse Subgraph response: {}", e)), true))?;
+
+            if let Some(errors) = &data.errors {
+                if !errors.is_empty() {
+                    let msg = format!("{:?}", errors);
+                    let transient = is_transient_subgraph_error(&msg);
+                    return Err((ArlandaError::RpcError(format!("Subgraph returned errors: {}", msg)), transient));
+                }
+            }
+
+            data.data.ok_or_else(|| (ArlandaError::RpcError("No data in Subgraph response".to_string()), true))
+        }
+        .await;
+
+        match outcome {
+            Ok(d) => return Ok(d),
+            Err((e, transient)) => {
+                if transient && attempt < SLIPSTREAM_MAX_ATTEMPTS {
+                    let backoff = std::time::Duration::from_millis(500u64 * (1u64 << (attempt - 1)));
+                    tracing::warn!(
+                        "Velodrome Slipstream subgraph attempt {}/{} failed (transient): {} — retrying in {:?}",
+                        attempt, SLIPSTREAM_MAX_ATTEMPTS, e, backoff
+                    );
+                    tokio::time::sleep(backoff).await;
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+}
+
 impl PoolDiscovery for VelodromeSlipstreamDiscovery {
     async fn discover<P: Provider>(&self, _provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
         let client = reqwest::Client::new();
@@ -63,8 +129,10 @@ impl PoolDiscovery for VelodromeSlipstreamDiscovery {
         let limit = 1000;
 
         loop {
+            // Velodrome Slipstream subgraphs use Uniswap V3-style schema:
+            // entity `Pool`, TVL field `totalValueLockedUSD`, fee tier in ppm via `feeTier`.
             let query = format!(r#"{{
-                pairs(first: {}, skip: {}, orderBy: reserveUSD, orderDirection: desc, where: {{ reserveUSD_gt: 1000000 }}) {{
+                pools(first: {}, skip: {}, orderBy: totalValueLockedUSD, orderDirection: desc, where: {{ totalValueLockedUSD_gt: 100000 }}) {{
                     id
                     token0 {{ id decimals }}
                     token1 {{ id decimals }}
@@ -72,25 +140,11 @@ impl PoolDiscovery for VelodromeSlipstreamDiscovery {
                 }}
             }}"#, limit, skip);
 
-            let response = client
-                .post(&self.subgraph_url)
-                .json(&GraphQLQuery { query: query.to_string() })
-                .send()
-                .await
-                .map_err(|e| ArlandaError::RpcError(format!("The Graph request failed: {}", e)))?;
-
-            let data: SubgraphResponse = response
-                .json()
-                .await
-                .map_err(|e| ArlandaError::RpcError(format!("Failed to parse Subgraph response: {}", e)))?;
-
-            if let Some(errors) = &data.errors {
-                if !errors.is_empty() {
-                    return Err(ArlandaError::RpcError(format!("Subgraph returned errors: {:?}", errors)));
-                }
-            }
-
-            let subgraph_data = data.data.ok_or_else(|| ArlandaError::RpcError("No data in Subgraph response".to_string()))?;
+            // The Graph gateway intermittently returns "bad indexers /
+            // database unavailable / too far behind" for this subgraph; the
+            // gateway routes across indexers, so a retry usually lands on a
+            // healthy one. Retry transient failures with backoff.
+            let subgraph_data = fetch_page(&client, &self.subgraph_url, query).await?;
             let len = subgraph_data.pools.len();
 
             for pool in subgraph_data.pools {
