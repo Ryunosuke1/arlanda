@@ -16,8 +16,13 @@ pub struct ChainConfig {
     pub uniswap_v2_subgraph_id: Option<&'static str>,
     /// Subgraph ID for Uniswap V3 (Decentralized Gateway)
     pub uniswap_v3_subgraph_id: Option<&'static str>,
-    /// Subgraph ID for Velodrome (Decentralized Gateway)
+    /// Subgraph ID for Uniswap V4 (Decentralized Gateway)
+    pub uniswap_v4_subgraph_id: Option<&'static str>,
+    /// Subgraph ID for Velodrome Slipstream / CL (V3-style schema, Decentralized Gateway)
     pub velodrome_subgraph_id: Option<&'static str>,
+    /// Subgraph ID for Velodrome V2 Solidly stable/volatile pools.
+    /// Uses the Messari-standardized schema (`liquidityPools` + `_stable`).
+    pub velodrome_v2_subgraph_id: Option<&'static str>,
     /// Chainlink Feed Registry address (primarily Ethereum)
     pub chainlink_feed_registry: Option<Address>,
     /// Default RPC endpoints for this chain
@@ -33,7 +38,9 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
     susds: Some(address!("a3931d71877C0E7a3148CB7Eb4463524FEc27fbD")),
     uniswap_v2_subgraph_id: Some("A3Np3RQbaBA6oKJgiwDJeo5T3zrYfGHPWFYayMwtNDum"),
     uniswap_v3_subgraph_id: Some("5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV"),
+    uniswap_v4_subgraph_id: Some("DiYPVdygkfjDWhbxGSqAQxwBKmfKnkWQojqeM2rkLb3G"),
     velodrome_subgraph_id: None,
+    velodrome_v2_subgraph_id: None,
     chainlink_feed_registry: Some(address!("47Fb2585D2C56Fe188D0E6ec628a38b74fCeeeDf")),
     default_rpc_endpoints: &[
         "https://eth-mainnet.g.alchemy.com/v2/REDACTED",
@@ -51,7 +58,9 @@ pub const ARBITRUM_CONFIG: ChainConfig = ChainConfig {
     susds: None,
     uniswap_v2_subgraph_id: None, // V2 is not prominent on Arbitrum
     uniswap_v3_subgraph_id: Some("FQ6JYszEKApsBpAmiHesRsd9Ygc6mzmpNRANeVQFYoVX"),
+    uniswap_v4_subgraph_id: None,
     velodrome_subgraph_id: None,
+    velodrome_v2_subgraph_id: None,
     chainlink_feed_registry: Some(address!("47Fb2585D2C56Fe188D0E6ec628a38b74fCeeeDf")), // Arbitrum has a registry
     default_rpc_endpoints: &[
         "https://arb-mainnet.g.alchemy.com/v2/REDACTED",
@@ -68,7 +77,9 @@ pub const OPTIMISM_CONFIG: ChainConfig = ChainConfig {
     susds: None,
     uniswap_v2_subgraph_id: None,
     uniswap_v3_subgraph_id: Some("Cghf4LfVqPiFw6fp6Y5X5Ubc8UpmUhSfJL82zwiBFLaj"),
+    uniswap_v4_subgraph_id: Some("6RBtsmGUYfeLeZsYyxyKSUiaA6WpuC69shMEQ1Cfuj9u"),
     velodrome_subgraph_id: Some("BsBDqDf6rJJyxKACZrCHAa8Gaf384cmL2hxfLaDuB8XM"),
+    velodrome_v2_subgraph_id: Some("A4Y1A82YhSLTn998BVVELC8eWzhi992k4ZitByvssxqA"),
     chainlink_feed_registry: None,
     default_rpc_endpoints: &[
         "https://opt-mainnet.g.alchemy.com/v2/REDACTED",
@@ -86,7 +97,9 @@ pub const BASE_CONFIG: ChainConfig = ChainConfig {
     susds: None,
     uniswap_v2_subgraph_id: None,
     uniswap_v3_subgraph_id: Some("FUbEPQw1oMghy39fwWBFY5fE6MXPXZQtjncQy2cXdrNS"),
+    uniswap_v4_subgraph_id: None,
     velodrome_subgraph_id: None,
+    velodrome_v2_subgraph_id: None,
     chainlink_feed_registry: None,
     default_rpc_endpoints: &[
         "https://base-mainnet.g.alchemy.com/v2/REDACTED",
@@ -103,7 +116,9 @@ pub const POLYGON_CONFIG: ChainConfig = ChainConfig {
     susds: None,
     uniswap_v2_subgraph_id: Some("763927..."), // Placeholder
     uniswap_v3_subgraph_id: Some("3hCPRGf4z88VC5rsBKU5AA9FBBq5nF3jbKJG7VZCbhjm"),
+    uniswap_v4_subgraph_id: None,
     velodrome_subgraph_id: None,
+    velodrome_v2_subgraph_id: None,
     chainlink_feed_registry: None,
     default_rpc_endpoints: &[
         "https://polygon-mainnet.g.alchemy.com/v2/REDACTED",
@@ -139,6 +154,30 @@ pub const SUSDS_ADDRESS: Address = ETHEREUM_CONFIG.susds.unwrap();
 pub const DEFAULT_RPC_ENDPOINTS: &[&str] = ETHEREUM_CONFIG.default_rpc_endpoints;
 pub const UNISWAP_V2_SUBGRAPH_URL: &str = "https://gateway.thegraph.com/api/REDACTED/subgraphs/id/A3Np3RQbaBA6oKJgiwDJeo5T3zrYfGHPWFYayMwtNDum";
 pub const UNISWAP_V3_SUBGRAPH_URL: &str = "https://gateway.thegraph.com/api/REDACTED/subgraphs/id/5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV";
+
+/// Uniswap V3 QuoterV2 — accurate on-chain swap quotes including tick crossing.
+/// Use this instead of the in-memory constant-product approximation when accuracy matters.
+pub const UNISWAP_V3_QUOTER_V2: Address = address!("61fFE014bA17989E743c5F6cB21bF9697530B21e");
+
+/// Uniswap V4 singleton PoolManager (mainnet).
+pub const UNISWAP_V4_POOL_MANAGER: Address = address!("000000000004444c5dc75cB358380D2e3dE08A90");
+
+/// Uniswap V4 Quoter (mainnet). Returns `None` for chains where V4 isn't deployed
+/// (caller falls back to the in-memory concentrated-liquidity approximation).
+pub fn uniswap_v4_quoter(chain: Chain) -> Option<Address> {
+    match chain {
+        Chain::Ethereum => Some(address!("52F0E24D1c21C8A0cB1e5a5dD6198556BD9E1203")),
+        _ => None,
+    }
+}
+
+/// Uniswap V4 StateView (mainnet) — read-only view over PoolManager state.
+pub fn uniswap_v4_state_view(chain: Chain) -> Option<Address> {
+    match chain {
+        Chain::Ethereum => Some(address!("7fFE42C4a5DEeA5b0feC41C94C136Cf115597227")),
+        _ => None,
+    }
+}
 
 /// Curated default token universe for Ethereum Mainnet.
 /// Includes major stablecoins, blue-chips, LSTs, LRTs, and DeFi tokens.
