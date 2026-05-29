@@ -799,6 +799,96 @@ fn encode_merged_cycles(
 ///
 /// Returns the tx hash and the actual profit (decoded from receipt logs or
 /// from a balance-of check the caller can do separately).
+/// Fire each validated cycle as its own arbitrage tx, concurrently, from one
+/// signer using sequential nonces (so the parallel sends don't collide on
+/// nonce). Some txs will revert — once the first profitable one moves the
+/// price, overlapping cycles are no longer profitable — which is the point:
+/// we don't know up front which will land, so we fire them all and keep the
+/// winners. Gated by the caller on ARBITRAGE_ROUTER + PRIVATE_KEY being set.
+async fn broadcast_cycles_parallel(
+    report: &arlanda::RouteReport,
+    router: Address,
+    private_key: &str,
+    rpc_url: &str,
+) {
+    use alloy::signers::local::PrivateKeySigner;
+    use alloy::network::EthereumWallet;
+    use alloy::providers::ProviderBuilder;
+
+    let signer: PrivateKeySigner = match private_key.parse() {
+        Ok(s) => s,
+        Err(e) => { eprintln!("PRIVATE_KEY parse failed: {}", e); return; }
+    };
+    let from = signer.address();
+    let url = match Url::parse(rpc_url) {
+        Ok(u) => u,
+        Err(e) => { eprintln!("invalid RPC_URL for broadcast: {}", e); return; }
+    };
+    let wprovider = ProviderBuilder::new()
+        .wallet(EthereumWallet::from(signer))
+        .connect_http(url);
+
+    // Sequential nonces so the concurrent sends don't collide on nonce.
+    let base_nonce = match wprovider.get_transaction_count(from).await {
+        Ok(n) => n,
+        Err(e) => { eprintln!("get_transaction_count failed: {}", e); return; }
+    };
+    let deadline = wprovider
+        .get_block_by_number(alloy::eips::BlockNumberOrTag::Latest)
+        .await
+        .ok()
+        .flatten()
+        .map(|b| b.header.timestamp + 86_400)
+        .unwrap_or(u64::MAX / 2);
+
+    let pool_info = &report.pool_info;
+    let v4_keys = build_v4_keys(&report.pools);
+    let min_profit = U256::ZERO; // router enforces profit; cycles are already validated
+
+    println!(
+        "\n--- Parallel broadcast: firing {} cycles from {:?} (base nonce {}) ---",
+        report.instructions.len(), from, base_nonce
+    );
+
+    let wprovider = &wprovider;
+    let futs = report.instructions.iter().enumerate().map(|(i, cycle)| {
+        let data = encode_cycle_calldata(
+            cycle, pool_info, &v4_keys, router, deadline, report.profit_token, min_profit,
+        );
+        let nonce = base_nonce + i as u64;
+        async move {
+            let tx = TransactionRequest {
+                from: Some(from),
+                to: Some(TxKind::Call(router)),
+                input: TransactionInput::new(data.into()),
+                gas: Some(20_000_000),
+                nonce: Some(nonce),
+                ..Default::default()
+            };
+            match wprovider.send_transaction(tx).await {
+                Ok(pending) => {
+                    let hash = *pending.tx_hash();
+                    match pending.get_receipt().await {
+                        Ok(rcpt) => (i, nonce, Ok((hash, rcpt.status()))),
+                        Err(e) => (i, nonce, Err(format!("receipt: {}", e))),
+                    }
+                }
+                Err(e) => (i, nonce, Err(format!("send: {}", e))),
+            }
+        }
+    });
+    let results = futures::future::join_all(futs).await;
+    let mut ok = 0usize;
+    for (i, nonce, r) in results {
+        match r {
+            Ok((hash, true)) => { ok += 1; println!("  cycle {} (nonce {}): SUCCESS tx {:?}", i, nonce, hash); }
+            Ok((hash, false)) => println!("  cycle {} (nonce {}): reverted tx {:?}", i, nonce, hash),
+            Err(e) => println!("  cycle {} (nonce {}): {}", i, nonce, e),
+        }
+    }
+    println!("Parallel broadcast: {}/{} cycles landed on-chain", ok, report.instructions.len());
+}
+
 async fn submit_merged_cycles_tx(
     provider: &impl Provider,
     router: Address,
@@ -1316,6 +1406,21 @@ async fn main() {
                 println!("Cycle {}: steps={}", i, cycle.len());
                 for step in cycle {
                     println!("  - {:?} ({} -> {}) amount_in={} amount_out={}", step.pool_id, step.token_in, step.token_out, step.amount_in, step.amount_out);
+                }
+            }
+
+            // --- Parallel broadcast (gated: ARBITRAGE_ROUTER + PRIVATE_KEY) ---
+            // Fires each validated cycle as its own tx concurrently. No-op (and
+            // safe) unless BOTH ARBITRAGE_ROUTER (deployed on the target chain)
+            // and PRIVATE_KEY (funded signer) are set.
+            match (resolve_arbitrage_router(), std::env::var("PRIVATE_KEY").ok()) {
+                (Some(router), Some(pk)) if !pk.trim().is_empty() => {
+                    let rpc = std::env::var("RPC_URL")
+                        .unwrap_or_else(|_| config.default_rpc_endpoints[0].to_string());
+                    broadcast_cycles_parallel(&report, router, pk.trim(), &rpc).await;
+                }
+                _ => {
+                    println!("\nparallel broadcast skipped (set ARBITRAGE_ROUTER + PRIVATE_KEY to enable)");
                 }
             }
 
