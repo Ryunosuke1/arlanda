@@ -26,7 +26,6 @@
 //! or weighted endpoint selection for resilience.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -37,7 +36,7 @@ use alloy::sol;
 use alloy::sol_types::SolEvent;
 use crate::errors::ArlandaError;
 use crate::enumerator::PoolEnumerator;
-use crate::solver::{Solver, SolverConfig, TradeInstruction};
+use crate::solver::TradeInstruction;
 use crate::tx_decomposer;
 use crate::pool::{AnyPool, DexType};
 use crate::discovery::{AnyDiscovery, DiscoveryConfig};
@@ -132,10 +131,6 @@ struct IncrementalState {
     topology: Option<Vec<AnyPool>>,
     /// Last block scanned for Sync/Swap logs. `None` → do a full refresh next.
     last_block: Option<u64>,
-    /// Last solver solution, keyed by token address → log-price (warm-start).
-    last_solution: Option<HashMap<Address, f64>>,
-    /// When oracle prices were last fetched (for TTL-based refresh).
-    last_oracle_at: Option<Instant>,
     /// True when a WebSocket subscription is keeping `topology` fresh in real
     /// time — `find_best_route_async` then skips its own polling refresh.
     ws_active: bool,
@@ -174,43 +169,29 @@ impl<P: Provider + Clone + 'static> Engine<P> {
 
     /// Orchestrates the end-to-end flow to find the best trade route.
     ///
-    /// This is the primary (cold-start) method: full discovery + oracle fetch +
-    /// solve every call. For a stateful, warm-started variant see
+    /// This is the primary (cold-start) method: full discovery + loop solver
+    /// every call. For a stateful, warm-started variant see
     /// [`find_best_route_async`](Self::find_best_route_async).
-    pub async fn find_best_route<C: Provider>(
+    pub async fn find_best_route(
         &self,
         chain: Chain,
         profit_token: Address,
-        chainlink_provider: &C,
     ) -> Result<RouteReport, ArlandaError> {
         let topology = self.discover_topology(chain, profit_token).await;
         if topology.is_empty() {
-            return Ok(RouteReport {
-                instructions: vec![],
-                raw_mpo_instructions: vec![],
-                profit_token,
-                estimated_net_profit: U256::ZERO,
-                pool_info: HashMap::new(),
-                pools: vec![],
-            });
+            return Err(ArlandaError::NoArbitrageFound);
         }
-        let (report, _solution) = self
-            .route_from_topology(topology, chain, profit_token, chainlink_provider, None, RefreshMode::Full)
-            .await?;
-        Ok(report)
+        self.route_from_topology(topology, profit_token, RefreshMode::Full).await
     }
 
-    /// Stateful, warm-started route finder. Reuses cached pool topology
-    /// (discovery runs only once) and warm-starts the solver from the previous
-    /// solution, refetching oracle prices only every `oracle_ttl`. Designed for
-    /// the hot loop of a continuously-running bot — converges in a few solver
-    /// iterations instead of 100+ once warmed up.
-    pub async fn find_best_route_async<C: Provider>(
+    /// Stateful route finder. Reuses cached pool topology (discovery runs only
+    /// once) and applies incremental log refresh. Designed for the hot loop of a
+    /// continuously-running bot. Oracle/warm-start removed; the loop solver is
+    /// used on every call.
+    pub async fn find_best_route_async(
         &self,
         chain: Chain,
         profit_token: Address,
-        chainlink_provider: &C,
-        oracle_ttl: Duration,
     ) -> Result<RouteReport, ArlandaError> {
         // 1. Topology: discover once, then reuse.
         {
@@ -227,14 +208,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             (state.topology.clone().unwrap_or_default(), state.last_block, state.ws_active)
         };
         if topology.is_empty() {
-            return Ok(RouteReport {
-                instructions: vec![],
-                raw_mpo_instructions: vec![],
-                profit_token,
-                estimated_net_profit: U256::ZERO,
-                pool_info: HashMap::new(),
-                pools: vec![],
-            });
+            return Err(ArlandaError::NoArbitrageFound);
         }
 
         // 3. Refresh:
@@ -263,42 +237,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             state.last_block = Some(new_block);
         }
 
-        // 5. Decide warm-start: use cached solution unless oracle TTL expired.
-        let warm_start: Option<HashMap<Address, f64>> = {
-            let state = self.incremental.lock().await;
-            let oracle_fresh = state
-                .last_oracle_at
-                .map(|t| t.elapsed() < oracle_ttl)
-                .unwrap_or(false);
-            if oracle_fresh {
-                state.last_solution.clone()
-            } else {
-                None
-            }
-        };
-
         // Pools are already refreshed → RefreshMode::Skip.
-        let (report, solution) = self
-            .route_from_topology(
-                topology,
-                chain,
-                profit_token,
-                chainlink_provider,
-                warm_start.as_ref(),
-                RefreshMode::Skip,
-            )
-            .await?;
-
-        // 6. Cache the solution for next warm-start; mark oracle refresh time if we fetched.
-        {
-            let mut state = self.incremental.lock().await;
-            state.last_solution = Some(solution);
-            if warm_start.is_none() {
-                state.last_oracle_at = Some(Instant::now());
-            }
-        }
-
-        Ok(report)
+        self.route_from_topology(topology, profit_token, RefreshMode::Skip).await
     }
 
     /// Discovery + dedup + BFS reachability filter. Returns the unrefreshed
@@ -495,326 +435,60 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         Ok(task)
     }
 
-    /// Given a (cached) topology, refresh reserves, solve (optionally
-    /// warm-started), decompose and build the report. Returns the report and
-    /// the solved log-prices keyed by token address (for next warm-start).
-    async fn route_from_topology<C: Provider>(
+    /// Refresh the pool set, run the loop solver, validate cycles on-chain, build
+    /// the RouteReport. This is the only routing path (MPO/LM removed).
+    async fn route_from_topology(
         &self,
         mut pools: Vec<AnyPool>,
-        chain: Chain,
         profit_token: Address,
-        chainlink_provider: &C,
-        warm_start: Option<&HashMap<Address, f64>>,
         refresh: RefreshMode,
-    ) -> Result<(RouteReport, HashMap<Address, f64>), ArlandaError> {
-        let _chain = chain;
+    ) -> Result<RouteReport, ArlandaError> {
         let provider = &self.enumerator.provider;
 
-        // 2. Refresh all pools to get the latest reserves/state — unless the
-        //    caller already refreshed them (incremental log path).
         if refresh == RefreshMode::Full {
             self.enumerator.refresh_pools(&mut pools).await?;
         }
-
-        // 2b. Drop pools with negligible on-chain liquidity (dust).
-        let min_v3_liquidity: u128 = 1_000_000_000_000u128; // 1e12
+        let min_v3_liquidity: u128 = 1_000_000_000_000u128;
         pools.retain(|p| match p {
             AnyPool::UniswapV3(v3) => v3.liquidity >= min_v3_liquidity,
             _ => true,
         });
         tracing::info!("pools after liquidity filter: {}", pools.len());
 
-        // 3. Initialize the Solver with the refreshed pools.
-        let mut solver = Solver::new(pools, _chain)?;
+        let sol = crate::loop_solver::LoopSolver::new(
+            &pools, profit_token, crate::loop_solver::LoopSolverConfig::default(),
+        ).solve();
+        tracing::info!("loop solver produced {} candidate cycles", sol.cycles.len());
 
-        tracing::info!("solver initialized with {} tokens", solver.tokens.len());
-        for &token in solver.tokens.iter().take(5) {
-            tracing::info!("  token: {:?}", token);
-        }
-
-        // 4. Fetch initial log-prices with on-chain fallback (V3 TWAP → Chainlink → zero-init)
-        // and execute Newton-Raphson.
-        let mut config = SolverConfig::default();
-        config.tolerance = 1e-10; // Tighten tolerance significantly for unitless residuals
-        config.max_iterations = 300; // Provide enough iterations to traverse extreme price gaps
-        let min_profit = config.min_profit_token_value;
-        
-        // Initial log-prices: warm-start from a cached solution if provided,
-        // otherwise fetch from oracles (V3 TWAP → Chainlink → zero-init).
-        // Warm-start maps by token ADDRESS so it survives token-set changes
-        // (new tokens default to 0, removed tokens ignored).
-        let initial_log_prices_opt: Option<nalgebra::DVector<f64>> = if let Some(ws) = warm_start {
-            let n = solver.tokens.len().saturating_sub(1);
-            let mut v = nalgebra::DVector::zeros(n);
-            let mut k = 0usize;
-            for &token in solver.tokens.iter() {
-                if token == profit_token { continue; }
-                v[k] = ws.get(&token).copied().unwrap_or(0.0);
-                k += 1;
-            }
-            tracing::info!("solver warm-start from cached solution ({} tokens)", ws.len());
-            Some(v)
-        } else {
-            let chainlink_registry = Solver::get_default_chainlink_feed_registry(_chain);
-            tracing::info!("using chainlink feed registry: {:?}", chainlink_registry);
-            match solver
-                .fetch_initial_log_prices_with_fallback(
-                    provider,
-                    chainlink_provider,
-                    chainlink_registry,
-                    profit_token,
-                )
-                .await
-            {
-                Ok(v) => Some(v),
-                Err(e) => {
-                    tracing::warn!("failed to fetch initial prices with fallback: {}", e);
-                    None
+        let mut final_cycles = Vec::new();
+        let mut estimated_net_profit = U256::ZERO;
+        for cycle in &sol.cycles {
+            match tx_decomposer::simulate_cycle_amount_onchain(cycle[0].amount_in, cycle, &pools, provider).await {
+                Ok((out, legs)) if out > cycle[0].amount_in => {
+                    estimated_net_profit = estimated_net_profit.saturating_add(out - cycle[0].amount_in);
+                    final_cycles.push(legs);
                 }
-            }
-        };
-
-        let t_solve = Instant::now();
-        let log_prices = solver
-            .solve_marginal_prices(profit_token, config, initial_log_prices_opt.as_ref())
-            .await?;
-        let solve_ms = t_solve.elapsed().as_millis();
-
-        let profit_idx = *solver
-            .token_to_idx
-            .get(&profit_token)
-            .ok_or_else(|| ArlandaError::Internal("profit token not in solver mapping".to_string()))?;
-        let prices_for_extract = solver.get_full_prices(&log_prices, profit_idx);
-
-        // Capture the solution keyed by token address for next warm-start.
-        let mut solution_map: HashMap<Address, f64> = HashMap::new();
-        {
-            let mut k = 0usize;
-            for &token in solver.tokens.iter() {
-                if token == profit_token { continue; }
-                if k < log_prices.len() {
-                    solution_map.insert(token, log_prices[k]);
-                }
-                k += 1;
+                _ => {}
             }
         }
-
-        // Dump solver diagnostics to JSON file for analysis
-        if let Some(diag) = &solver.diagnostics {
-            match serde_json::to_string_pretty(diag) {
-                Ok(json) => {
-                    let diag_path = "debug_solver_diagnostics.json";
-                    if let Err(e) = fs::write(diag_path, &json) {
-                        tracing::warn!("Failed to write solver diagnostics: {}", e);
-                    } else {
-                        tracing::info!("Wrote solver diagnostics to {}", diag_path);
-                    }
-                }
-                Err(e) => tracing::warn!("Failed to serialize solver diagnostics: {}", e),
-            }
-        }
-
-        // 5. Extract trade instructions.
-        let instructions = solver.extract_arbitrage(&prices_for_extract, min_profit);
-
-        tracing::info!("extracted {} trade instructions", instructions.len());
-
-        if instructions.is_empty() {
-            tracing::info!("no arbitrage instructions extracted for profit token {:?}", profit_token);
+        if final_cycles.is_empty() {
             return Err(ArlandaError::NoArbitrageFound);
         }
 
-        // 6b. Decompose the aggregate flow into atomic cycles using the peeling method.
-        // Uses the full pool graph to bridge disconnected instructions into complete cycles.
-        let t_decompose = Instant::now();
-        let reconstructed_cycles = tx_decomposer::decompose_flow_with_pools(&instructions, &solver.pools, profit_token);
-        let decompose_ms = t_decompose.elapsed().as_millis();
-        tracing::info!("decomposed flow into {} atomic cycles", reconstructed_cycles.len());
-
-        let t_filter = Instant::now();
-
-        let mut final_reconstructed_cycles = Vec::new();
-        let mut estimated_net_profit_u256 = U256::ZERO;
-
-        let mut num_not_closed = 0usize;
-        let mut num_sim_failed = 0usize;
-        let mut num_not_profitable = 0usize;
-        let mut num_token_not_found = 0usize;
-        let mut num_ok = 0usize;
-
-        // Build pool index once for all per-cycle simulations below.
-        let pool_idx = tx_decomposer::build_pool_index(&solver.pools);
-
-        for cycle in reconstructed_cycles.iter() {
-            // decompose_flow_with_pools guarantees the cycle is a
-            // profit_token → … → profit_token loop with token-matched legs.
-            // Reject anything that violates this — should never happen in
-            // practice, so log loudly when it does.
-            let valid = !cycle.is_empty()
-                && cycle[0].token_in == profit_token
-                && cycle.last().map(|l| l.token_out) == Some(profit_token)
-                && cycle.windows(2).all(|w| w[0].token_out == w[1].token_in);
-            if !valid {
-                tracing::warn!(
-                    "decomposer returned non-profit_token cycle: profit_token={:?}, cycle={:?}",
-                    profit_token,
-                    cycle
-                );
-                num_not_closed += 1;
-                continue;
-            }
-
-            // Two-stage simulation:
-            //   1. Fast in-memory (`simulate_cycle_amount_indexed`) — uses the
-            //      pool's constant-product approximation. Cheap but inaccurate
-            //      for V3 (no tick crossing) and for V2 with edge-case reserves.
-            //   2. On-chain `eth_call` (`simulate_cycle_amount_onchain`) —
-            //      uses V3 QuoterV2 and V2 router quotes. Accurate, ~1 RPC
-            //      call per leg. Filters out cycles that the cheap quote
-            //      misjudged as profitable.
-            // Only the on-chain result is trusted for profitability.
-            let in_memory_result =
-                tx_decomposer::simulate_cycle_amount_indexed(cycle[0].amount_in, cycle, &pool_idx);
-            if in_memory_result.is_err() {
-                num_sim_failed += 1;
-                continue;
-            }
-
-            let onchain_result =
-                tx_decomposer::simulate_cycle_amount_onchain(cycle[0].amount_in, cycle, &solver.pools, provider).await;
-            let (final_out, simulated_legs) = match onchain_result {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::debug!("on-chain quote failed for cycle: {}", e);
-                    num_sim_failed += 1;
-                    continue;
-                }
-            };
-
-            if final_out <= cycle[0].amount_in {
-                num_not_profitable += 1;
-                continue;
-            }
-
-            let profit = final_out - cycle[0].amount_in;
-            let profit_f64 = crate::pool::u256_to_f64(profit);
-
-            // The invariant guarantees cycle[0].token_in == profit_token.
-            if let Some(&idx) = solver.token_to_idx.get(&profit_token) {
-                let price = prices_for_extract[idx];
-                let normalized_profit = profit_f64 * price;
-
-                let profit_u256 = U256::from(normalized_profit as u128);
-                estimated_net_profit_u256 = estimated_net_profit_u256.saturating_add(profit_u256);
-                final_reconstructed_cycles.push(simulated_legs);
-                num_ok += 1;
-            } else {
-                num_token_not_found += 1;
-            }
-        }
-
-        let filter_ms = t_filter.elapsed().as_millis();
-        tracing::info!(
-            "cycle simulation: ok={} not_closed={} sim_failed={} not_profitable={} token_not_found={}",
-            num_ok, num_not_closed, num_sim_failed, num_not_profitable, num_token_not_found
-        );
-        tracing::info!(
-            "TIMING: solve={}ms, decompose={}ms, quoter_filter={}ms (cycles={})",
-            solve_ms, decompose_ms, filter_ms, reconstructed_cycles.len()
-        );
-
-        if !final_reconstructed_cycles.is_empty() {
-            tracing::info!("estimated profit from simulated cycles: {}", estimated_net_profit_u256);
-        }
-
-        if final_reconstructed_cycles.is_empty() {
-            return Err(ArlandaError::NoArbitrageFound);
-        }
-
-        // Dump solver pool data + initial prices to JSON for unit tests.
-        {
-            use serde::Serialize;
-            #[derive(Serialize)]
-            struct PoolDump {
-                dex: &'static str,
-                id: String, t0: String, t1: String,
-                d0: u8, d1: u8,
-                #[serde(skip_serializing_if = "Option::is_none")] r0: Option<String>,
-                #[serde(skip_serializing_if = "Option::is_none")] r1: Option<String>,
-                #[serde(skip_serializing_if = "Option::is_none")] sp: Option<String>,
-                #[serde(skip_serializing_if = "Option::is_none")] liq: Option<String>,
-                #[serde(skip_serializing_if = "Option::is_none")] tick: Option<String>,
-                #[serde(skip_serializing_if = "Option::is_none")] fee: Option<u32>,
-            }
-            #[derive(Serialize)]
-            struct SolverDump {
-                tokens: Vec<String>,
-                initial_log_prices: Vec<f64>,
-                pools: Vec<PoolDump>,
-            }
-            let hex = |a: Address| format!("{:?}", a);
-            let pools_dump: Vec<PoolDump> = solver.pools.iter().map(|p| {
-                let meta = p.metadata();
-                match p {
-                    AnyPool::UniswapV2(v2) => PoolDump {
-                        dex: "V2", id: hex(meta.id), t0: hex(meta.tokens[0]), t1: hex(meta.tokens[1]),
-                        d0: meta.token0_decimals, d1: meta.token1_decimals,
-                        r0: Some(format!("{}", v2.reserve0)),
-                        r1: Some(format!("{}", v2.reserve1)),
-                        sp: None, liq: None, tick: None, fee: None,
-                    },
-                    AnyPool::UniswapV3(v3) => PoolDump {
-                        dex: "V3", id: hex(meta.id), t0: hex(meta.tokens[0]), t1: hex(meta.tokens[1]),
-                        d0: meta.token0_decimals, d1: meta.token1_decimals,
-                        r0: None, r1: None,
-                        sp: Some(format!("{}", v3.sqrt_price_x96)),
-                        liq: Some(format!("{}", v3.liquidity)),
-                        tick: Some(format!("{}", v3.tick)),
-                        fee: Some(v3.fee_ppm),
-                    },
-                    _ => PoolDump {
-                        dex: "?", id: hex(meta.id),
-                        t0: hex(meta.tokens[0]), t1: hex(meta.tokens[1]),
-                        d0: meta.token0_decimals, d1: meta.token1_decimals,
-                        r0: None, r1: None, sp: None, liq: None, tick: None, fee: None,
-                    },
-                }
-            }).collect();
-            let init_prices: Vec<f64> = match &initial_log_prices_opt {
-                Some(v) => v.iter().copied().collect(),
-                None => vec![],
-            };
-            let dump = SolverDump {
-                tokens: solver.tokens.iter().map(|t| hex(*t)).collect(),
-                initial_log_prices: init_prices,
-                pools: pools_dump,
-            };
-            if let Ok(json) = serde_json::to_string_pretty(&dump) {
-                let _ = fs::write("debug_solver_pools.json", &json);
-                tracing::info!("Wrote {} solver pools + prices to debug_solver_pools.json", dump.pools.len());
-            }
-        }
-
-        let pool_info: HashMap<Address, (DexType, u32)> = solver.pools.iter().map(|p| {
+        let pool_info: HashMap<Address, (DexType, u32)> = pools.iter().map(|p| {
             let meta = p.metadata();
-            let fee = match meta.dex_type {
-                DexType::UniswapV3 => {
-                    if let AnyPool::UniswapV3(v3) = p { v3.fee_ppm } else { 0 }
-                }
-                _ => 0,
-            };
+            let fee = if let AnyPool::UniswapV3(v3) = p { v3.fee_ppm } else { 0 };
             (meta.id, (meta.dex_type, fee))
         }).collect();
 
-        let report = RouteReport {
-            instructions: final_reconstructed_cycles,
-            raw_mpo_instructions: instructions,
+        Ok(RouteReport {
+            instructions: final_cycles,
+            raw_mpo_instructions: sol.raw_instructions,
             profit_token,
-            estimated_net_profit: estimated_net_profit_u256,
+            estimated_net_profit,
             pool_info,
-            pools: solver.pools.clone(),
-        };
-        Ok((report, solution_map))
+            pools,
+        })
     }
 }
 
@@ -848,16 +522,14 @@ impl BackgroundRouteFinder {
     /// Spawn the background refresh loop. `interval` is the *minimum* delay
     /// between attempts — if a refresh takes longer, the next one starts
     /// immediately after.
-    pub fn new<P, C>(
+    pub fn new<P>(
         engine: Engine<P>,
         chain: Chain,
         profit_token: Address,
-        chainlink_provider: C,
         interval: Duration,
     ) -> Self
     where
         P: Provider + Clone + 'static,
-        C: Provider + Clone + 'static,
     {
         let cache: Arc<RwLock<Option<CachedRoute>>> = Arc::new(RwLock::new(None));
         let cache_writer = cache.clone();
@@ -868,12 +540,10 @@ impl BackgroundRouteFinder {
             let mut ticker = tokio::time::interval(interval);
             // Don't burst-fire at startup if the first refresh outlasts the interval.
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // Oracle prices refetched at most every 5 minutes; otherwise warm-start.
-            let oracle_ttl = Duration::from_secs(300);
             loop {
                 ticker.tick().await;
                 let started = Instant::now();
-                match engine.find_best_route_async(chain, profit_token, &chainlink_provider, oracle_ttl).await {
+                match engine.find_best_route_async(chain, profit_token).await {
                     Ok(report) => {
                         let g = gen_writer.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                         let snapshot = CachedRoute {
