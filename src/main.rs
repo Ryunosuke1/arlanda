@@ -1098,14 +1098,6 @@ async fn main() {
         alloy::providers::ProviderBuilder::new().connect_client(client)
     };
 
-    let chainlink_provider = if let Ok(rpc_url) = std::env::var("CHAINLINK_RPC_URL") {
-        let url = Url::parse(&rpc_url).expect("invalid CHAINLINK_RPC_URL");
-        alloy::providers::ProviderBuilder::new()
-            .connect_http(url)
-    } else {
-        provider.clone()
-    };
-
     // Clone provider before moving it into Engine — we need it for eth_call later.
     let provider_for_tx = provider.clone();
 
@@ -1256,10 +1248,9 @@ async fn main() {
         };
         println!("WS subscription spawned; topology now push-updated. Solving on live topology...");
 
-        let ttl = Duration::from_secs(300);
         for i in 1..=ticks {
             let started = std::time::Instant::now();
-            match engine.find_best_route_async(chain, profit_token, &chainlink_provider, ttl).await {
+            match engine.find_best_route_async(chain, profit_token).await {
                 Ok(report) => println!(
                     "Tick {}: solved in {:?} (no refresh — WS-driven), cycles={}, est_profit={}",
                     i, started.elapsed(), report.instructions.len(), report.estimated_net_profit
@@ -1296,7 +1287,6 @@ async fn main() {
             engine,
             chain,
             profit_token,
-            chainlink_provider,
             Duration::from_secs(interval_secs),
         );
 
@@ -1340,7 +1330,7 @@ async fn main() {
         return;
     }
 
-    match engine.find_best_route(chain, profit_token, &chainlink_provider).await {
+    match engine.find_best_route(chain, profit_token).await {
         Ok(report) => {
             println!("Engine route found. cycles={} estimated_profit={}", report.instructions.len(), report.estimated_net_profit);
             for (i, cycle) in report.instructions.iter().enumerate() {
