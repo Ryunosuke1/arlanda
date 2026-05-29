@@ -814,6 +814,145 @@ fn encode_merged_cycles(
 ///
 /// Returns the tx hash and the actual profit (decoded from receipt logs or
 /// from a balance-of check the caller can do separately).
+/// POST a Flashbots JSON-RPC request to the relay with the `X-Flashbots-Signature`
+/// header (EIP-191 signature of keccak256(body) by the identity key).
+async fn flashbots_post(
+    client: &reqwest::Client,
+    relay: &str,
+    signer: &alloy::signers::local::PrivateKeySigner,
+    body: &str,
+) -> Result<serde_json::Value, String> {
+    use alloy::signers::Signer;
+    let hash = alloy::primitives::keccak256(body.as_bytes());
+    let msg = format!("0x{}", alloy::hex::encode(hash));
+    let sig = signer.sign_message(msg.as_bytes()).await.map_err(|e| e.to_string())?;
+    let header = format!("{:?}:0x{}", signer.address(), alloy::hex::encode(sig.as_bytes()));
+    let resp = client
+        .post(relay)
+        .header("content-type", "application/json")
+        .header("X-Flashbots-Signature", header)
+        .body(body.to_string())
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let txt = resp.text().await.map_err(|e| e.to_string())?;
+    serde_json::from_str(&txt).map_err(|e| format!("parse error ({}): {}", e, txt))
+}
+
+/// Flashbots execution path — uses a SEPARATE provider/endpoint (the relay) from
+/// the read/discovery provider. Each cycle's tx is built + signed locally (never
+/// hits the public mempool), pre-simulated via `eth_callBundle` against the next
+/// block (reverting cycles are filtered here and never sent — no gas, no mempool
+/// exposure), then `eth_sendBundle`'d if the simulation succeeds.
+/// Gated by the caller on FLASHBOTS_RELAY being set.
+async fn broadcast_cycles_flashbots(
+    report: &arlanda::RouteReport,
+    router: Address,
+    private_key: &str,
+    read_rpc_url: &str,
+    relay_url: &str,
+) {
+    use alloy::signers::local::PrivateKeySigner;
+    use alloy::network::{EthereumWallet, TransactionBuilder};
+    use alloy::providers::ProviderBuilder;
+    use alloy::eips::eip2718::Encodable2718;
+
+    let signer: PrivateKeySigner = match private_key.parse() {
+        Ok(s) => s,
+        Err(e) => { eprintln!("PRIVATE_KEY parse failed: {}", e); return; }
+    };
+    let from = signer.address();
+    let wallet = EthereumWallet::from(signer.clone());
+
+    // Read provider (separate from the relay): nonce / fees / block / chainid.
+    let read_url = match Url::parse(read_rpc_url) {
+        Ok(u) => u, Err(e) => { eprintln!("invalid RPC_URL: {}", e); return; }
+    };
+    let read_provider = ProviderBuilder::new().connect_http(read_url);
+
+    let chain_id = match read_provider.get_chain_id().await {
+        Ok(c) => c, Err(e) => { eprintln!("get_chain_id: {}", e); return; }
+    };
+    let base_nonce = match read_provider.get_transaction_count(from).await {
+        Ok(n) => n, Err(e) => { eprintln!("get_transaction_count: {}", e); return; }
+    };
+    let latest = match read_provider.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await {
+        Ok(Some(b)) => b, _ => { eprintln!("no latest block"); return; }
+    };
+    let base_fee = latest.header.base_fee_per_gas.unwrap_or(2_000_000_000) as u128;
+    let prio: u128 = 1_500_000_000;
+    let max_fee = base_fee * 2 + prio;
+    let target_block = latest.header.number + 1;
+    let deadline = latest.header.timestamp + 86_400;
+
+    let client = reqwest::Client::new();
+    let v4_keys = build_v4_keys(&report.pools);
+    let pool_info = &report.pool_info;
+
+    println!(
+        "\n--- Flashbots ({}): {} cycles, target block {} (signer {:?}) ---",
+        relay_url, report.instructions.len(), target_block, from
+    );
+
+    for (i, cycle) in report.instructions.iter().enumerate() {
+        let data = encode_cycle_calldata(cycle, pool_info, &v4_keys, router, deadline, report.profit_token, U256::ZERO);
+        // Same (current) nonce for every candidate: these are competing
+        // alternatives for one opportunity — only the best valid one can land,
+        // the rest are mutually excluded (no gas, never executed).
+        let nonce = base_nonce;
+        let tx = TransactionRequest {
+            from: Some(from),
+            to: Some(TxKind::Call(router)),
+            input: TransactionInput::new(data.into()),
+            gas: Some(12_000_000),
+            nonce: Some(nonce),
+            chain_id: Some(chain_id),
+            max_fee_per_gas: Some(max_fee),
+            max_priority_fee_per_gas: Some(prio),
+            ..Default::default()
+        };
+        let envelope = match tx.build(&wallet).await {
+            Ok(e) => e,
+            Err(e) => { println!("  cycle {}: build/sign failed: {}", i, e); continue; }
+        };
+        let raw = format!("0x{}", alloy::hex::encode(envelope.encoded_2718()));
+        let block_hex = format!("0x{:x}", target_block);
+
+        // 1) eth_callBundle — Flashbots simulation against the target block.
+        let sim_body = serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"eth_callBundle",
+            "params":[{"txs":[raw],"blockNumber":block_hex,"stateBlockNumber":"latest"}]
+        }).to_string();
+        let sim_ok = match flashbots_post(&client, relay_url, &signer, &sim_body).await {
+            Ok(v) => {
+                let res0 = v.get("result").and_then(|r| r.get("results")).and_then(|a| a.get(0)).cloned();
+                match res0 {
+                    Some(r) if r.get("error").is_some() || r.get("revert").is_some() => {
+                        println!("  cycle {}: sim REVERT -> filtered ({})", i,
+                            r.get("revert").or_else(|| r.get("error")).map(|x| x.to_string()).unwrap_or_default());
+                        false
+                    }
+                    Some(_) => { println!("  cycle {}: sim OK", i); true }
+                    None => { println!("  cycle {}: sim returned no result ({})", i, v); false }
+                }
+            }
+            Err(e) => { println!("  cycle {}: eth_callBundle failed: {}", i, e); false }
+        };
+        if !sim_ok { continue; }
+
+        // 2) eth_sendBundle — only the cycles that simulated OK.
+        let send_body = serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"eth_sendBundle",
+            "params":[{"txs":[raw],"blockNumber":block_hex}]
+        }).to_string();
+        match flashbots_post(&client, relay_url, &signer, &send_body).await {
+            Ok(v) => println!("  cycle {}: sent bundle (nonce {}, target {}) -> {}",
+                i, nonce, target_block, v.get("result").map(|r| r.to_string()).unwrap_or_else(|| v.to_string())),
+            Err(e) => println!("  cycle {}: eth_sendBundle failed: {}", i, e),
+        }
+    }
+}
+
 /// Fire each validated cycle as its own arbitrage tx, concurrently, from one
 /// signer using sequential nonces (so the parallel sends don't collide on
 /// nonce). Some txs will revert — once the first profitable one moves the
@@ -1437,7 +1576,16 @@ async fn main() {
                 (Some(router), Some(pk)) if !pk.trim().is_empty() => {
                     let rpc = std::env::var("RPC_URL")
                         .unwrap_or_else(|_| config.default_rpc_endpoints[0].to_string());
-                    broadcast_cycles_parallel(&report, router, pk.trim(), &rpc).await;
+                    match std::env::var("FLASHBOTS_RELAY") {
+                        Ok(relay) if !relay.trim().is_empty() => {
+                            // Execution via Flashbots (separate relay endpoint).
+                            broadcast_cycles_flashbots(&report, router, pk.trim(), &rpc, relay.trim()).await;
+                        }
+                        _ => {
+                            // Public-mempool broadcast.
+                            broadcast_cycles_parallel(&report, router, pk.trim(), &rpc).await;
+                        }
+                    }
                 }
                 _ => {
                     println!("\nparallel broadcast skipped (set ARBITRAGE_ROUTER + PRIVATE_KEY to enable)");
