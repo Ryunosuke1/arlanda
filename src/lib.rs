@@ -10,7 +10,6 @@ pub mod discovery;
 pub mod tx_decomposer;
 pub mod accelerator;
 pub mod constants;
-pub mod oracles;
 pub use errors::ArlandaError;
 pub use pool::{Pool, PoolMetadata, PoolType, DexType, QuoteResponse};
 pub use solver::TradeInstruction;
