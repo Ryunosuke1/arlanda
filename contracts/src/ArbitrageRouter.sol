@@ -9,6 +9,32 @@ import {IERC20} from "@openzeppelin/contracts/interfaces/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Call3, IArbitrageRouter} from "./interfaces/IArbitrageRouter.sol";
 
+/// Uniswap V3 SwapRouter02 — `exactInputSingle` has NO `deadline` in the params
+/// struct (unlike the original SwapRouter V1). SwapRouter02 is what is deployed
+/// on Sepolia (and mainnet), so we target its ABI.
+interface IV3SwapRouter02 {
+    struct ExactInputSingleParams {
+        address tokenIn;
+        address tokenOut;
+        uint24 fee;
+        address recipient;
+        uint256 amountIn;
+        uint256 amountOutMinimum;
+        uint160 sqrtPriceLimitX96;
+    }
+    function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
+}
+
+interface IUniswapV2Router {
+    function swapExactTokensForTokens(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256 deadline
+    ) external returns (uint256[] memory amounts);
+}
+
 /// @title  ArbitrageRouter
 /// @notice Multicall3-style arbitrage executor using Uniswap V4 flash accounting.
 ///
@@ -48,6 +74,15 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
 
     /// Sentinel: if calls[i].target == TAKE, data is abi.encode(Currency, amount).
     address constant TAKE = address(0x0000000000000000000000000000000000000001);
+    /// Sentinel: external Uniswap V2/V3 swaps executed inside the flash-accounting
+    /// callback. `data` carries (router, tokenIn, tokenOut, [fee], [amountIn], deadline)
+    /// — the *FIXED variants carry an explicit amountIn; the others swap the full
+    /// current balance of tokenIn. The router address is supplied by the caller so
+    /// it is chain-aware.
+    address constant SWAP_V2 = address(0x0000000000000000000000000000000000000002);
+    address constant SWAP_V3 = address(0x0000000000000000000000000000000000000003);
+    address constant SWAP_V2_FIXED = address(0x0000000000000000000000000000000000000004);
+    address constant SWAP_V3_FIXED = address(0x0000000000000000000000000000000000000005);
 
     // ABI-compatible struct for decoding — matches Call3 layout.
     struct Call3Data {
@@ -128,6 +163,14 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
                     abi.decode(calls[i].data, (Currency, uint256));
                 poolManager.take(currency, address(this), amount);
                 _recordSettle(currency, uint256(amount));
+            } else if (calls[i].target == SWAP_V3) {
+                _execV3Swap(calls[i].data, false);
+            } else if (calls[i].target == SWAP_V3_FIXED) {
+                _execV3Swap(calls[i].data, true);
+            } else if (calls[i].target == SWAP_V2) {
+                _execV2Swap(calls[i].data, false);
+            } else if (calls[i].target == SWAP_V2_FIXED) {
+                _execV2Swap(calls[i].data, true);
             } else {
                 _execExternal(calls[i], i);
             }
@@ -243,6 +286,64 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
     function _execExternal(Call3Data memory call, uint256 index) internal {
         (bool success, bytes memory ret) = call.target.call(call.data);
         if (!success) revert CallFailed(index, call.target, ret);
+    }
+
+    /// Execute a Uniswap V3 swap via SwapRouter02. `fixedAmount` selects whether
+    /// the input amount is carried in `data` or read from the current balance.
+    /// data (dynamic): (router, tokenIn, tokenOut, fee, deadline)
+    /// data (fixed):   (router, tokenIn, tokenOut, fee, amountIn, deadline)
+    function _execV3Swap(bytes memory data, bool fixedAmount) internal {
+        address router;
+        address tokenIn;
+        address tokenOut;
+        uint24 fee;
+        uint256 amountIn;
+        if (fixedAmount) {
+            (router, tokenIn, tokenOut, fee, amountIn, ) =
+                abi.decode(data, (address, address, address, uint24, uint256, uint256));
+        } else {
+            (router, tokenIn, tokenOut, fee, ) =
+                abi.decode(data, (address, address, address, uint24, uint256));
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IERC20(tokenIn).forceApprove(router, amountIn);
+        IV3SwapRouter02(router).exactInputSingle(
+            IV3SwapRouter02.ExactInputSingleParams({
+                tokenIn: tokenIn,
+                tokenOut: tokenOut,
+                fee: fee,
+                recipient: address(this),
+                amountIn: amountIn,
+                amountOutMinimum: 0,
+                sqrtPriceLimitX96: 0
+            })
+        );
+    }
+
+    /// Execute a Uniswap V2 swap via the V2 router.
+    /// data (dynamic): (router, tokenIn, tokenOut, deadline)
+    /// data (fixed):   (router, tokenIn, tokenOut, amountIn, deadline)
+    function _execV2Swap(bytes memory data, bool fixedAmount) internal {
+        address router;
+        address tokenIn;
+        address tokenOut;
+        uint256 amountIn;
+        uint256 deadline;
+        if (fixedAmount) {
+            (router, tokenIn, tokenOut, amountIn, deadline) =
+                abi.decode(data, (address, address, address, uint256, uint256));
+        } else {
+            (router, tokenIn, tokenOut, deadline) =
+                abi.decode(data, (address, address, address, uint256));
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IERC20(tokenIn).forceApprove(router, amountIn);
+        address[] memory path = new address[](2);
+        path[0] = tokenIn;
+        path[1] = tokenOut;
+        IUniswapV2Router(router).swapExactTokensForTokens(amountIn, 0, path, address(this), deadline);
     }
 
     function _recordSettle(Currency currency, uint256 amount) internal {

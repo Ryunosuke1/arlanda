@@ -167,6 +167,16 @@ pub const UNISWAP_V2_ROUTER: Address = address!("7a250d5630B4cF539739dF2C5dAcb4c
 // Uniswap V3 Router
 pub const UNISWAP_V3_ROUTER: Address = address!("E592427A0AEce92De3Edee1F18E0157C05861564");
 
+/// Uniswap V3 **SwapRouter02** per chain (V02 — `exactInputSingle` has no
+/// `deadline` field; this is what's deployed on Sepolia and mainnet, and what
+/// `ArbitrageRouter._execV3Swap` targets). NOT the legacy V1 SwapRouter above.
+pub fn uniswap_v3_router(chain: Chain) -> Address {
+    match chain {
+        Chain::Sepolia => address!("3bfa4769fb09eefc5a80d6e87c3b9c650f7ae48e"),
+        _ => address!("68b3465833fb72a70ecdf485e0e4c7bd8665fc45"),
+    }
+}
+
 // Global defaults for backward compatibility where chain is not easily accessible
 pub const WETH_ADDRESS: Address = ETHEREUM_CONFIG.weth;
 pub const USDC_ADDRESS: Address = ETHEREUM_CONFIG.usdc;
