@@ -1,8 +1,6 @@
 use arlanda::{ArlandaError, Chain, CurveDiscovery, Engine, TradeInstruction, UniswapV2Discovery, UniswapV3Discovery, constants};
 use arlanda::discovery::{AnyDiscovery, velodrome_v2::VelodromeDiscovery};
-use arlanda::solver::{Solver, SolverConfig};
 use arlanda::pool::DexType;
-use arlanda::pools::UniswapV2Pool;
 use alloy::primitives::{Address, U256, Bytes, TxKind};
 use alloy::rpc::types::{TransactionRequest, TransactionInput, BlockId};
 use alloy::sol;
@@ -14,26 +12,6 @@ use reqwest::Url;
 use std::collections::HashMap;
 
 
-
-fn addr(n: u8) -> Address {
-    let mut bytes = [0u8; 20];
-    bytes[19] = n;
-    Address::from(bytes)
-}
-
-async fn legacy_solver_demo() {
-    let p1 = arlanda::pool::AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(10), addr(1), addr(2), 18, 18, U256::from(1000000u64), U256::from(1000000u64)));
-    let p2 = arlanda::pool::AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(11), addr(1), addr(2), 18, 18, U256::from(1000000u64), U256::from(1100000u64)));
-    let p3 = arlanda::pool::AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(12), addr(1), addr(2), 18, 18, U256::from(1000000u64), U256::from(1050000u64)));
-    let p4 = arlanda::pool::AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(13), addr(1), addr(2), 18, 18, U256::from(1000000u64), U256::from(1080000u64)));
-
-    let mut solver = Solver::new(vec![p1, p2, p3, p4], Chain::Ethereum).unwrap();
-    let prices = solver.newton_raphson(addr(1), SolverConfig::default(), None).await.unwrap();
-
-    println!("[legacy] Optimal prices: {:?}", prices);
-    let instructions = solver.extract_arbitrage(&prices, 0.0);
-    println!("[legacy] Trade instructions: {:#?}", instructions);
-}
 
 // ---------------------------------------------------------------------------
 // Arbitrage Router Interface (Uniswap V4 flash accounting)

@@ -13,7 +13,7 @@ pub mod constants;
 pub mod oracles;
 pub use errors::ArlandaError;
 pub use pool::{Pool, PoolMetadata, PoolType, DexType, QuoteResponse};
-pub use solver::{Solver, SolverConfig, TradeInstruction};
+pub use solver::TradeInstruction;
 pub use loop_solver::{LoopSolver, LoopSolverConfig, LoopSolution};
 pub use enumerator::PoolEnumerator;
 pub use engine::{Engine, Chain, BackgroundRouteFinder, CachedRoute, RouteReport};
