@@ -50,6 +50,26 @@ interface IWKAIA {
     function withdraw(uint256) external;
 }
 
+/// DragonSwap V2 pair (PancakeV2 fork) — used as a FLASH source. `swap` with
+/// non-empty `data` performs a flash swap: the pair sends the requested output
+/// then calls back `pancakeCall` (Pancake fork uses `pancakeCall`, NOT
+/// `uniswapV2Call` — verified on-chain), expecting repayment + the 0.25% fee.
+interface IDragonV2Pair {
+    function swap(uint256 amount0Out, uint256 amount1Out, address to, bytes calldata data) external;
+    function token0() external view returns (address);
+    function token1() external view returns (address);
+}
+
+/// DragonSwap V3 pool (PancakeV3 fork) — used as a deeper FLASH source. `flash`
+/// sends the requested amounts then calls back `pancakeV3FlashCallback` (Pancake
+/// fork name — verified on-chain) with the fee owed per side. Repay
+/// amount + fee to the pool before the callback returns.
+interface IDragonV3Pool {
+    function flash(address recipient, uint256 amount0, uint256 amount1, bytes calldata data) external;
+    function token0() external view returns (address);
+    function token1() external view returns (address);
+}
+
 /// @title  DragonArbExecutor
 /// @notice Atomic V2/V3 cycle executor for chains WITHOUT a Uniswap V4
 ///         PoolManager (e.g. Kaia / DragonSwap). It is deliberately separate
@@ -88,10 +108,16 @@ contract DragonArbExecutor {
     /// Wrapped native (WKAIA), for KLAYswap native-KAIA wrap/unwrap boundaries.
     address public immutable wkaia;
 
+    /// Flash guard: set only for the duration of our own `executeCycleFlash`, so
+    /// `pancakeCall` can only run as our flash callback from the expected pair.
+    bool private _flashing;
+    address private _flashPair;
+
     error NotOwner(address caller);
     error NoLegs();
     error InsufficientOut(uint256 got, uint256 min);
     error LegFailed(uint256 index);
+    error UnauthorizedFlash(address caller);
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert NotOwner(msg.sender);
@@ -122,9 +148,112 @@ contract DragonArbExecutor {
         // profitToken). Using profitToken (not legs[0].tokenIn) is correct even
         // when leg 0 is a KLAYswap native-KAIA leg whose on-chain tokenIn is 0x0.
         IERC20(profitToken).safeTransferFrom(msg.sender, address(this), startAmount);
+        _runLegs(legs, deadline);
+        out = IERC20(profitToken).balanceOf(address(this));
+        if (out < minOut) revert InsufficientOut(out, minOut);
+        IERC20(profitToken).safeTransfer(msg.sender, out);
+    }
 
+    /// Flash-funded variant: borrow `borrowAmount` of `profitToken` from a
+    /// DragonSwap V2 `flashPair` (0.25% fee), run the cycle, repay the flash, and
+    /// send the remaining profit to the caller — no upfront capital needed.
+    /// `flashPair` must contain `profitToken` and MUST NOT be a pool used in the
+    /// cycle (the pair is reentrancy-locked during its own swap callback).
+    function executeCycleFlash(
+        Leg[] calldata legs,
+        address flashPair,
+        uint256 borrowAmount,
+        address profitToken,
+        uint256 minProfit,
+        uint256 deadline
+    ) external {
+        if (legs.length == 0) revert NoLegs();
+        // Which side of the pair is profitToken?
+        bool token0IsProfit = IDragonV2Pair(flashPair).token0() == profitToken;
+        (uint256 a0, uint256 a1) =
+            token0IsProfit ? (borrowAmount, uint256(0)) : (uint256(0), borrowAmount);
+        bytes memory data = abi.encode(legs, profitToken, borrowAmount, minProfit, deadline, msg.sender);
+        _flashing = true;
+        _flashPair = flashPair;
+        IDragonV2Pair(flashPair).swap(a0, a1, address(this), data); // → pancakeCall
+        _flashing = false;
+        _flashPair = address(0);
+    }
+
+    /// DragonSwap V2 flash-swap callback (Pancake fork name). Runs the cycle with
+    /// the borrowed funds, repays borrow + 0.25% fee, forwards profit to caller.
+    function pancakeCall(address /*sender*/, uint256, uint256, bytes calldata data) external {
+        if (!_flashing || msg.sender != _flashPair) revert UnauthorizedFlash(msg.sender);
+        (
+            Leg[] memory legs,
+            address profitToken,
+            uint256 borrow,
+            uint256 minProfit,
+            uint256 deadline,
+            address caller
+        ) = abi.decode(data, (Leg[], address, uint256, uint256, uint256, address));
+
+        _runLegs(legs, deadline);
+
+        // Repay borrow + 0.25% DragonSwap V2 fee: ceil(borrow * 10000 / 9975).
+        uint256 repay = (borrow * 10000) / 9975 + 1;
+        uint256 bal = IERC20(profitToken).balanceOf(address(this));
+        if (bal < repay + minProfit) revert InsufficientOut(bal, repay + minProfit);
+        IERC20(profitToken).safeTransfer(msg.sender, repay); // back to the pair
+        IERC20(profitToken).safeTransfer(caller, bal - repay); // profit to caller
+    }
+
+    /// Flash-funded variant using a DragonSwap V3 POOL (deeper liquidity than V2).
+    /// Borrows `borrowAmount` of `profitToken` from `flashPool`, runs the cycle,
+    /// repays borrow + the pool's flash fee, forwards profit. `flashPool` must
+    /// hold `profitToken` and not be used in the cycle.
+    function executeCycleFlashV3(
+        Leg[] calldata legs,
+        address flashPool,
+        uint256 borrowAmount,
+        address profitToken,
+        uint256 minProfit,
+        uint256 deadline
+    ) external {
+        if (legs.length == 0) revert NoLegs();
+        bool token0IsProfit = IDragonV3Pool(flashPool).token0() == profitToken;
+        (uint256 a0, uint256 a1) =
+            token0IsProfit ? (borrowAmount, uint256(0)) : (uint256(0), borrowAmount);
+        bytes memory data = abi.encode(legs, profitToken, borrowAmount, minProfit, deadline, msg.sender);
+        _flashing = true;
+        _flashPair = flashPool;
+        IDragonV3Pool(flashPool).flash(address(this), a0, a1, data); // → pancakeV3FlashCallback
+        _flashing = false;
+        _flashPair = address(0);
+    }
+
+    /// DragonSwap V3 flash callback (Pancake fork name). `fee0`/`fee1` are the
+    /// fees owed per side; only the borrowed side is nonzero.
+    function pancakeV3FlashCallback(uint256 fee0, uint256 fee1, bytes calldata data) external {
+        if (!_flashing || msg.sender != _flashPair) revert UnauthorizedFlash(msg.sender);
+        (
+            Leg[] memory legs,
+            address profitToken,
+            uint256 borrow,
+            uint256 minProfit,
+            uint256 deadline,
+            address caller
+        ) = abi.decode(data, (Leg[], address, uint256, uint256, uint256, address));
+
+        _runLegs(legs, deadline);
+
+        uint256 repay = borrow + fee0 + fee1; // only the borrowed side's fee is nonzero
+        uint256 bal = IERC20(profitToken).balanceOf(address(this));
+        if (bal < repay + minProfit) revert InsufficientOut(bal, repay + minProfit);
+        IERC20(profitToken).safeTransfer(msg.sender, repay); // back to the pool
+        IERC20(profitToken).safeTransfer(caller, bal - repay); // profit to caller
+    }
+
+    /// Run the swap legs in sequence on the contract's running balance. Shared by
+    /// the caller-funded (`executeCycle`) and flash (`pancakeCall`) paths.
+    function _runLegs(Leg[] memory legs, uint256 deadline) internal {
         for (uint256 i = 0; i < legs.length; i++) {
-            Leg calldata leg = legs[i];
+            Leg memory leg = legs[i];
 
             if (leg.kind == Kind.KlaySwap) {
                 // KLAYswap: call the pool (leg.router) directly. The native-KAIA
@@ -170,10 +299,6 @@ contract DragonArbExecutor {
                 IUniswapV2Router(leg.router).swapExactTokensForTokens(amountIn, 0, path, address(this), deadline);
             }
         }
-
-        out = IERC20(profitToken).balanceOf(address(this));
-        if (out < minOut) revert InsufficientOut(out, minOut);
-        IERC20(profitToken).safeTransfer(msg.sender, out);
     }
 
     /// Recover any token stranded in the contract (e.g. leftover from a partial

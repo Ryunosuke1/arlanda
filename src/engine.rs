@@ -70,6 +70,10 @@ pub enum Chain {
     Kaia,
     /// Kaia Kairos testnet (formerly Baobab; chain id 1001).
     KaiaKairos,
+    /// Kava EVM mainnet (chain id 2222).
+    Kava,
+    /// Kava EVM testnet (chain id 2221).
+    KavaTestnet,
 }
 
 /// Results of a successful route optimization.
