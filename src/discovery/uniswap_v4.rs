@@ -72,10 +72,14 @@ impl PoolDiscovery for UniswapV4Discovery {
         let mut skip = 0;
         let limit = 1000;
 
+        // Order by USD TVL (most-liquid first) but keep the threshold at 0: on
+        // chains without a price oracle (e.g. Sepolia) the subgraph's USD TVL is
+        // unreliable, so a high threshold silently drops real pools. The engine's
+        // on-chain liquidity floor and Quoter validation are the real quality gate.
         loop {
             // V4 subgraph: `Pool` entity keyed by bytes32 id, with tickSpacing/hooks.
             let query = format!(r#"{{
-                pools(first: {}, skip: {}, orderBy: totalValueLockedUSD, orderDirection: desc, where: {{ totalValueLockedUSD_gt: 100000 }}) {{
+                pools(first: {}, skip: {}, orderBy: totalValueLockedUSD, orderDirection: desc, where: {{ totalValueLockedUSD_gt: 0 }}) {{
                     id
                     token0 {{ id decimals }}
                     token1 {{ id decimals }}

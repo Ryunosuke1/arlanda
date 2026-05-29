@@ -2,11 +2,9 @@
 //! per cycle. A swappable alternative to the LM/MPO marginal-price solver.
 
 use alloy::primitives::{Address, U256};
-use std::collections::HashMap;
-use crate::pool::{AnyPool, u256_to_f64};
+use crate::pool::AnyPool;
 use crate::solver::TradeInstruction;
 use crate::topology::{self, CandidateCycle, TopologyConfig};
-use crate::tx_decomposer;
 
 #[derive(Debug, Clone)]
 pub struct LoopSolverConfig {
@@ -61,19 +59,21 @@ impl<'a> LoopSolver<'a> {
             candidates.len()
         );
 
-        let pool_idx = tx_decomposer::build_pool_index(self.pools);
         let mut out = LoopSolution::default();
         let mut no_profit_token = 0usize;
-        let mut unprofitable = 0usize;
         for cand in &candidates {
             let Some(routing) = self.build_routing(cand) else { no_profit_token += 1; continue; };
-            let Some(sized) = self.optimize_size(&routing, &pool_idx) else { unprofitable += 1; continue; };
+            // Forward every routable candidate with a seed size; do NOT gate on
+            // in-memory profitability (the in-memory single-range quote misprices
+            // thin/hooked pools). The engine's on-chain Quoter size search is the
+            // authoritative profit check.
+            let sized = self.seed_size(&routing);
             out.raw_instructions.extend(sized.iter().cloned());
             out.cycles.push(sized);
         }
         tracing::info!(
-            "loop_solver: {} sized cycles ({} skipped: no profit_token, {} skipped: unprofitable size)",
-            out.cycles.len(), no_profit_token, unprofitable
+            "loop_solver: {} candidate cycles forwarded ({} skipped: no profit_token)",
+            out.cycles.len(), no_profit_token
         );
         out
     }
@@ -111,53 +111,23 @@ impl<'a> LoopSolver<'a> {
         18
     }
 
-    fn optimize_size(
-        &self,
-        routing: &[TradeInstruction],
-        pool_idx: &HashMap<Address, &AnyPool>,
-    ) -> Option<Vec<TradeInstruction>> {
-        let profit = |x: U256| -> f64 {
-            match tx_decomposer::simulate_cycle_amount_indexed(x, routing, pool_idx) {
-                Ok((out, _)) => u256_to_f64(out) - u256_to_f64(x),
-                Err(_) => f64::NEG_INFINITY,
-            }
-        };
-
+    /// Attach a starting input size (seed) to the cycle. This is ONLY a seed for
+    /// the engine's on-chain Quoter size search, which probes seed/256 .. seed*2;
+    /// it never accepts or rejects the cycle. We use a fixed, decimal-scaled seed
+    /// (~0.008 profit-token) rather than an in-memory optimum, because the
+    /// in-memory single-range quote misprices thin/hooked pools (it returned a
+    /// 1e-6-token seed, far below any feasible size). The on-chain search around
+    /// this seed spans ~3e-5 .. 1.6e-2 profit-token, covering realistic arb sizes.
+    fn seed_size(&self, routing: &[TradeInstruction]) -> Vec<TradeInstruction> {
         let dec = self.profit_token_decimals();
         let base = U256::from(10u64).pow(U256::from((dec as u32).saturating_sub(6))).max(U256::from(1u64));
+        let seed = base << 13; // ≈ 0.008 profit-token
 
-        const MAX_K: usize = 60;
-        let mut best_k = 0usize;
-        let mut best_p = f64::NEG_INFINITY;
-        for k in 0..MAX_K {
-            let x = base << k;
-            let p = profit(x);
-            if p > best_p {
-                best_p = p;
-                best_k = k;
-            }
+        let mut legs = routing.to_vec();
+        if let Some(l0) = legs.first_mut() {
+            l0.amount_in = seed;
         }
-        if best_p <= 0.0 || best_p < self.cfg.min_profit {
-            return None;
-        }
-
-        let mut lo = base << best_k.saturating_sub(1);
-        let mut hi = base << (best_k + 1).min(MAX_K);
-        let three = U256::from(3u64);
-        for _ in 0..self.cfg.size_search_iters {
-            if hi <= lo { break; }
-            let span = hi - lo;
-            let m1 = lo + span / three;
-            let m2 = hi - span / three;
-            if profit(m1) < profit(m2) { lo = m1; } else { hi = m2; }
-        }
-        let x_star = lo + (hi - lo) / U256::from(2u64);
-
-        let (out, legs) = tx_decomposer::simulate_cycle_amount_indexed(x_star, routing, pool_idx).ok()?;
-        if out <= x_star {
-            return None;
-        }
-        Some(legs)
+        legs
     }
 }
 

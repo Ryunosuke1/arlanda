@@ -6,8 +6,6 @@ use serde::Serialize;
 use crate::pool::{u256_to_f64, AnyPool};
 use crate::constants::default_ethereum_token_set;
 
-const PROBE_DIVISOR: u64 = 1_000_000;
-
 #[derive(Debug, Clone)]
 pub struct TopologyConfig {
     pub max_candidates: usize,
@@ -119,42 +117,47 @@ pub fn build_graph(pools: &[AnyPool], config: &TopologyConfig) -> PoolGraph {
         token_set.insert(meta.tokens[0]);
         token_set.insert(meta.tokens[1]);
 
-        let probe_0_to_1 = default_probe(r0);
-        if let Ok(q) = pool.quote_swap(meta.tokens[0], meta.tokens[1], probe_0_to_1) {
-            if q.amount_out > U256::ZERO {
-                let mut rate = u256_to_f64(q.amount_out) / u256_to_f64(probe_0_to_1);
-                rate *= 10.0f64.powi(meta.token0_decimals as i32 - meta.token1_decimals as i32);
-                if let Some((weight, effective_rate)) = marginal_weight(rate, meta.fee_ppm) {
-                    edges.push(GraphEdge {
-                        from: meta.tokens[0],
-                        to: meta.tokens[1],
-                        pool_id: meta.id,
-                        weight,
-                        raw_rate: rate,
-                        effective_rate,
-                        fee_ppm: meta.fee_ppm,
-                    });
-                }
-            }
+        // Edge rate = the MARGINAL (spot) price, not a probe-swap average.
+        // `reserves()` returns the curve's local virtual reserves, so r1/r0 is
+        // the exact marginal price for constant-product AND concentrated
+        // liquidity (V3/V4: r1/r0 = (sqrtP/2^96)^2), and a near-balance
+        // approximation for stable curves. A probe-swap rate folds in price
+        // impact, which on thin pools swamps the true cross-pool gap and makes
+        // the solver miss real arbs (and double-counts the fee, since the probe
+        // quote is already net-of-fee yet marginal_weight applies the fee too).
+        // The fee is applied exactly once, here, via marginal_weight.
+        let r0f = u256_to_f64(r0);
+        let r1f = u256_to_f64(r1);
+        if r0f <= 0.0 || r1f <= 0.0 {
+            continue;
+        }
+        let dec0 = meta.token0_decimals as i32;
+        let dec1 = meta.token1_decimals as i32;
+
+        let rate_0_to_1 = (r1f / r0f) * 10.0f64.powi(dec0 - dec1);
+        if let Some((weight, effective_rate)) = marginal_weight(rate_0_to_1, meta.fee_ppm) {
+            edges.push(GraphEdge {
+                from: meta.tokens[0],
+                to: meta.tokens[1],
+                pool_id: meta.id,
+                weight,
+                raw_rate: rate_0_to_1,
+                effective_rate,
+                fee_ppm: meta.fee_ppm,
+            });
         }
 
-        let probe_1_to_0 = default_probe(r1);
-        if let Ok(q) = pool.quote_swap(meta.tokens[1], meta.tokens[0], probe_1_to_0) {
-            if q.amount_out > U256::ZERO {
-                let mut rate = u256_to_f64(q.amount_out) / u256_to_f64(probe_1_to_0);
-                rate *= 10.0f64.powi(meta.token1_decimals as i32 - meta.token0_decimals as i32);
-                if let Some((weight, effective_rate)) = marginal_weight(rate, meta.fee_ppm) {
-                    edges.push(GraphEdge {
-                        from: meta.tokens[1],
-                        to: meta.tokens[0],
-                        pool_id: meta.id,
-                        weight,
-                        raw_rate: rate,
-                        effective_rate,
-                        fee_ppm: meta.fee_ppm,
-                    });
-                }
-            }
+        let rate_1_to_0 = (r0f / r1f) * 10.0f64.powi(dec1 - dec0);
+        if let Some((weight, effective_rate)) = marginal_weight(rate_1_to_0, meta.fee_ppm) {
+            edges.push(GraphEdge {
+                from: meta.tokens[1],
+                to: meta.tokens[0],
+                pool_id: meta.id,
+                weight,
+                raw_rate: rate_1_to_0,
+                effective_rate,
+                fee_ppm: meta.fee_ppm,
+            });
         }
     }
 
@@ -281,25 +284,47 @@ pub fn discover_candidates_from(
     let mut out = Vec::new();
     let mut remaining_budget = config.search_budget;
     let mut iterations = 0usize;
-    let mut visited = HashSet::new();
-    visited.insert(source);
-    let mut path_edges: Vec<usize> = Vec::new();
-    dfs_cycles(
-        graph,
-        &by_from,
-        source,
-        source,
-        &mut visited,
-        &mut path_edges,
-        0.0,
-        config.max_hops,
-        &mut remaining_budget,
-        &mut iterations,
-        &mut out,
-    );
+    // Iterative deepening: enumerate the shortest cycles first. A plain
+    // depth-first pass to max_hops sinks its whole budget into the first few
+    // deep branches and can exhaust it before ever reaching the edges that form
+    // a short, high-value loop (e.g. a 2-hop WETH→USDC→WETH arb). Short cycles
+    // are the most capital-efficient and most likely to clear fees, so we find
+    // them first by capping depth at 2, then 3, ... up to max_hops, spending
+    // whatever budget remains on longer loops. Duplicates across passes are
+    // removed by dedup_cycles.
+    for depth in 2..=config.max_hops {
+        if remaining_budget == 0 {
+            break;
+        }
+        let mut visited = HashSet::new();
+        visited.insert(source);
+        let mut path_edges: Vec<usize> = Vec::new();
+        dfs_cycles(
+            graph,
+            &by_from,
+            source,
+            source,
+            &mut visited,
+            &mut path_edges,
+            0.0,
+            depth,
+            &mut remaining_budget,
+            &mut iterations,
+            &mut out,
+        );
+    }
 
-    let deduped = dedup_cycles(out);
-    select_topk_diverse(deduped, config.max_candidates, config.overlap_threshold)
+    // Dedup (rotation-invariant), then keep the most profitable (most negative
+    // weight) up to max_candidates. No diversity/overlap filtering: it discards
+    // genuine arbs that happen to share a pool with an already-kept cycle (e.g.
+    // two 2-hop loops through the same hot pool). The engine's on-chain Quoter
+    // validates each cycle independently anyway.
+    let mut deduped = dedup_cycles(out);
+    deduped.sort_by(|a, b| {
+        a.total_weight.partial_cmp(&b.total_weight).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    deduped.truncate(config.max_candidates);
+    deduped
 }
 
 fn enumerate_negative_cycles_dfs(
@@ -412,12 +437,6 @@ fn dfs_cycles(
         path_edges.pop();
         visited.remove(&e.to);
     }
-}
-
-fn default_probe(reserve: U256) -> U256 {
-    // Use ~0.0001% of reserve as a marginal probe size for edge-rate estimation.
-    let p = reserve / U256::from(PROBE_DIVISOR);
-    if p.is_zero() { U256::from(1u64) } else { p }
 }
 
 fn extract_cycle(
