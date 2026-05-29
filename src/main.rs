@@ -965,6 +965,91 @@ async fn broadcast_cycles_flashbots(
     }
 }
 
+/// Execute validated cycles as Flashbots Protect private transactions: each is
+/// signed locally and submitted via plain `eth_sendRawTransaction` to the
+/// Protect RPC (`FLASHBOTS_PROTECT`), off the public mempool. Protect builders
+/// apply revert protection — a cycle that would revert is simply not included
+/// (no gas) — so we fire all of them and only profitable ones can land. This is
+/// the single-tx analogue of the relay bundle path; there is no self
+/// pre-simulation (Protect does it at inclusion). Read RPC is kept separate for
+/// nonce/fee/chainid lookups.
+async fn broadcast_cycles_protect(
+    report: &arlanda::RouteReport,
+    router: Address,
+    private_key: &str,
+    read_rpc_url: &str,
+    protect_url: &str,
+) {
+    use alloy::signers::local::PrivateKeySigner;
+    use alloy::network::{EthereumWallet, TransactionBuilder};
+    use alloy::providers::ProviderBuilder;
+    use alloy::eips::eip2718::Encodable2718;
+
+    let signer: PrivateKeySigner = match private_key.parse() {
+        Ok(s) => s,
+        Err(e) => { eprintln!("PRIVATE_KEY parse failed: {}", e); return; }
+    };
+    let from = signer.address();
+    let wallet = EthereumWallet::from(signer);
+
+    let read_url = match Url::parse(read_rpc_url) {
+        Ok(u) => u, Err(e) => { eprintln!("invalid RPC_URL: {}", e); return; }
+    };
+    let read_provider = ProviderBuilder::new().connect_http(read_url);
+    let protect = match Url::parse(protect_url) {
+        Ok(u) => u, Err(e) => { eprintln!("invalid FLASHBOTS_PROTECT url: {}", e); return; }
+    };
+    // Plain provider on the Protect endpoint — used only for eth_sendRawTransaction.
+    let protect_provider = ProviderBuilder::new().connect_http(protect);
+
+    let chain_id = match read_provider.get_chain_id().await {
+        Ok(c) => c, Err(e) => { eprintln!("get_chain_id: {}", e); return; }
+    };
+    let base_nonce = match read_provider.get_transaction_count(from).await {
+        Ok(n) => n, Err(e) => { eprintln!("get_transaction_count: {}", e); return; }
+    };
+    let latest = match read_provider.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await {
+        Ok(Some(b)) => b, _ => { eprintln!("no latest block"); return; }
+    };
+    let base_fee = latest.header.base_fee_per_gas.unwrap_or(2_000_000_000) as u128;
+    let prio: u128 = 1_500_000_000;
+    let max_fee = base_fee * 2 + prio;
+    let deadline = latest.header.timestamp + 86_400;
+
+    let v4_keys = build_v4_keys(&report.pools);
+    let pool_info = &report.pool_info;
+
+    println!(
+        "\n--- Flashbots Protect ({}): firing {} cycles from {:?} (base nonce {}) ---",
+        protect_url, report.instructions.len(), from, base_nonce
+    );
+    for (i, cycle) in report.instructions.iter().enumerate() {
+        let data = encode_cycle_calldata(cycle, pool_info, &v4_keys, router, deadline, report.profit_token, U256::ZERO);
+        let nonce = base_nonce + i as u64;
+        let tx = TransactionRequest {
+            from: Some(from),
+            to: Some(TxKind::Call(router)),
+            input: TransactionInput::new(data.into()),
+            gas: Some(2_000_000),
+            nonce: Some(nonce),
+            chain_id: Some(chain_id),
+            max_fee_per_gas: Some(max_fee),
+            max_priority_fee_per_gas: Some(prio),
+            ..Default::default()
+        };
+        let envelope = match tx.build(&wallet).await {
+            Ok(e) => e,
+            Err(e) => { println!("  cycle {}: build/sign failed: {}", i, e); continue; }
+        };
+        let raw = envelope.encoded_2718();
+        match protect_provider.send_raw_transaction(&raw).await {
+            Ok(pending) => println!("  cycle {} (nonce {}): submitted to Protect, tx {:?}", i, nonce, *pending.tx_hash()),
+            Err(e) => println!("  cycle {} (nonce {}): Protect send failed: {}", i, nonce, e),
+        }
+    }
+    println!("Protect: submitted. Reverting cycles are dropped by builders (no gas); only profitable ones land.");
+}
+
 /// Fire each validated cycle as its own arbitrage tx, concurrently, from one
 /// signer using sequential nonces (so the parallel sends don't collide on
 /// nonce). Some txs will revert — once the first profitable one moves the
@@ -1601,15 +1686,17 @@ async fn main() {
                 (Some(router), Some(pk)) if !pk.trim().is_empty() => {
                     let rpc = std::env::var("RPC_URL")
                         .unwrap_or_else(|_| config.default_rpc_endpoints[0].to_string());
-                    match std::env::var("FLASHBOTS_RELAY") {
-                        Ok(relay) if !relay.trim().is_empty() => {
-                            // Execution via Flashbots (separate relay endpoint).
-                            broadcast_cycles_flashbots(&report, router, pk.trim(), &rpc, relay.trim()).await;
-                        }
-                        _ => {
-                            // Public-mempool broadcast.
-                            broadcast_cycles_parallel(&report, router, pk.trim(), &rpc).await;
-                        }
+                    let protect = std::env::var("FLASHBOTS_PROTECT").ok().filter(|s| !s.trim().is_empty());
+                    let relay = std::env::var("FLASHBOTS_RELAY").ok().filter(|s| !s.trim().is_empty());
+                    if let Some(p) = protect {
+                        // Private tx via Flashbots Protect (eth_sendRawTransaction).
+                        broadcast_cycles_protect(&report, router, pk.trim(), &rpc, p.trim()).await;
+                    } else if let Some(r) = relay {
+                        // Execution via Flashbots relay bundle (separate endpoint).
+                        broadcast_cycles_flashbots(&report, router, pk.trim(), &rpc, r.trim()).await;
+                    } else {
+                        // Public-mempool broadcast.
+                        broadcast_cycles_parallel(&report, router, pk.trim(), &rpc).await;
                     }
                 }
                 _ => {

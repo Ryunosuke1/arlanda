@@ -466,22 +466,32 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         // which will still be profitable on-chain, so simulate them all in
         // parallel and keep the ones that come back profitable.
         let pools_ref = &pools;
+        let debug_cycles = std::env::var("DEBUG_CYCLES").is_ok();
         let mut final_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
         let mut estimated_net_profit = U256::ZERO;
         for chunk in sol.cycles.chunks(8) {
-            let results = futures::future::join_all(chunk.iter().map(|cycle| {
+            let results = futures::future::join_all(chunk.iter().map(|cycle| async move {
                 let seed = cycle[0].amount_in;
-                async move {
-                    tx_decomposer::optimize_cycle_size_onchain(
-                        seed, cycle, pools_ref, provider,
-                    ).await
-                }
+                let r = tx_decomposer::optimize_cycle_size_onchain(
+                    seed, cycle, pools_ref, provider,
+                ).await;
+                (cycle, seed, r)
             }))
             .await;
-            for res in results.into_iter().flatten() {
-                let (best_in, best_out, legs) = res;
-                estimated_net_profit = estimated_net_profit.saturating_add(best_out - best_in);
-                final_cycles.push(legs);
+            for (cycle, seed, res) in results {
+                if debug_cycles {
+                    let path: Vec<String> = cycle.iter()
+                        .map(|l| format!("{}", &format!("{:?}", l.pool_id)[..10]))
+                        .collect();
+                    tracing::info!(
+                        "cand seed={} path={:?} -> {:?}",
+                        seed, path, res.as_ref().map(|(i, o, _)| (i.to_string(), o.to_string()))
+                    );
+                }
+                if let Some((best_in, best_out, legs)) = res {
+                    estimated_net_profit = estimated_net_profit.saturating_add(best_out - best_in);
+                    final_cycles.push(legs);
+                }
             }
         }
         tracing::info!("on-chain validated {} profitable cycles", final_cycles.len());
