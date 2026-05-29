@@ -2,11 +2,11 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Replace the LM/MPO solver stage with a loop solver that enumerates negative-weight cycles and optimizes the input amount per cycle, switchable back to the original LM logic by commenting one line.
+**Goal:** Add a loop solver that enumerates negative-weight cycles and optimizes the input amount per cycle, shipped as a **separate `loopbot` binary** that reuses the arlanda library — leaving the existing MPO/LM `arlanda` binary untouched.
 
-**Architecture:** Reuse the existing (currently dead) `topology.rs` budgeted negative-cycle search to produce candidate cycles, then for each cycle anchored at `profit_token` run a numeric input-size optimization via the in-memory cycle simulator. The engine's `route_from_topology` is split into a swappable *strategy* step (loop vs MPO, toggled by one commented line) and a *shared downstream* (on-chain simulation + `RouteReport`). CPU-only first; GPU sizing and analytic `Pool::spot_rate` are explicit follow-ups (see spec `docs/superpowers/specs/2026-05-28-loop-solver-log-price-design.md`).
+**Architecture:** Reuse the existing (currently dead) `topology.rs` budgeted negative-cycle search to produce candidate cycles, then for each cycle anchored at `profit_token` run a numeric input-size optimization via the in-memory cycle simulator. Orchestration lives in a dedicated binary `src/bin/loopbot.rs` (discover → refresh → loop solve → on-chain sim), reusing shared discovery wiring and a thin `Engine::discover_and_refresh`. `engine.rs`'s MPO route is **not modified**, so the two solvers run as independent binaries (`arlanda` = MPO/LM, `loopbot` = loop). Worked on branch `feature/loop-solver` in an isolated worktree. CPU-only first; GPU sizing and analytic `Pool::spot_rate` are explicit follow-ups (see spec `docs/superpowers/specs/2026-05-28-loop-solver-log-price-design.md`).
 
-**Tech Stack:** Rust, alloy, tokio. Reuses `src/topology.rs` (Bellman-Ford negative cycles), `src/tx_decomposer.rs::simulate_cycle_amount_indexed`.
+**Tech Stack:** Rust, alloy, tokio. Reuses `src/topology.rs` (Bellman-Ford negative cycles), `src/tx_decomposer.rs` (`simulate_cycle_amount_indexed` / `_onchain`), discovery + `PoolEnumerator` refresh.
 
 ---
 
@@ -15,11 +15,14 @@
 | File | Responsibility | Change |
 |------|----------------|--------|
 | `src/topology.rs` | Build swap graph + enumerate negative cycles | Modify: wire into crate, fix `fee_bps`→`fee_ppm` so it compiles |
-| `src/lib.rs` | Crate module list + re-exports | Modify: add `pub mod topology;` and `pub mod loop_solver;` |
+| `src/lib.rs` | Crate module list + re-exports | Modify: add `pub mod topology;`, `pub mod loop_solver;`, `pub mod discovery_setup;` |
 | `src/loop_solver.rs` | `LoopSolver`: candidates → profit_token-anchored routing → input optimization → sized cycles | Create |
-| `src/engine.rs` | Split `route_from_topology` into strategy (toggle) + shared downstream | Modify |
+| `src/discovery_setup.rs` | `configure_discoveries(engine, chain)` — discovery wiring shared by both binaries (extracted from `main.rs`) | Create |
+| `src/engine.rs` | Thin public `discover_and_refresh` (additive; MPO route untouched) | Modify (additive only) |
+| `src/main.rs` | Call `configure_discoveries` instead of inline block | Modify |
+| `src/bin/loopbot.rs` | Loop-solver binary: discover → refresh → solve → on-chain sim | Create |
 
-Out of scope (follow-ups, do NOT implement here): `Pool::spot_rate` analytic rates, GPU/wgpu sizing, auto pool-count threshold.
+Out of scope (follow-ups, do NOT implement here): `Pool::spot_rate` analytic rates, GPU/wgpu sizing, auto pool-count threshold, in-engine toggle (superseded by the separate binary).
 
 ---
 
@@ -392,192 +395,186 @@ git commit -m "feat: add loop_solver (negative-cycle enumeration + input optimiz
 
 ---
 
-## Task 3: Engine strategy split + one-line toggle
+## Task 3: `loopbot` binary (separate entry point; engine untouched)
 
-Split `route_from_topology` into (a) refresh/filter (unchanged), (b) a swappable **strategy** that returns a common `StrategyOutput`, toggled by commenting one line, and (c) a shared **downstream** that runs on-chain simulation and builds `RouteReport`.
+Build the loop solver as its **own binary** that reuses the arlanda library for discovery, pool refresh, and on-chain simulation. The MPO `route_from_topology` in `engine.rs` is **left untouched** — the two solvers are independent binaries: `arlanda` (MPO/LM, existing) and `loopbot` (loop). No toggle needed; run whichever binary.
 
 **Files:**
-- Modify: `src/engine.rs` (`route_from_topology` ~lines 501-818)
+- Create: `src/discovery_setup.rs` (discovery wiring shared by both binaries)
+- Modify: `src/lib.rs` (add `pub mod discovery_setup;`)
+- Modify: `src/main.rs` (call the shared helper instead of its inline block)
+- Modify: `src/engine.rs` (add a thin public `discover_and_refresh` — additive only)
+- Create: `src/bin/loopbot.rs`
 
-- [ ] **Step 1: Add the `StrategyOutput` struct**
+- [ ] **Step 1: Extract discovery wiring into `src/discovery_setup.rs`**
 
-In `src/engine.rs`, above `impl<P: Provider ...> Engine<P>`:
+Create `src/discovery_setup.rs` and **relocate** `main.rs`'s discovery-setup block into it, parameterized on `(engine, chain)`. That block is the subgraph-URL building (`subgraph_url`, `v3_subgraph_url`, `v4_subgraph_url`, `velodrome_subgraph_url`, `velodrome_slipstream_subgraph_url`, `velodrome_v2_subgraph_url`) plus all the `engine.add_discovery(...)` calls and the `chain_uses_slipstream` routing. Move it **verbatim** (preserving the OP/Base Slipstream routing) into:
 
 ```rust
-/// Output of a routing strategy (loop solver or MPO), consumed by the shared
-/// downstream (on-chain simulation + RouteReport build).
-struct StrategyOutput {
-    /// Candidate cycles to validate on-chain.
-    cycles: Vec<Vec<TradeInstruction>>,
-    /// Flattened legs (RouteReport.raw_mpo_instructions).
-    raw_instructions: Vec<TradeInstruction>,
-    /// Pool set the cycles were produced against (MPO may have filtered it).
-    pools: Vec<AnyPool>,
-    /// Warm-start log-prices by token (empty for the loop path).
-    solution_map: HashMap<Address, f64>,
+use alloy::providers::Provider;
+use crate::engine::{Chain, Engine};
+use crate::constants;
+
+/// Register all configured pool-discovery sources for `chain` on `engine`.
+/// Shared by the `arlanda` (MPO) and `loopbot` (loop) binaries so both solvers
+/// see an identical pool set.
+pub fn configure_discoveries<P: Provider + Clone + 'static>(engine: &mut Engine<P>, chain: Chain) {
+    let config = constants::get_config(chain);
+    // <relocated main.rs discovery block: build the *_subgraph_url values from
+    //  env overrides / config ids via constants::build_subgraph_url(id, KEY),
+    //  then engine.add_discovery(...) for V2/V3/V4 + Velodrome Slipstream +
+    //  VelodromeV2Messari, preserving the `chain_uses_slipstream` routing.>
+    let _ = config; // referenced by the relocated block
 }
 ```
 
-- [ ] **Step 2: Add `route_via_loop_solver`**
+Then add `pub mod discovery_setup;` to `src/lib.rs` and re-export: `pub use discovery_setup::configure_discoveries;`.
 
-Add a method on the `Engine` impl. It needs no oracle/RPC:
+- [ ] **Step 2: Make `main.rs` call the shared helper, then build**
 
-```rust
-fn route_via_loop_solver(
-    &self,
-    pools: Vec<AnyPool>,
-    profit_token: Address,
-) -> StrategyOutput {
-    use crate::loop_solver::{LoopSolver, LoopSolverConfig};
-    let sol = LoopSolver::new(&pools, profit_token, LoopSolverConfig::default()).solve();
-    tracing::info!("loop solver produced {} candidate cycles", sol.cycles.len());
-    StrategyOutput {
-        cycles: sol.cycles,
-        raw_instructions: sol.raw_instructions,
-        pools,
-        solution_map: HashMap::new(),
-    }
-}
-```
-
-- [ ] **Step 3: Extract the existing MPO path into `route_via_mpo`**
-
-Move the existing body of `route_from_topology` that runs the solver — from `let mut solver = Solver::new(...)` (~line 528) through the production of `reconstructed_cycles` (the `decompose_flow_with_pools` call, ~line 630) and `instructions` and `solution_map` — into a new async method:
+In `src/main.rs`, delete the inline discovery-setup block (the one you relocated) and replace it with:
 
 ```rust
-async fn route_via_mpo<C: Provider>(
-    &self,
-    pools: Vec<AnyPool>,
-    profit_token: Address,
-    config: &SolverConfig,
-    chainlink_provider: &C,
-    warm_start: Option<&HashMap<Address, f64>>,
-) -> Result<StrategyOutput, ArlandaError> {
-    // ... existing Solver::new + fetch_initial_log_prices_with_fallback +
-    // solve_marginal_prices + extract_arbitrage + decompose_flow_with_pools ...
-    // (relocate the current code verbatim; it already computes `instructions`,
-    //  `reconstructed_cycles`, `solution_map`, and the filtered `solver.pools`.)
-    Ok(StrategyOutput {
-        cycles: reconstructed_cycles,
-        raw_instructions: instructions,
-        pools: solver.pools.clone(),
-        solution_map,
-    })
-}
+    arlanda::discovery_setup::configure_discoveries(&mut engine, chain);
 ```
-
-Keep the existing diagnostics/JSON dumps inside this method.
-
-- [ ] **Step 4: Extract the shared downstream into `finalize_route`**
-
-Move the per-cycle on-chain simulation + profitability filter + `RouteReport` build (current ~lines 634-817) into:
-
-```rust
-async fn finalize_route(
-    &self,
-    out: StrategyOutput,
-    profit_token: Address,
-) -> Result<(RouteReport, HashMap<Address, f64>), ArlandaError> {
-    let provider = &self.enumerator.provider;
-    let pool_idx = tx_decomposer::build_pool_index(&out.pools);
-    let mut final_reconstructed_cycles = Vec::new();
-    let mut estimated_net_profit_u256 = U256::ZERO;
-
-    for cycle in out.cycles.iter() {
-        let valid = !cycle.is_empty()
-            && cycle[0].token_in == profit_token
-            && cycle.last().map(|l| l.token_out) == Some(profit_token)
-            && cycle.windows(2).all(|w| w[0].token_out == w[1].token_in);
-        if !valid { continue; }
-        if tx_decomposer::simulate_cycle_amount_indexed(cycle[0].amount_in, cycle, &pool_idx).is_err() { continue; }
-        let (final_out, simulated_legs) =
-            match tx_decomposer::simulate_cycle_amount_onchain(cycle[0].amount_in, cycle, &out.pools, provider).await {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-        if final_out <= cycle[0].amount_in { continue; }
-        let profit = final_out - cycle[0].amount_in;
-        estimated_net_profit_u256 = estimated_net_profit_u256.saturating_add(profit);
-        final_reconstructed_cycles.push(simulated_legs);
-    }
-
-    if final_reconstructed_cycles.is_empty() {
-        return Err(ArlandaError::NoArbitrageFound);
-    }
-
-    let pool_info: HashMap<Address, (DexType, u32)> = out.pools.iter().map(|p| {
-        let meta = p.metadata();
-        let fee = if let AnyPool::UniswapV3(v3) = p { v3.fee_ppm } else { 0 };
-        (meta.id, (meta.dex_type, fee))
-    }).collect();
-
-    let report = RouteReport {
-        instructions: final_reconstructed_cycles,
-        raw_mpo_instructions: out.raw_instructions,
-        profit_token,
-        estimated_net_profit: estimated_net_profit_u256,
-        pool_info,
-        pools: out.pools,
-    };
-    Ok((report, out.solution_map))
-}
-```
-
-> This drops the price-normalized profit weighting from the MPO path. Profit is now in raw `profit_token` wei (profit_token price = 1.0 by definition), which matches the previous behavior for the profit token. Keep any tracing you want; remove the now-unused `prices_for_extract` references from the downstream.
-
-- [ ] **Step 5: Rewrite `route_from_topology` body to wire the toggle**
-
-Replace the body after the dust-liquidity filter with:
-
-```rust
-    // === Strategy selection — comment ONE line to switch ===
-    let out = self.route_via_loop_solver(pools, profit_token);
-    // let out = self.route_via_mpo(pools, profit_token, &config, chainlink_provider, warm_start).await?;
-
-    self.finalize_route(out, profit_token).await
-```
-
-Keep the `SolverConfig` setup above it so the MPO line compiles when uncommented. The loop line ignores `chainlink_provider`/`warm_start`/`config`; silence unused warnings with `let _ = (&config, chainlink_provider, warm_start);` when the loop path is active.
-
-- [ ] **Step 6: Build**
 
 Run: `cargo build --bin arlanda 2>&1 | grep -E "^error" | head; echo done`
-Expected: `done` with no `error` lines. Fix any moved-code reference errors (types/vars) until it builds.
+Expected: `done`, no `error` lines (the existing `arlanda` binary still wires the same discoveries).
 
-- [ ] **Step 7: Commit**
+- [ ] **Step 3: Add `Engine::discover_and_refresh` (thin, additive)**
+
+In `src/engine.rs`, add a public method on the `Engine` impl (it reuses the existing private `discover_topology` + the enumerator refresh; the dust filter mirrors `route_from_topology`):
+
+```rust
+/// Discover the pool topology, refresh reserves, and drop dust V3 pools.
+/// Used by the loop-solver binary; leaves the MPO route path untouched.
+pub async fn discover_and_refresh(
+    &self,
+    chain: Chain,
+    profit_token: Address,
+) -> Result<Vec<AnyPool>, ArlandaError> {
+    let mut pools = self.discover_topology(chain, profit_token).await;
+    if pools.is_empty() {
+        return Ok(pools);
+    }
+    self.enumerator.refresh_pools(&mut pools).await?;
+    let min_v3_liquidity: u128 = 1_000_000_000_000u128;
+    pools.retain(|p| match p {
+        AnyPool::UniswapV3(v3) => v3.liquidity >= min_v3_liquidity,
+        _ => true,
+    });
+    Ok(pools)
+}
+```
+
+- [ ] **Step 4: Create the `loopbot` binary**
+
+Create `src/bin/loopbot.rs` (Cargo auto-discovers `src/bin/*.rs`; no Cargo.toml change needed):
+
+```rust
+//! `loopbot`: standalone loop-solver entry point. Reuses the arlanda library for
+//! discovery, pool refresh, and on-chain simulation. The MPO `arlanda` binary is
+//! left untouched — run `cargo run --bin loopbot` to use the loop solver.
+
+use alloy::primitives::{Address, U256};
+use alloy::providers::ProviderBuilder;
+use url::Url;
+use arlanda::{Chain, Engine, constants};
+use arlanda::loop_solver::{LoopSolver, LoopSolverConfig};
+use arlanda::discovery_setup::configure_discoveries;
+use arlanda::tx_decomposer;
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt::init();
+
+    let chain = std::env::var("CHAIN").ok().map(|s| match s.to_lowercase().as_str() {
+        "arbitrum" => Chain::Arbitrum,
+        "optimism" => Chain::Optimism,
+        "base" => Chain::Base,
+        "polygon" => Chain::Polygon,
+        _ => Chain::Ethereum,
+    }).unwrap_or(Chain::Ethereum);
+    let config = constants::get_config(chain);
+
+    let rpc_url = std::env::var("RPC_URL")
+        .unwrap_or_else(|_| config.default_rpc_endpoints[0].to_string());
+    let provider = ProviderBuilder::new()
+        .connect_http(Url::parse(&rpc_url).expect("invalid RPC_URL"));
+
+    let profit_token: Address = std::env::var("PROFIT_TOKEN").ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(config.weth);
+
+    let mut engine = Engine::new(provider.clone());
+    configure_discoveries(&mut engine, chain);
+
+    let pools = match engine.discover_and_refresh(chain, profit_token).await {
+        Ok(p) => p,
+        Err(e) => { eprintln!("discover/refresh failed: {e}"); return; }
+    };
+    println!("loopbot: {} pools after refresh (chain={:?}, profit_token={:?})",
+        pools.len(), chain, profit_token);
+
+    let sol = LoopSolver::new(&pools, profit_token, LoopSolverConfig::default()).solve();
+    println!("loopbot: {} candidate cycles from loop solver", sol.cycles.len());
+
+    let mut ok = 0usize;
+    let mut profit_total = U256::ZERO;
+    for cycle in &sol.cycles {
+        match tx_decomposer::simulate_cycle_amount_onchain(cycle[0].amount_in, cycle, &pools, &provider).await {
+            Ok((out, _)) if out > cycle[0].amount_in => {
+                let p = out - cycle[0].amount_in;
+                profit_total = profit_total.saturating_add(p);
+                ok += 1;
+                println!("  profitable: hops={}, in={}, out={}, profit={}",
+                    cycle.len(), cycle[0].amount_in, out, p);
+            }
+            _ => {}
+        }
+    }
+    println!("loopbot: {ok} on-chain-profitable cycles; total profit {profit_total} (profit_token wei)");
+}
+```
+
+- [ ] **Step 5: Build both binaries**
+
+Run: `cargo build 2>&1 | grep -E "^error" | head; echo done`
+Expected: `done`, no `error` lines (both `arlanda` and `loopbot` compile).
+
+- [ ] **Step 6: Commit**
 
 ```bash
-git add src/engine.rs
-git commit -m "feat: swappable loop/MPO strategy in route_from_topology (one-line toggle)"
+git add src/discovery_setup.rs src/lib.rs src/main.rs src/engine.rs src/bin/loopbot.rs
+git commit -m "feat: loopbot binary (loop solver) reusing discovery/refresh/sim; extract discovery_setup"
 ```
 
 ---
 
 ## Task 4: End-to-end verification (manual)
 
-- [ ] **Step 1: Run with the loop solver (default)**
-
-Run (mainnet fork must be reachable, or set CHAIN/RPC accordingly):
-```bash
-RUST_LOG=info CHAIN=optimism cargo run --bin arlanda 2>&1 | grep -E "loop solver produced|pools after liquidity filter|cycle simulation|estimated profit|no arbitrage|Engine flow failed" | head
-```
-Expected: see `loop solver produced N candidate cycles`, refresh completes, downstream runs (either profitable cycles or a clean `no arbitrage route found` — not a panic/Multicall error).
-
-- [ ] **Step 2: Toggle back to MPO and confirm parity**
-
-In `src/engine.rs`, comment the loop line and uncomment the MPO line (Step 5). Rebuild and run the same command. Expected: the original LM path runs (`LM Iter 0 ...`) end-to-end. Then revert to the loop line as the default.
-
-- [ ] **Step 3: Commit any toggle-default decision**
+- [ ] **Step 1: Run the loop solver**
 
 ```bash
-git add src/engine.rs
-git commit -m "chore: default route_from_topology to loop solver"
+RUST_LOG=info CHAIN=optimism cargo run --bin loopbot 2>&1 | grep -E "loopbot:|profitable:|discover/refresh failed|panicked" | head -20
 ```
+Expected: `loopbot: N pools after refresh`, `loopbot: M candidate cycles`, then either `profitable:` lines or `0 on-chain-profitable cycles` — not a panic. (On a quiet block, 0 profitable is a legitimate result.)
+
+- [ ] **Step 2: Sanity-check against the MPO binary**
+
+```bash
+RUST_LOG=info CHAIN=optimism cargo run --bin arlanda 2>&1 | grep -E "extracted|cycle simulation|no arbitrage|Engine flow failed" | head
+```
+Expected: the original MPO/LM path still runs (untouched). The two binaries are independent; differing cycle counts are expected (loop enumerates cycles directly; MPO solves marginal prices).
+
+- [ ] **Step 3: Finish the branch**
+
+Use `superpowers:finishing-a-development-branch` to decide merge/PR/keep for `feature/loop-solver`.
 
 ---
 
 ## Self-Review Notes
 
-- **Spec coverage:** This plan implements the spec's core (negative-cycle enumeration + input optimization + swappable strategy + shared downstream). Deferred by design: `Pool::spot_rate` analytic rates (Task 1 keeps topology's probe-based rate; candidates are only ranked — sizing + on-chain sim determine actual profit), GPU/wgpu sizing, and auto pool-count threshold (replaced by the one-line toggle per user request). These are follow-up plans.
-- **Type consistency:** `StrategyOutput` fields are produced identically by both `route_via_loop_solver` and `route_via_mpo` and consumed by `finalize_route`. `LoopSolution` → `StrategyOutput` mapping is 1:1.
-- **Placeholder check:** `route_via_mpo` Step 3 relocates existing code rather than reproducing ~300 lines; the engineer moves the current `route_from_topology` body verbatim. All NEW code (loop_solver, finalize_route, toggle) is shown in full.
+- **Spec coverage:** Implements the spec's core (negative-cycle enumeration + input optimization) as an isolated binary. Deferred by design: `Pool::spot_rate` analytic rates (Task 1 keeps topology's probe-based rate; candidates are only ranked — sizing + on-chain sim determine actual profit), GPU/wgpu sizing, auto pool-count threshold. The one-line in-engine toggle was dropped in favor of a **separate binary** (`loopbot`) per the user's "separate files / separate branch" decision — the MPO `engine.rs` route is untouched.
+- **Type consistency:** `loopbot` consumes `LoopSolver::solve() -> LoopSolution { cycles, raw_instructions }` (Task 2) and `tx_decomposer::simulate_cycle_amount_onchain` (existing, public). `Engine::discover_and_refresh` returns `Vec<AnyPool>` consumed directly by `LoopSolver::new`.
+- **Placeholder check:** `configure_discoveries` Step 1 relocates the existing main.rs discovery block (large, existing) rather than reproducing it; its signature + call site are shown. All other NEW code (`discover_and_refresh`, `loopbot.rs`) is shown in full.
