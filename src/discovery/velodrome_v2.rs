@@ -4,10 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::errors::ArlandaError;
 use crate::engine::Chain;
 use crate::pool::AnyPool;
-use crate::pools::{
-    VelodromeV2VolatilePool, VelodromeV2StablePool,
-    VelodromeSlipstreamPool,
-};
+use crate::pools::{VelodromeV2VolatilePool, VelodromeV2StablePool};
 use super::PoolDiscovery;
 
 pub struct VelodromeDiscovery {

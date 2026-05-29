@@ -11,15 +11,11 @@ pub struct LoopSolverConfig {
     pub max_hops: usize,
     pub max_candidates: usize,
     pub search_budget: usize,
-    pub size_search_iters: usize,
-    /// Minimum optimal-input profit (in profit_token raw units / wei) for a cycle
-    /// to be kept. 0.0 keeps every strictly-profitable cycle.
-    pub min_profit: f64,
 }
 
 impl Default for LoopSolverConfig {
     fn default() -> Self {
-        Self { max_hops: 8, max_candidates: 64, search_budget: 50_000, size_search_iters: 60, min_profit: 0.0 }
+        Self { max_hops: 8, max_candidates: 64, search_budget: 50_000 }
     }
 }
 
@@ -45,7 +41,6 @@ impl<'a> LoopSolver<'a> {
             max_candidates: self.cfg.max_candidates,
             max_hops: self.cfg.max_hops,
             search_budget: self.cfg.search_budget,
-            overlap_threshold: 0.7,
             allowed_tokens: None,
         };
         let graph = topology::build_graph(self.pools, &topo_cfg);
