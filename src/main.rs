@@ -1181,26 +1181,43 @@ async fn broadcast_cycles_parallel(
 /// handles those).
 fn cycle_to_legs(
     cycle: &[TradeInstruction],
-    pool_info: &HashMap<Address, (DexType, u32)>,
+    pools: &[arlanda::pool::AnyPool],
     chain: Chain,
 ) -> Option<Vec<IDragonArbExecutor::Leg>> {
+    use arlanda::pool::AnyPool;
     let v2_router = constants::DRAGONSWAP_V2_ROUTER;
     let v3_router = constants::uniswap_v3_router(chain);
+    let by_id: HashMap<Address, &AnyPool> = pools.iter().map(|p| (p.metadata().id, p)).collect();
+
     let mut legs = Vec::with_capacity(cycle.len());
     for leg in cycle {
-        let (dex, fee) = pool_info.get(&leg.pool_id).copied()?;
-        let (kind, router, fee_u24) = match dex {
-            DexType::UniswapV2 => (0u8, v2_router, 0u32),
-            DexType::UniswapV3 => (1u8, v3_router, fee),
-            _ => return None, // executor handles only V2/V3
+        let pool = by_id.get(&leg.pool_id)?;
+        let meta = pool.metadata();
+        let kaia_leg = match meta.dex_type {
+            DexType::UniswapV2 => IDragonArbExecutor::Leg {
+                kind: 0, router: v2_router, tokenIn: leg.token_in, tokenOut: leg.token_out,
+                fee: alloy::primitives::Uint::<24, 1>::ZERO,
+            },
+            DexType::UniswapV3 => IDragonArbExecutor::Leg {
+                kind: 1, router: v3_router, tokenIn: leg.token_in, tokenOut: leg.token_out,
+                fee: alloy::primitives::Uint::<24, 1>::from(meta.fee_ppm),
+            },
+            DexType::KlaySwap => {
+                // KLAYswap: router = the pool (exchange) itself; tokenIn/Out are
+                // the pool's ON-CHAIN tokens (0x0 for the native-KAIA side) so the
+                // executor can wrap/unwrap at that boundary.
+                let AnyPool::KlaySwap(ks) = pool else { return None };
+                IDragonArbExecutor::Leg {
+                    kind: 2,
+                    router: leg.pool_id,
+                    tokenIn: ks.onchain_token(leg.token_in)?,
+                    tokenOut: ks.onchain_token(leg.token_out)?,
+                    fee: alloy::primitives::Uint::<24, 1>::ZERO,
+                }
+            }
+            _ => return None, // executor handles only V2/V3/KLAYswap
         };
-        legs.push(IDragonArbExecutor::Leg {
-            kind,
-            router,
-            tokenIn: leg.token_in,
-            tokenOut: leg.token_out,
-            fee: alloy::primitives::Uint::<24, 1>::from(fee_u24),
-        });
+        legs.push(kaia_leg);
     }
     Some(legs)
 }
@@ -1269,27 +1286,32 @@ async fn broadcast_cycles_kaia(
         Err(e) => { eprintln!("  balance check failed: {}; aborting", e); return; }
     }
 
-    let approve_data = IERC20::approveCall { spender: executor, amount: U256::MAX }.abi_encode();
+    let simulate_only = std::env::var("KAIA_SIMULATE_ONLY").is_ok();
     let nonce = match wprovider.get_transaction_count(from).await {
         Ok(n) => n, Err(e) => { eprintln!("nonce fetch failed: {}", e); return; }
     };
-    let approve_tx = TransactionRequest {
-        from: Some(from), to: Some(TxKind::Call(profit_token)),
-        input: TransactionInput::new(approve_data.into()),
-        gas: Some(120_000), nonce: Some(nonce),
-        max_fee_per_gas: Some(max_fee), max_priority_fee_per_gas: Some(prio),
-        ..Default::default()
-    };
-    match wprovider.send_transaction(approve_tx).await {
-        Ok(p) => { let _ = p.get_receipt().await; println!("  approved executor for start token"); }
-        Err(e) => { eprintln!("  approve failed: {}; aborting", e); return; }
+    // Approve the executor for the start token. Skipped in simulate-only mode
+    // (the eth_call sim then relies on any existing allowance).
+    if !simulate_only {
+        let approve_data = IERC20::approveCall { spender: executor, amount: U256::MAX }.abi_encode();
+        let approve_tx = TransactionRequest {
+            from: Some(from), to: Some(TxKind::Call(profit_token)),
+            input: TransactionInput::new(approve_data.into()),
+            gas: Some(120_000), nonce: Some(nonce),
+            max_fee_per_gas: Some(max_fee), max_priority_fee_per_gas: Some(prio),
+            ..Default::default()
+        };
+        match wprovider.send_transaction(approve_tx).await {
+            Ok(p) => { let _ = p.get_receipt().await; println!("  approved executor for start token"); }
+            Err(e) => { eprintln!("  approve failed: {}; aborting", e); return; }
+        }
     }
 
     let mut next_nonce = nonce + 1;
     let mut ok = 0usize;
     for (i, cycle) in report.instructions.iter().enumerate() {
-        let Some(legs) = cycle_to_legs(cycle, &report.pool_info, chain) else {
-            println!("  cycle {}: skipped (non-V2/V3 leg)", i);
+        let Some(legs) = cycle_to_legs(cycle, &report.pools, chain) else {
+            println!("  cycle {}: skipped (unsupported leg type)", i);
             continue;
         };
         let start_amount = cycle.first().map(|l| l.amount_in).unwrap_or(U256::ZERO);
@@ -1301,6 +1323,35 @@ async fn broadcast_cycles_kaia(
             minOut: start_amount, // no-loss floor; executor reverts below this
             deadline: U256::from(deadline),
         }.abi_encode();
+
+        // Pre-execution simulation. Kaia has no Flashbots / private mempool, so
+        // there's no builder-side revert protection: a naive send burns gas if
+        // the cycle reverts (e.g. another searcher moved the pool, or our size
+        // is stale). eth_call runs the EXACT executeCycle (transferFrom + every
+        // swap leg + the minOut check) against current state without committing,
+        // returning the realized `out` or the revert. We send the real tx only
+        // when the sim succeeds. (A front-run between sim and send still just
+        // trips the executor's minOut floor → revert, losing gas but no principal.)
+        let sim_tx = TransactionRequest {
+            from: Some(from), to: Some(TxKind::Call(executor)),
+            input: TransactionInput::new(data.clone().into()),
+            ..Default::default()
+        };
+        match wprovider.call(sim_tx).await {
+            Ok(ret) => {
+                let out = U256::from_be_slice(ret.as_ref());
+                println!(
+                    "  cycle {}: eth_call OK — simulated out={} (start={}, net +{})",
+                    i, out, start_amount, out.saturating_sub(start_amount)
+                );
+            }
+            Err(e) => { println!("  cycle {}: eth_call reverted — skipping (no gas spent): {}", i, e); continue; }
+        }
+        if simulate_only {
+            println!("  cycle {}: KAIA_SIMULATE_ONLY set — not broadcasting", i);
+            continue;
+        }
+
         let tx = TransactionRequest {
             from: Some(from), to: Some(TxKind::Call(executor)),
             input: TransactionInput::new(data.into()),
@@ -2145,5 +2196,35 @@ mod tests {
 
         assert!(cycle_starts_with_v4(&v4_entry, &pool_info));
         assert!(!cycle_starts_with_v4(&v3_entry, &pool_info));
+    }
+
+    /// A KLAYswap leg must encode as kind=2, router=the pool itself, with the
+    /// native-KAIA side translated from graph WKAIA back to the 0x0 sentinel.
+    #[test]
+    fn klayswap_leg_maps_native_kaia_to_zero() {
+        use arlanda::pool::AnyPool;
+        use arlanda::pools::KlaySwapPool;
+        use arlanda::Chain;
+
+        let pool_id: Address = "0x00000000000000000000000000000000000000AA".parse().unwrap();
+        let ksp: Address = "0x5c74070FDeA071359b86082bd9f9b3dEaafbe32b".parse().unwrap();
+        // tokenA = 0x0 (native KAIA) -> graph token is WKAIA(Kairos); tokenB = KSP.
+        let pool = KlaySwapPool::new(
+            Chain::KaiaKairos, pool_id, Address::ZERO, ksp, 18, 18,
+            U256::from(1000u64), U256::from(2000u64), 3000,
+        );
+        let wkaia = arlanda::constants::get_config(Chain::KaiaKairos).weth;
+        let cycle = vec![TradeInstruction {
+            pool_id, token_in: wkaia, token_out: ksp,
+            amount_in: U256::from(1u64), amount_out: U256::ZERO,
+        }];
+        let pools = vec![AnyPool::KlaySwap(pool)];
+
+        let legs = cycle_to_legs(&cycle, &pools, Chain::KaiaKairos).expect("legs");
+        assert_eq!(legs.len(), 1);
+        assert_eq!(legs[0].kind, 2, "KLAYswap kind");
+        assert_eq!(legs[0].router, pool_id, "router = the KLAYswap pool itself");
+        assert_eq!(legs[0].tokenIn, Address::ZERO, "WKAIA graph token -> 0x0 native sentinel");
+        assert_eq!(legs[0].tokenOut, ksp);
     }
 }

@@ -36,18 +36,24 @@ sol! {
     }
 }
 
-/// Discovers KLAYswap pools by factory enumeration. Pools with either reserve
-/// below `min_reserve` (raw units) are skipped as dust.
+/// Discovers KLAYswap pools by factory enumeration. Pools whose reserves fall
+/// below a per-token, decimal-aware dust floor (~0.001 token on each side) are
+/// skipped.
 pub struct KlaySwapDiscovery {
     pub factory: Address,
-    pub min_reserve: U256,
 }
 
 impl KlaySwapDiscovery {
     pub fn new(factory: Address) -> Self {
-        // ~1e15 raw ≈ 0.001 of an 18-dec token; filters dead/dust pools.
-        Self { factory, min_reserve: U256::from(1_000_000_000_000_000u64) }
+        Self { factory }
     }
+}
+
+/// Decimal-aware dust floor for one side: ~0.001 of a `dec`-decimal token. A
+/// fixed RAW threshold (the old 1e15) is decimal-blind and wrongly discards the
+/// deepest low-decimal pools (6-dec oUSDT/oUSDC, 8-dec oWBTC).
+fn dust_floor(dec: u8) -> U256 {
+    U256::from(10u64).pow(U256::from(dec as u32)) / U256::from(1000u64)
 }
 
 const BATCH: usize = 100;
@@ -119,12 +125,15 @@ impl PoolDiscovery for KlaySwapDiscovery {
         let mut kept = 0usize;
         for m in metas.into_iter().flatten() {
             let (addr, ta, tb, fee, ra, rb) = m;
-            if ra < self.min_reserve || rb < self.min_reserve {
+            let (d0, d1) = (dec_of(ta), dec_of(tb));
+            // Decimal-aware dust floor (per side). Drops dead/dust pools without
+            // discarding deep low-decimal stable pools (the old raw 1e15 bug).
+            if ra < dust_floor(d0) || rb < dust_floor(d1) {
                 continue;
             }
             let fee_ppm: u32 = TryInto::<u64>::try_into(fee).unwrap_or(30) as u32 * 100; // 0.01% units -> ppm
             out.push(AnyPool::KlaySwap(KlaySwapPool::new(
-                chain, addr, ta, tb, dec_of(ta), dec_of(tb), ra, rb, fee_ppm,
+                chain, addr, ta, tb, d0, d1, ra, rb, fee_ppm,
             )));
             kept += 1;
         }
