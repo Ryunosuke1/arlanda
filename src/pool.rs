@@ -17,6 +17,7 @@ pub type PoolId = Address;
 pub enum DexType {
     UniswapV2,
     UniswapV3,
+    UniswapV4,
     Curve,
     Identity,
     Aave,
@@ -63,7 +64,7 @@ pub trait Pool: Send + Sync {
     fn tokens(&self) -> &[Address];
 }
 
-use crate::pools::{UniswapV2Pool, UniswapV3Pool, CurvePool, IdentityPool, AavePool, SkyPool,
+use crate::pools::{UniswapV2Pool, UniswapV3Pool, UniswapV4Pool, CurvePool, IdentityPool, AavePool, SkyPool,
     VelodromeV1VolatilePool, VelodromeV1StablePool,
     VelodromeV2VolatilePool, VelodromeV2StablePool,
     VelodromeSlipstreamPool
@@ -73,6 +74,7 @@ use crate::pools::{UniswapV2Pool, UniswapV3Pool, CurvePool, IdentityPool, AavePo
 pub enum AnyPool {
     UniswapV2(UniswapV2Pool),
     UniswapV3(UniswapV3Pool),
+    UniswapV4(UniswapV4Pool),
     Curve(CurvePool),
     Identity(IdentityPool),
     Aave(AavePool),
@@ -89,6 +91,7 @@ impl AnyPool {
         match self {
             Self::UniswapV2(p) => p.quote_swap(token_in, token_out, amount_in),
             Self::UniswapV3(p) => p.quote_swap(token_in, token_out, amount_in),
+            Self::UniswapV4(p) => p.quote_swap(token_in, token_out, amount_in),
             Self::Curve(p) => p.quote_swap(token_in, token_out, amount_in),
             Self::Identity(p) => p.quote_swap(token_in, token_out, amount_in),
             Self::Aave(p) => p.quote_swap(token_in, token_out, amount_in),
@@ -104,6 +107,7 @@ impl AnyPool {
         match self {
             Self::UniswapV2(p) => p.supports_pair(token_in, token_out),
             Self::UniswapV3(p) => p.supports_pair(token_in, token_out),
+            Self::UniswapV4(p) => p.supports_pair(token_in, token_out),
             Self::Curve(p) => p.supports_pair(token_in, token_out),
             Self::Identity(p) => p.supports_pair(token_in, token_out),
             Self::Aave(p) => p.supports_pair(token_in, token_out),
@@ -119,6 +123,7 @@ impl AnyPool {
         match self {
             Self::UniswapV2(p) => p.metadata(),
             Self::UniswapV3(p) => p.metadata(),
+            Self::UniswapV4(p) => p.metadata(),
             Self::Curve(p) => p.metadata(),
             Self::Identity(p) => p.metadata(),
             Self::Aave(p) => p.metadata(),
@@ -134,6 +139,7 @@ impl AnyPool {
         match self {
             Self::UniswapV2(p) => p.pool_type(),
             Self::UniswapV3(p) => p.pool_type(),
+            Self::UniswapV4(p) => p.pool_type(),
             Self::Curve(p) => p.pool_type(),
             Self::Identity(p) => p.pool_type(),
             Self::Aave(p) => p.pool_type(),
@@ -149,6 +155,7 @@ impl AnyPool {
         match self {
             Self::UniswapV2(p) => p.is_stale(),
             Self::UniswapV3(p) => p.is_stale(),
+            Self::UniswapV4(p) => p.is_stale(),
             Self::Curve(p) => p.is_stale(),
             Self::Identity(p) => p.is_stale(),
             Self::Aave(p) => p.is_stale(),
@@ -164,6 +171,7 @@ impl AnyPool {
         match self {
             Self::UniswapV2(p) => p.reserves(),
             Self::UniswapV3(p) => p.reserves(),
+            Self::UniswapV4(p) => p.reserves(),
             Self::Curve(p) => p.reserves(),
             Self::Identity(p) => p.reserves(),
             Self::Aave(p) => p.reserves(),
@@ -179,6 +187,7 @@ impl AnyPool {
         match self {
             Self::UniswapV2(p) => p.compute_delta(p0, p1),
             Self::UniswapV3(p) => p.compute_delta(p0, p1),
+            Self::UniswapV4(p) => p.compute_delta(p0, p1),
             Self::Curve(p) => p.compute_delta(p0, p1),
             Self::Identity(p) => p.compute_delta(p0, p1),
             Self::Aave(p) => p.compute_delta(p0, p1),
@@ -195,6 +204,7 @@ impl AnyPool {
         match self {
             Self::UniswapV2(p) => p.tokens(),
             Self::UniswapV3(p) => p.tokens(),
+            Self::UniswapV4(p) => p.tokens(),
             Self::Curve(p) => p.tokens(),
             Self::Identity(p) => p.tokens(),
             Self::Aave(p) => p.tokens(),
@@ -211,6 +221,7 @@ impl AnyPool {
         match self {
             Self::UniswapV2(p) => p.refresh(provider).await,
             Self::UniswapV3(p) => p.refresh(provider).await,
+            Self::UniswapV4(p) => p.refresh(provider).await,
             Self::Curve(p) => p.refresh(provider).await,
             Self::Identity(p) => p.refresh(provider).await,
             Self::Aave(p) => p.refresh(provider).await,
@@ -227,6 +238,7 @@ impl AnyPool {
         match self {
             Self::UniswapV2(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
             Self::UniswapV3(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
+            Self::UniswapV4(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
             Self::Curve(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
             Self::Identity(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
             Self::Aave(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
@@ -243,6 +255,7 @@ impl AnyPool {
         match self {
             Self::UniswapV2(p) => p.balance_of(provider, token).await,
             Self::UniswapV3(p) => p.balance_of(provider, token).await,
+            Self::UniswapV4(p) => p.balance_of(provider, token).await,
             Self::Curve(p) => p.balance_of(provider, token).await,
             Self::Identity(p) => p.balance_of(provider, token).await,
             Self::Aave(p) => p.balance_of(provider, token).await,

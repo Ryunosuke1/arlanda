@@ -18,9 +18,10 @@ async fn test_solver_mainnet_pools_converges() {
     let raw = include_str!("mainnet_pools.json");
     let dump: SolverDump = serde_json::from_str(raw).expect("invalid JSON");
 
-    assert!(dump.pools.len() > 10, "need >=10 pools, got {}", dump.pools.len());
+    let dump_pools = dump.pools();
+    assert!(dump_pools.len() > 10, "need >=10 pools, got {}", dump_pools.len());
 
-    let pools = load_pools(&dump.pools);
+    let pools = load_pools(dump_pools);
     let mut solver = Solver::new(pools, Chain::Ethereum).unwrap();
     let weth = constants::WETH_ADDRESS;
     let n_total = solver.tokens.len();
