@@ -943,16 +943,24 @@ async fn broadcast_cycles_flashbots(
         };
         if !sim_ok { continue; }
 
-        // 2) eth_sendBundle — only the cycles that simulated OK.
-        let send_body = serde_json::json!({
-            "jsonrpc":"2.0","id":1,"method":"eth_sendBundle",
-            "params":[{"txs":[raw],"blockNumber":block_hex}]
-        }).to_string();
-        match flashbots_post(&client, relay_url, &signer, &send_body).await {
-            Ok(v) => println!("  cycle {}: sent bundle (nonce {}, target {}) -> {}",
-                i, nonce, target_block, v.get("result").map(|r| r.to_string()).unwrap_or_else(|| v.to_string())),
-            Err(e) => println!("  cycle {}: eth_sendBundle failed: {}", i, e),
+        // 2) eth_sendBundle — only the cycles that simulated OK. Sepolia has few
+        // Flashbots-connected builders, so a single target block rarely lands;
+        // submit the bundle for each of the next FB_BLOCKS blocks to raise the
+        // odds one of them is built by a relay-connected builder.
+        const FB_BLOCKS: u64 = 6;
+        let mut last = String::new();
+        for b in target_block..target_block + FB_BLOCKS {
+            let send_body = serde_json::json!({
+                "jsonrpc":"2.0","id":1,"method":"eth_sendBundle",
+                "params":[{"txs":[raw],"blockNumber":format!("0x{:x}", b)}]
+            }).to_string();
+            match flashbots_post(&client, relay_url, &signer, &send_body).await {
+                Ok(v) => last = v.get("result").map(|r| r.to_string()).unwrap_or_else(|| v.to_string()),
+                Err(e) => { println!("  cycle {}: eth_sendBundle(block {}) failed: {}", i, b, e); }
+            }
         }
+        println!("  cycle {}: sent bundle (nonce {}, blocks {}..{}) -> {}",
+            i, nonce, target_block, target_block + FB_BLOCKS - 1, last);
     }
 }
 
