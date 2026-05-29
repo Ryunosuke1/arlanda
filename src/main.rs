@@ -947,9 +947,10 @@ async fn broadcast_cycles_flashbots(
         // Flashbots-connected builders, so a single target block rarely lands;
         // submit the bundle for each of the next FB_BLOCKS blocks to raise the
         // odds one of them is built by a relay-connected builder.
-        const FB_BLOCKS: u64 = 6;
+        let fb_blocks: u64 = std::env::var("FLASHBOTS_BLOCKS").ok()
+            .and_then(|s| s.parse().ok()).unwrap_or(6);
         let mut last = String::new();
-        for b in target_block..target_block + FB_BLOCKS {
+        for b in target_block..target_block + fb_blocks {
             let send_body = serde_json::json!({
                 "jsonrpc":"2.0","id":1,"method":"eth_sendBundle",
                 "params":[{"txs":[raw],"blockNumber":format!("0x{:x}", b)}]
@@ -960,7 +961,7 @@ async fn broadcast_cycles_flashbots(
             }
         }
         println!("  cycle {}: sent bundle (nonce {}, blocks {}..{}) -> {}",
-            i, nonce, target_block, target_block + FB_BLOCKS - 1, last);
+            i, nonce, target_block, target_block + fb_blocks - 1, last);
     }
 }
 
