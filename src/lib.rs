@@ -4,6 +4,7 @@ pub mod pools;
 pub mod enumerator;
 pub mod solver;
 pub mod engine;
+pub mod topology;
 pub mod discovery;
 pub mod tx_decomposer;
 pub mod accelerator;

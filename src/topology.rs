@@ -49,7 +49,7 @@ pub struct GraphEdge {
     pub weight: f64,
     pub raw_rate: f64,
     pub effective_rate: f64,
-    pub fee_bps: u32,
+    pub fee_ppm: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,14 +78,14 @@ pub struct TopologyReport {
     pub budget_exhausted: bool,
 }
 
-pub fn marginal_weight(rate: f64, fee_bps: u32) -> Option<(f64, f64)> {
-    if fee_bps > 10_000 {
+pub fn marginal_weight(rate: f64, fee_ppm: u32) -> Option<(f64, f64)> {
+    if fee_ppm > 1_000_000 {
         return None;
     }
     if !rate.is_finite() || rate <= 0.0 {
         return None;
     }
-    let fee_factor = (1.0 - fee_bps as f64 / 10_000.0).max(0.0);
+    let fee_factor = (1.0 - fee_ppm as f64 / 1_000_000.0).max(0.0);
     let effective_rate = rate * fee_factor;
     if !effective_rate.is_finite() || effective_rate <= 0.0 {
         return None;
@@ -124,7 +124,7 @@ pub fn build_graph(pools: &[AnyPool], config: &TopologyConfig) -> PoolGraph {
             if q.amount_out > U256::ZERO {
                 let mut rate = u256_to_f64(q.amount_out) / u256_to_f64(probe_0_to_1);
                 rate *= 10.0f64.powi(meta.token0_decimals as i32 - meta.token1_decimals as i32);
-                if let Some((weight, effective_rate)) = marginal_weight(rate, meta.fee_bps) {
+                if let Some((weight, effective_rate)) = marginal_weight(rate, meta.fee_ppm) {
                     edges.push(GraphEdge {
                         from: meta.tokens[0],
                         to: meta.tokens[1],
@@ -132,7 +132,7 @@ pub fn build_graph(pools: &[AnyPool], config: &TopologyConfig) -> PoolGraph {
                         weight,
                         raw_rate: rate,
                         effective_rate,
-                        fee_bps: meta.fee_bps,
+                        fee_ppm: meta.fee_ppm,
                     });
                 }
             }
@@ -143,7 +143,7 @@ pub fn build_graph(pools: &[AnyPool], config: &TopologyConfig) -> PoolGraph {
             if q.amount_out > U256::ZERO {
                 let mut rate = u256_to_f64(q.amount_out) / u256_to_f64(probe_1_to_0);
                 rate *= 10.0f64.powi(meta.token1_decimals as i32 - meta.token0_decimals as i32);
-                if let Some((weight, effective_rate)) = marginal_weight(rate, meta.fee_bps) {
+                if let Some((weight, effective_rate)) = marginal_weight(rate, meta.fee_ppm) {
                     edges.push(GraphEdge {
                         from: meta.tokens[1],
                         to: meta.tokens[0],
@@ -151,7 +151,7 @@ pub fn build_graph(pools: &[AnyPool], config: &TopologyConfig) -> PoolGraph {
                         weight,
                         raw_rate: rate,
                         effective_rate,
-                        fee_bps: meta.fee_bps,
+                        fee_ppm: meta.fee_ppm,
                     });
                 }
             }
@@ -514,8 +514,44 @@ mod tests {
 
     #[test]
     fn test_marginal_weight() {
-        let (w, eff) = marginal_weight(1.01, 30).unwrap();
+        let (w, eff) = marginal_weight(1.01, 3000).unwrap();
         assert!(w < 0.0);
         assert!(eff > 1.0);
+    }
+
+    use crate::pool::AnyPool;
+    use crate::pools::UniswapV2Pool;
+    use crate::engine::Chain;
+    use alloy::primitives::{Address, U256};
+
+    fn v2(id: u8, t0: u8, t1: u8, r0: u128, r1: u128) -> AnyPool {
+        AnyPool::UniswapV2(UniswapV2Pool::new(
+            Chain::Ethereum,
+            Address::repeat_byte(id),
+            Address::repeat_byte(t0),
+            Address::repeat_byte(t1),
+            18, 18,
+            U256::from(r0), U256::from(r1),
+        ))
+    }
+
+    #[test]
+    fn test_discovers_triangle_arbitrage() {
+        // Each leg has a 2:1 reserve imbalance. Reserves are large (1e18 scale) so
+        // the probe (reserve/1_000_000) is large enough that integer division in the
+        // AMM quote does not truncate the fractional rate to 1.0. With raw_rate ≈ 2.0
+        // per hop and fee_factor = 0.997, effective_rate ≈ 1.994, weight ≈ -0.69 < 0,
+        // so the three-hop product >> 1 and a negative cycle must be found.
+        let r: u128 = 1_000_000_000_000_000_000; // 1e18
+        let pools = vec![
+            v2(1, 1, 2, r, 2 * r),
+            v2(2, 2, 3, r, 2 * r),
+            v2(3, 3, 1, r, 2 * r),
+        ];
+        let cfg = TopologyConfig::unfiltered();
+        let graph = build_graph(&pools, &cfg);
+        let (cycles, _report) = discover_candidates(&graph, &cfg);
+        assert!(!cycles.is_empty(), "expected at least one negative cycle");
+        assert!(cycles.iter().all(|c| c.total_weight < 0.0));
     }
 }
