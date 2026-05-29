@@ -14,11 +14,14 @@ pub struct LoopSolverConfig {
     pub max_candidates: usize,
     pub search_budget: usize,
     pub size_search_iters: usize,
+    /// Minimum optimal-input profit (in profit_token raw units / wei) for a cycle
+    /// to be kept. 0.0 keeps every strictly-profitable cycle.
+    pub min_profit: f64,
 }
 
 impl Default for LoopSolverConfig {
     fn default() -> Self {
-        Self { max_hops: 8, max_candidates: 64, search_budget: 50_000, size_search_iters: 60 }
+        Self { max_hops: 8, max_candidates: 64, search_budget: 50_000, size_search_iters: 60, min_profit: 0.0 }
     }
 }
 
@@ -48,16 +51,30 @@ impl<'a> LoopSolver<'a> {
             allowed_tokens: None,
         };
         let graph = topology::build_graph(self.pools, &topo_cfg);
-        let (candidates, _report) = topology::discover_candidates(&graph, &topo_cfg);
+        tracing::info!(
+            "loop_solver: graph {} nodes / {} edges (from {} pools)",
+            graph.tokens.len(), graph.edges.len(), self.pools.len()
+        );
+        let candidates = topology::discover_candidates_from(&graph, &topo_cfg, self.profit_token);
+        tracing::info!(
+            "loop_solver: {} profit_token-anchored candidate cycles",
+            candidates.len()
+        );
 
         let pool_idx = tx_decomposer::build_pool_index(self.pools);
         let mut out = LoopSolution::default();
+        let mut no_profit_token = 0usize;
+        let mut unprofitable = 0usize;
         for cand in &candidates {
-            let Some(routing) = self.build_routing(cand) else { continue; };
-            let Some(sized) = self.optimize_size(&routing, &pool_idx) else { continue; };
+            let Some(routing) = self.build_routing(cand) else { no_profit_token += 1; continue; };
+            let Some(sized) = self.optimize_size(&routing, &pool_idx) else { unprofitable += 1; continue; };
             out.raw_instructions.extend(sized.iter().cloned());
             out.cycles.push(sized);
         }
+        tracing::info!(
+            "loop_solver: {} sized cycles ({} skipped: no profit_token, {} skipped: unprofitable size)",
+            out.cycles.len(), no_profit_token, unprofitable
+        );
         out
     }
 
@@ -120,7 +137,7 @@ impl<'a> LoopSolver<'a> {
                 best_k = k;
             }
         }
-        if best_p <= 0.0 {
+        if best_p <= 0.0 || best_p < self.cfg.min_profit {
             return None;
         }
 
