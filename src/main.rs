@@ -1052,6 +1052,7 @@ async fn main() {
             "optimism" => Chain::Optimism,
             "base" => Chain::Base,
             "polygon" => Chain::Polygon,
+            "sepolia" => Chain::Sepolia,
             _ => Chain::Ethereum,
         })
         .unwrap_or(Chain::Ethereum);

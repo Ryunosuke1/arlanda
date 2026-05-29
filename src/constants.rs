@@ -126,6 +126,26 @@ pub const POLYGON_CONFIG: ChainConfig = ChainConfig {
     ],
 };
 
+// --- Ethereum Sepolia (testnet) ---
+pub const SEPOLIA_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Sepolia,
+    weth: address!("fff9976782d46cc05630d1f6ebab18b2324d6b14"),
+    usdc: address!("1c7d4b196cb0c7b01d743fbc6116a902379c7238"),
+    usds: None,
+    susds: None,
+    uniswap_v2_subgraph_id: None,
+    uniswap_v3_subgraph_id: Some("2vXTcbEvA3TGTufatwRVUXQjJZDKCHmzZmZKYYXxaeeR"),
+    uniswap_v4_subgraph_id: Some("7KUyzQckjY261mNAtcBp6yof6Vfxhsge7M4K3CDFopdQ"),
+    velodrome_subgraph_id: None,
+    velodrome_v2_subgraph_id: None,
+    chainlink_feed_registry: None,
+    default_rpc_endpoints: &[
+        "https://ethereum-sepolia-rpc.publicnode.com",
+        "https://sepolia.drpc.org",
+        "https://rpc.sepolia.org",
+    ],
+};
+
 /// Get the configuration for a specific chain.
 pub fn get_config(chain: Chain) -> &'static ChainConfig {
     match chain {
@@ -134,6 +154,7 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Optimism => &OPTIMISM_CONFIG,
         Chain::Base => &BASE_CONFIG,
         Chain::Polygon => &POLYGON_CONFIG,
+        Chain::Sepolia => &SEPOLIA_CONFIG,
     }
 }
 
