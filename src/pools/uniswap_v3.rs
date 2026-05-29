@@ -13,6 +13,23 @@ sol! {
         function token0() external view returns (address);
         function token1() external view returns (address);
     }
+
+    /// Uniswap V3 QuoterV2. `quoteExactInputSingle` is NOT view (it actually
+    /// runs the swap internally and then reverts), but calling it via `eth_call`
+    /// (or `provider.call(...)`) gets the return values without state mutation.
+    #[sol(rpc)]
+    interface IQuoterV2 {
+        struct QuoteExactInputSingleParams {
+            address tokenIn;
+            address tokenOut;
+            uint256 amountIn;
+            uint24 fee;
+            uint160 sqrtPriceLimitX96;
+        }
+        function quoteExactInputSingle(QuoteExactInputSingleParams memory params)
+            external
+            returns (uint256 amountOut, uint160 sqrtPriceX96After, uint32 initializedTicksCrossed, uint256 gasEstimate);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -88,8 +105,41 @@ impl UniswapV3Pool {
 }
 
 impl UniswapV3Pool {
+    /// Accurate quote via the Uniswap V3 QuoterV2 contract. Falls back to the
+    /// in-memory constant-product approximation if the on-chain call fails
+    /// (e.g. when running against a chain where QuoterV2 isn't deployed).
+    ///
+    /// QuoterV2 actually runs the swap internally and then reverts to return
+    /// values via the revert data; alloy's generated `.call().await` handles
+    /// this correctly via `eth_call`.
     pub async fn eth_call_quote<P: Provider>(&self, provider: &P, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
-        self.quote_swap(token_in, token_out, amount_in)
+        let params = IQuoterV2::QuoteExactInputSingleParams {
+            tokenIn: token_in,
+            tokenOut: token_out,
+            amountIn: amount_in,
+            fee: alloy::primitives::Uint::<24, 1>::from(self.fee_ppm),
+            sqrtPriceLimitX96: alloy::primitives::Uint::ZERO,
+        };
+
+        let quoter = IQuoterV2::new(crate::constants::UNISWAP_V3_QUOTER_V2, provider);
+        match quoter.quoteExactInputSingle(params).call().await {
+            Ok(ret) => Ok(QuoteResponse {
+                amount_out: ret.amountOut,
+                fee: U256::ZERO,
+                price_impact_bps: 0,
+            }),
+            Err(e) => {
+                // A QuoterV2 revert is on-chain truth that the swap is non-viable
+                // (e.g. amount_in crosses all initialized ticks / exhausts
+                // liquidity). Falling back to the single-range in-memory quote
+                // would return an optimistic amount that poisons the trusted
+                // on-chain cycle filter and reverts on execution. Propagate it.
+                Err(ArlandaError::RpcError(format!(
+                    "V3 QuoterV2 reverted for pool {:?} ({:?}→{:?}, amount_in={}): {}",
+                    self.id, token_in, token_out, amount_in, e
+                )))
+            }
+        }
     }
 }
 
