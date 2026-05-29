@@ -869,7 +869,8 @@ async fn broadcast_cycles_parallel(
                 from: Some(from),
                 to: Some(TxKind::Call(router)),
                 input: TransactionInput::new(data.into()),
-                gas: Some(20_000_000),
+                // Under Sepolia's per-tx gas cap (2^24 = 16,777,216).
+                gas: Some(12_000_000),
                 nonce: Some(nonce),
                 ..Default::default()
             };
