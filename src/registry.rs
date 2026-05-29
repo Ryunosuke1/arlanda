@@ -23,6 +23,7 @@ use crate::discovery::velodrome_slipstream::VelodromeSlipstreamDiscovery;
 use crate::discovery::onchain_v2::UniswapV2FactoryDiscovery;
 use crate::discovery::onchain_v3::UniswapV3FactoryDiscovery;
 use crate::discovery::klayswap::KlaySwapDiscovery;
+use crate::discovery::onchain_solidly::SolidlySwapFactoryDiscovery;
 
 /// The swap-math family a DEX belongs to. This is the only thing that needs a
 /// Rust implementation; every fork of a family is expressed purely as a
@@ -123,6 +124,15 @@ impl DexEntry {
         }
     }
 
+    /// On-chain Solidly/Velodrome-fork factory enumeration (Equilibre on Kava;
+    /// no usable subgraph). Volatile + stable pairs split by the pair's `stable()`.
+    pub const fn onchain_solidly(name: &'static str, factory: Address) -> Self {
+        Self {
+            name, family: DexFamily::SolidlyV2, subgraph_id: "", quoter: None,
+            router: None, env_override: None, factory: Some(factory), from_block: 0,
+        }
+    }
+
     /// Resolve the subgraph URL: env override (if set & non-empty) wins,
     /// otherwise build from `subgraph_id`. `None` means the entry is inactive
     /// (no env override and no default subgraph id).
@@ -166,6 +176,9 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str) -> Vec<AnyDiscovery>
                 },
                 DexFamily::KlaySwap => {
                     Some(AnyDiscovery::KlaySwap(KlaySwapDiscovery::new(factory)))
+                }
+                DexFamily::SolidlyV2 => {
+                    Some(AnyDiscovery::SolidlySwapFactory(SolidlySwapFactoryDiscovery::new(factory)))
                 }
                 other => {
                     tracing::warn!("registry: {} skipped — on-chain enumeration not supported for {:?}", dex.name, other);

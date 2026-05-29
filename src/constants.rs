@@ -189,8 +189,8 @@ pub const KAIA_KAIROS_CONFIG: ChainConfig = ChainConfig {
 // NOTE: WKAVA + the V3 deploy block are pending on-chain verification.
 pub const KAVA_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Kava,
-    weth: address!("c86c7C0eFbd6A49B35E8714C5f59D99De09A225b"), // WKAVA (verify on kavascan)
-    usdc: address!("c86c7C0eFbd6A49B35E8714C5f59D99De09A225b"), // TODO: real axlUSDC/USDt; placeholder = WKAVA
+    weth: address!("c86c7C0eFbd6A49B35E8714C5f59D99De09A225b"), // WKAVA (verified: symbol "WKAVA")
+    usdc: address!("fa9343c3897324496a05fc75abed6bac29f8a40f"), // axlUSDC (6-dec; verified via Equilibre pairs)
     usds: None,
     susds: None,
     default_rpc_endpoints: &[
@@ -205,6 +205,7 @@ pub const KAVA_CONFIG: ChainConfig = ChainConfig {
         // block can't be binary-searched here; 0 is correct but slow on cold
         // start (cached after). Set the real deploy block via kavascan for speed.
         DexEntry::onchain_v3("kinetix_v3", KINETIX_V3_FACTORY, KINETIX_V3_QUOTER_V2, 0),
+        DexEntry::onchain_solidly("equilibre", EQUILIBRE_FACTORY),
     ],
 };
 
@@ -282,6 +283,21 @@ pub const KINETIX_V3_ROUTER: Address = address!("c8f22018D3c5f5A4101fB1448d5E5Cc
 pub const KINETIX_V2_FACTORY: Address = address!("E8E917BC80A26CDacc9aA42C0F4965d2E1Fa52da");
 /// Kinetix V2 Router02.
 pub const KINETIX_V2_ROUTER: Address = address!("A95612940e99260f9f7Aa66b91B4754881A663e9");
+
+// --- Equilibre (Solidly/ve(3,3) fork) on Kava — equilibre-finance/contracts.
+/// Equilibre PairFactory (allPairs enumeration; getFee(bool)·100 = fee_ppm).
+pub const EQUILIBRE_FACTORY: Address = address!("A138FAFc30f6Ec6980aAd22656F2F11C38B56a95");
+/// Equilibre Router (Solidly V1 Route `{from,to,stable}` — verified on-chain).
+pub const EQUILIBRE_ROUTER: Address = address!("1bE24971f67F7f3E02E43F3Fb167EA55Cdc072C1");
+
+/// Per-chain Solidly-fork router (target for Solidly swap legs). `None` where no
+/// Solidly DEX is deployed.
+pub fn solidly_router(chain: Chain) -> Option<Address> {
+    match chain {
+        Chain::Kava | Chain::KavaTestnet => Some(EQUILIBRE_ROUTER),
+        _ => None,
+    }
+}
 
 /// DragonSwap V2 Router (PancakeV2 fork) — same address on Kaia & Kairos. Target
 /// for V2 swap legs in [`crate::registry::DexFamily::UniswapV2`] execution.

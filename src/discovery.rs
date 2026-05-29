@@ -18,6 +18,7 @@ pub mod velodrome_v2;
 pub mod velodrome_v2_messari;
 pub mod onchain_v2;
 pub mod onchain_v3;
+pub mod onchain_solidly;
 pub mod klayswap;
 
 #[derive(Debug, Clone)]
@@ -57,6 +58,8 @@ pub enum AnyDiscovery {
     UniswapV3Factory(onchain_v3::UniswapV3FactoryDiscovery),
     /// KLAYswap (custom constant-product AMM on Kaia) factory enumeration.
     KlaySwap(klayswap::KlaySwapDiscovery),
+    /// On-chain Solidly/Velodrome-fork factory enumeration (Equilibre on Kava).
+    SolidlySwapFactory(onchain_solidly::SolidlySwapFactoryDiscovery),
 }
 
 impl AnyDiscovery {
@@ -79,6 +82,7 @@ impl AnyDiscovery {
             Self::UniswapV2Factory(d) => d.discover(provider, chain).await,
             Self::UniswapV3Factory(d) => d.discover(provider, chain).await,
             Self::KlaySwap(d) => d.discover(provider, chain).await,
+            Self::SolidlySwapFactory(d) => d.discover(provider, chain).await,
         }?;
 
         if let Some(allowed) = &config.allowed_tokens {
