@@ -193,6 +193,16 @@ pub const UNISWAP_V3_QUOTER_V2: Address = address!("61fFE014bA17989E743c5F6cB21b
 /// Uniswap V4 singleton PoolManager (mainnet).
 pub const UNISWAP_V4_POOL_MANAGER: Address = address!("000000000004444c5dc75cB358380D2e3dE08A90");
 
+/// Uniswap V4 PoolManager per chain. The V4 swap-leg target MUST equal the
+/// address the deployed ArbitrageRouter was constructed with, otherwise the
+/// `target == poolManager` check fails and the leg falls through to a no-op.
+pub fn uniswap_v4_pool_manager(chain: Chain) -> Address {
+    match chain {
+        Chain::Sepolia => address!("e03a1074c86cfedd5c142c4f04f1a1536e203543"),
+        _ => UNISWAP_V4_POOL_MANAGER,
+    }
+}
+
 /// Uniswap V4 Quoter (mainnet). Returns `None` for chains where V4 isn't deployed
 /// (caller falls back to the in-memory concentrated-liquidity approximation).
 pub fn uniswap_v4_quoter(chain: Chain) -> Option<Address> {
