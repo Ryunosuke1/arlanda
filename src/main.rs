@@ -1231,7 +1231,21 @@ fn cycle_to_legs(
                     fee: alloy::primitives::Uint::<24, 1>::ZERO,
                 }
             }
-            _ => return None, // executor handles only V2/V3/KLAYswap
+            // Solidly/Velodrome-fork (Equilibre): kind 3, router = the chain's
+            // Solidly router, `fee` field carries the stable flag (0=volatile,
+            // 1=stable) since the leg has no V3 fee tier.
+            DexType::VelodromeV2Volatile | DexType::VelodromeV2Stable => {
+                let router = constants::solidly_router(chain)?;
+                let stable = matches!(meta.dex_type, DexType::VelodromeV2Stable);
+                IDragonArbExecutor::Leg {
+                    kind: 3,
+                    router,
+                    tokenIn: leg.token_in,
+                    tokenOut: leg.token_out,
+                    fee: alloy::primitives::Uint::<24, 1>::from(if stable { 1u32 } else { 0u32 }),
+                }
+            }
+            _ => return None, // executor handles V2/V3/KLAYswap/Solidly
         };
         legs.push(kaia_leg);
     }

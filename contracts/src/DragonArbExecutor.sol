@@ -60,6 +60,19 @@ interface IDragonV2Pair {
     function token1() external view returns (address);
 }
 
+/// Solidly/Velodrome-fork router (Equilibre on Kava). Single-hop swap via a
+/// V1-style Route `{from, to, stable}` (verified on-chain — no `factory` field).
+interface ISolidlyRouter {
+    struct Route { address from; address to; bool stable; }
+    function swapExactTokensForTokens(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        Route[] calldata routes,
+        address to,
+        uint256 deadline
+    ) external returns (uint256[] memory amounts);
+}
+
 /// DragonSwap V3 pool (PancakeV3 fork) — used as a deeper FLASH source. `flash`
 /// sends the requested amounts then calls back `pancakeV3FlashCallback` (Pancake
 /// fork name — verified on-chain) with the fee owed per side. Repay
@@ -89,7 +102,7 @@ interface IDragonV3Pool {
 contract DragonArbExecutor {
     using SafeERC20 for IERC20;
 
-    enum Kind { V2, V3, KlaySwap }
+    enum Kind { V2, V3, KlaySwap, Solidly }
 
     /// A swap leg. For V2/V3: `router` is the DEX router, `tokenIn`/`tokenOut`
     /// the ERC20s, `fee` the V3 tier. For KlaySwap: `router` is the POOL (KSLP
@@ -292,6 +305,11 @@ contract DragonArbExecutor {
                         sqrtPriceLimitX96: 0
                     })
                 );
+            } else if (leg.kind == Kind.Solidly) {
+                // Solidly/Velodrome single-hop. `fee != 0` flags a stable pool.
+                ISolidlyRouter.Route[] memory routes = new ISolidlyRouter.Route[](1);
+                routes[0] = ISolidlyRouter.Route({ from: leg.tokenIn, to: leg.tokenOut, stable: leg.fee != 0 });
+                ISolidlyRouter(leg.router).swapExactTokensForTokens(amountIn, 0, routes, address(this), deadline);
             } else {
                 address[] memory path = new address[](2);
                 path[0] = leg.tokenIn;

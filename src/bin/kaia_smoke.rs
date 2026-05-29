@@ -20,6 +20,26 @@ async fn main() {
     let head = provider.get_block_number().await.unwrap();
     println!("Kaia head block: {}", head);
 
+    // --- Equilibre (Solidly) probe (Kava) — runs first; DragonSwap probes below
+    //     assume Kaia addresses and would fail on other chains. ---
+    if let Ok(fac) = std::env::var("EQUILIBRE_FACTORY") {
+        use arlanda::discovery::onchain_solidly::SolidlySwapFactoryDiscovery;
+        let f: alloy::primitives::Address = fac.parse().unwrap();
+        match SolidlySwapFactoryDiscovery::new(f).discover(&provider, Chain::Kava).await {
+            Ok(ps) => {
+                let (mut vol, mut stb) = (0, 0);
+                for p in &ps { match p { arlanda::pool::AnyPool::VelodromeV2Stable(_) => stb += 1, _ => vol += 1 } }
+                println!("Equilibre: {} pools above dust ({} volatile, {} stable)", ps.len(), vol, stb);
+                for p in ps.iter().take(4) {
+                    let m = p.metadata();
+                    println!("  EQ {:?} {:?}/{:?} fee {} dec {}/{}", m.id, m.tokens[0], m.tokens[1], m.fee_ppm, m.token0_decimals, m.token1_decimals);
+                }
+            }
+            Err(e) => println!("Equilibre discovery FAILED: {}", e),
+        }
+        return;
+    }
+
     // --- V2 ---
     let v2 = UniswapV2FactoryDiscovery::new(DRAGONSWAP_V2_FACTORY);
     let v2_pools = v2.discover(&provider, Chain::Kaia).await.expect("v2 discover");
