@@ -90,7 +90,7 @@ fn fee_ppm_from(fees: &[SubgraphFee], is_stable: bool) -> u32 {
 }
 
 impl PoolDiscovery for VelodromeV2MessariDiscovery {
-    async fn discover<P: Provider>(&self, _provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
+    async fn discover<P: Provider + Clone + 'static>(&self, _provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
         let client = reqwest::Client::new();
 
         let mut pools: Vec<AnyPool> = Vec::new();

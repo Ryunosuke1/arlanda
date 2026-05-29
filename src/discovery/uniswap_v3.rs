@@ -9,13 +9,23 @@ use super::PoolDiscovery;
 
 pub struct UniswapV3Discovery {
     pub subgraph_url: String,
+    /// Override QuoterV2 address for non-mainnet chains / V3 forks. `None`
+    /// keeps the pool's default (mainnet Uniswap QuoterV2).
+    pub quoter: Option<Address>,
 }
 
 impl UniswapV3Discovery {
     pub fn new(subgraph_url: &str) -> Self {
         Self {
             subgraph_url: subgraph_url.to_string(),
+            quoter: None,
         }
+    }
+
+    /// Set the QuoterV2 address applied to every discovered pool.
+    pub fn with_quoter(mut self, quoter: Address) -> Self {
+        self.quoter = Some(quoter);
+        self
     }
 }
 
@@ -52,7 +62,7 @@ struct SubgraphToken {
 }
 
 impl PoolDiscovery for UniswapV3Discovery {
-    async fn discover<P: Provider>(&self, _provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
+    async fn discover<P: Provider + Clone + 'static>(&self, _provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
         let client = reqwest::Client::new();
         
         let mut pools: Vec<AnyPool> = Vec::new();
@@ -99,7 +109,7 @@ impl PoolDiscovery for UniswapV3Discovery {
                 let token1_decimals = pool.token1.decimals.parse::<u8>().unwrap_or(18);
                 let fee_bps = pool.fee_tier.parse::<u32>().unwrap_or(3000);
 
-                pools.push(AnyPool::UniswapV3(UniswapV3Pool::new(
+                let mut pool = UniswapV3Pool::new(
                     chain,
                     id,
                     token0,
@@ -110,7 +120,11 @@ impl PoolDiscovery for UniswapV3Discovery {
                     0,          // Will be updated by refresh
                     0,          // Will be updated by refresh
                     fee_bps,
-                )));
+                );
+                if let Some(q) = self.quoter {
+                    pool = pool.with_quoter(q);
+                }
+                pools.push(AnyPool::UniswapV3(pool));
             }
 
             if len < limit || skip + limit >= 1000 {

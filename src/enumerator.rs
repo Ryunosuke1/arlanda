@@ -31,6 +31,7 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
         let mut velo_v2_s = Vec::new();
         let mut velo_slip = Vec::new();
         let mut uniswap_v4 = Vec::new();
+        let mut klayswap = Vec::new();
 
         for pool in pools.iter_mut() {
             match pool {
@@ -46,14 +47,28 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
                 AnyPool::VelodromeV2Volatile(p) => velo_v2_v.push(p),
                 AnyPool::VelodromeV2Stable(p) => velo_v2_s.push(p),
                 AnyPool::VelodromeSlipstream(p) => velo_slip.push(p),
+                AnyPool::KlaySwap(p) => klayswap.push(p),
             }
         }
 
-        // V4 pools: refresh each via StateView (best-effort, concurrent).
+        // V4 + KLAYswap pools: refresh each individually (no batch path),
+        // best-effort and concurrent via getCurrentPool/StateView.
         if !uniswap_v4.is_empty() {
             use futures::stream::{self, StreamExt};
             let provider = self.provider.clone();
             stream::iter(uniswap_v4.iter_mut())
+                .for_each_concurrent(16, |p| {
+                    let provider = provider.clone();
+                    async move {
+                        let _ = p.refresh(&provider).await;
+                    }
+                })
+                .await;
+        }
+        if !klayswap.is_empty() {
+            use futures::stream::{self, StreamExt};
+            let provider = self.provider.clone();
+            stream::iter(klayswap.iter_mut())
                 .for_each_concurrent(16, |p| {
                     let provider = provider.clone();
                     async move {

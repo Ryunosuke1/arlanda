@@ -44,11 +44,22 @@ pub struct UniswapV3Pool {
     pub tick: i32,
     pub fee_ppm: u32,
     pub stale: bool,
+    /// QuoterV2 address used for on-chain quotes. Defaults to the canonical
+    /// Uniswap V3 mainnet QuoterV2; minor chains / V3 forks (PancakeV3 etc.)
+    /// override it via [`with_quoter`](Self::with_quoter), since the quoter
+    /// address differs per deployment and a wrong one silently reverts.
+    pub quoter: Address,
 }
 
 impl UniswapV3Pool {
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, sqrt_price_x96: U256, liquidity: u128, tick: i32, fee_ppm: u32) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_ppm, stale: false }
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_ppm, stale: false, quoter: crate::constants::UNISWAP_V3_QUOTER_V2 }
+    }
+
+    /// Override the QuoterV2 address (for non-mainnet chains and V3 forks).
+    pub fn with_quoter(mut self, quoter: Address) -> Self {
+        self.quoter = quoter;
+        self
     }
 
     pub async fn refresh_many<P: Provider + Clone + 'static>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
@@ -121,7 +132,7 @@ impl UniswapV3Pool {
             sqrtPriceLimitX96: alloy::primitives::Uint::ZERO,
         };
 
-        let quoter = IQuoterV2::new(crate::constants::UNISWAP_V3_QUOTER_V2, provider);
+        let quoter = IQuoterV2::new(self.quoter, provider);
         match quoter.quoteExactInputSingle(params).call().await {
             Ok(ret) => Ok(QuoteResponse {
                 amount_out: ret.amountOut,

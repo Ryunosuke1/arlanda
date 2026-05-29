@@ -1,0 +1,279 @@
+//! Config-driven DEX registry, expressed as Rust constants.
+//!
+//! The key observation is that most minor-chain DEXes are *forks* of a small set
+//! of math families (Uniswap V2/V3/V4, Solidly/Velodrome, Curve). The Rust math
+//! lives once per family; each on-chain *instance* (SushiSwap, PancakeSwap,
+//! Aerodrome, …) is just a [`DexEntry`] — its family, subgraph id, and the
+//! addresses that differ per deployment (e.g. the V3 QuoterV2).
+//!
+//! The registry data lives in [`crate::constants`] as `&'static [DexEntry]`
+//! arrays per [`ChainConfig`](crate::constants::ChainConfig), so onboarding a
+//! fork is a one-row constant edit (compile-time checked, no runtime parsing).
+//! [`build_discoveries`] turns a chain's entries into discovery drivers.
+
+use alloy::primitives::Address;
+
+use crate::discovery::AnyDiscovery;
+use crate::discovery::uniswap_v2::UniswapV2Discovery;
+use crate::discovery::uniswap_v3::UniswapV3Discovery;
+use crate::discovery::uniswap_v4::UniswapV4Discovery;
+use crate::discovery::curve::CurveDiscovery;
+use crate::discovery::velodrome_v2_messari::VelodromeV2MessariDiscovery;
+use crate::discovery::velodrome_slipstream::VelodromeSlipstreamDiscovery;
+use crate::discovery::onchain_v2::UniswapV2FactoryDiscovery;
+use crate::discovery::onchain_v3::UniswapV3FactoryDiscovery;
+use crate::discovery::klayswap::KlaySwapDiscovery;
+
+/// The swap-math family a DEX belongs to. This is the only thing that needs a
+/// Rust implementation; every fork of a family is expressed purely as a
+/// [`DexEntry`] constant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DexFamily {
+    /// Constant-product x*y=k (Uniswap V2 and all its forks).
+    UniswapV2,
+    /// Concentrated liquidity (Uniswap V3 and forks, e.g. PancakeSwap V3).
+    UniswapV3,
+    /// Uniswap V4 singleton PoolManager + hooks.
+    UniswapV4,
+    /// Solidly/Velodrome V2 stable+volatile pools (Messari-standardized schema).
+    /// Covers Aerodrome, Velodrome V2, Thena, Ramses, …
+    SolidlyV2,
+    /// Velodrome/Aerodrome Slipstream concentrated liquidity (V3-style schema).
+    Slipstream,
+    /// Curve StableSwap pools.
+    Curve,
+    /// KLAYswap (Ozys) — custom constant-product AMM on Kaia, factory-enumerated.
+    KlaySwap,
+}
+
+/// One DEX deployment on a chain. `const`-constructible so it can live in a
+/// `&'static [DexEntry]` in [`crate::constants`].
+#[derive(Debug, Clone, Copy)]
+pub struct DexEntry {
+    /// Human label for logging (e.g. "pancakeswap_v3"). Not load-bearing.
+    pub name: &'static str,
+    pub family: DexFamily,
+    /// The Graph (decentralized gateway) subgraph id used for pool discovery.
+    /// The full URL is built at runtime with the API key. Empty string = no
+    /// default; the entry is only active when `env_override` supplies a URL.
+    pub subgraph_id: &'static str,
+    /// QuoterV2 address for `uniswap_v3` forks where it differs from mainnet.
+    /// Ignored by non-V3 families.
+    pub quoter: Option<Address>,
+    /// Swap router, when the executor needs a fork-specific target. Optional;
+    /// reserved for the execution layer.
+    pub router: Option<Address>,
+    /// Environment variable that, when set and non-empty, overrides the subgraph
+    /// URL for this entry (operator knob). `None` = no override.
+    pub env_override: Option<&'static str>,
+    /// Factory address for **on-chain enumeration** discovery (used when the DEX
+    /// has no usable subgraph). When `Some`, the entry is discovered on-chain
+    /// (V2: `allPairs`; V3: `PoolCreated` scan) and `subgraph_id`/`env_override`
+    /// are ignored.
+    pub factory: Option<Address>,
+    /// For on-chain V3 enumeration: the factory's deploy block, where the
+    /// `PoolCreated` scan starts. Ignored for V2 and subgraph entries.
+    pub from_block: u64,
+}
+
+impl DexEntry {
+    /// Convenience constructor for the common case (no router, no env override).
+    pub const fn new(
+        name: &'static str,
+        family: DexFamily,
+        subgraph_id: &'static str,
+        quoter: Option<Address>,
+    ) -> Self {
+        Self { name, family, subgraph_id, quoter, router: None, env_override: None, factory: None, from_block: 0 }
+    }
+
+    /// Like [`new`](Self::new) but with an env var that overrides the subgraph URL.
+    pub const fn with_env(
+        name: &'static str,
+        family: DexFamily,
+        subgraph_id: &'static str,
+        quoter: Option<Address>,
+        env_override: &'static str,
+    ) -> Self {
+        Self { name, family, subgraph_id, quoter, router: None, env_override: Some(env_override), factory: None, from_block: 0 }
+    }
+
+    /// On-chain V2-fork enumeration from a factory (no subgraph needed).
+    pub const fn onchain_v2(name: &'static str, factory: Address) -> Self {
+        Self {
+            name, family: DexFamily::UniswapV2, subgraph_id: "", quoter: None,
+            router: None, env_override: None, factory: Some(factory), from_block: 0,
+        }
+    }
+
+    /// On-chain V3-fork discovery via `PoolCreated` scan from `from_block`,
+    /// attaching `quoter` (the fork's QuoterV2) to every pool.
+    pub const fn onchain_v3(name: &'static str, factory: Address, quoter: Address, from_block: u64) -> Self {
+        Self {
+            name, family: DexFamily::UniswapV3, subgraph_id: "", quoter: Some(quoter),
+            router: None, env_override: None, factory: Some(factory), from_block,
+        }
+    }
+
+    /// KLAYswap factory enumeration (custom AMM; on-chain `estimatePos` quotes).
+    pub const fn klayswap(name: &'static str, factory: Address) -> Self {
+        Self {
+            name, family: DexFamily::KlaySwap, subgraph_id: "", quoter: None,
+            router: None, env_override: None, factory: Some(factory), from_block: 0,
+        }
+    }
+
+    /// Resolve the subgraph URL: env override (if set & non-empty) wins,
+    /// otherwise build from `subgraph_id`. `None` means the entry is inactive
+    /// (no env override and no default subgraph id).
+    fn resolve_url(&self, api_key: &str) -> Option<String> {
+        if let Some(var) = self.env_override {
+            if let Ok(v) = std::env::var(var) {
+                if !v.is_empty() {
+                    return Some(v);
+                }
+            }
+        }
+        if self.subgraph_id.is_empty() {
+            None
+        } else {
+            Some(crate::constants::build_subgraph_url(self.subgraph_id, api_key))
+        }
+    }
+}
+
+/// Build the discovery drivers for a chain's DEX entries. Each active entry maps
+/// to the existing `AnyDiscovery` variant for its family, with its subgraph URL
+/// resolved (env override > subgraph id) and the quoter override for V3 forks.
+/// Inactive entries (no URL available) are logged and skipped.
+pub fn build_discoveries(dexes: &[DexEntry], api_key: &str) -> Vec<AnyDiscovery> {
+    let mut out = Vec::new();
+    for dex in dexes {
+        // On-chain factory enumeration takes precedence (no subgraph needed).
+        if let Some(factory) = dex.factory {
+            let disc = match dex.family {
+                DexFamily::UniswapV2 => {
+                    Some(AnyDiscovery::UniswapV2Factory(UniswapV2FactoryDiscovery::new(factory)))
+                }
+                DexFamily::UniswapV3 => match dex.quoter {
+                    Some(q) => Some(AnyDiscovery::UniswapV3Factory(
+                        UniswapV3FactoryDiscovery::new(factory, q, dex.from_block),
+                    )),
+                    None => {
+                        tracing::warn!("registry: {} (onchain V3) skipped — no quoter set", dex.name);
+                        None
+                    }
+                },
+                DexFamily::KlaySwap => {
+                    Some(AnyDiscovery::KlaySwap(KlaySwapDiscovery::new(factory)))
+                }
+                other => {
+                    tracing::warn!("registry: {} skipped — on-chain enumeration not supported for {:?}", dex.name, other);
+                    None
+                }
+            };
+            if let Some(disc) = disc {
+                tracing::info!("registry: {} ({:?}) on-chain factory discovery enabled", dex.name, dex.family);
+                out.push(disc);
+            }
+            continue;
+        }
+        let Some(url) = dex.resolve_url(api_key) else {
+            tracing::info!("registry: {} ({:?}) skipped — no subgraph configured", dex.name, dex.family);
+            continue;
+        };
+        let disc = match dex.family {
+            DexFamily::UniswapV2 => AnyDiscovery::UniswapV2(UniswapV2Discovery::new(&url)),
+            DexFamily::UniswapV3 => {
+                let mut d = UniswapV3Discovery::new(&url);
+                if let Some(q) = dex.quoter {
+                    d = d.with_quoter(q);
+                }
+                AnyDiscovery::UniswapV3(d)
+            }
+            DexFamily::UniswapV4 => AnyDiscovery::UniswapV4(UniswapV4Discovery::new(&url)),
+            DexFamily::SolidlyV2 => {
+                AnyDiscovery::VelodromeV2Messari(VelodromeV2MessariDiscovery::new(&url))
+            }
+            DexFamily::Slipstream => {
+                AnyDiscovery::VelodromeSlipstream(VelodromeSlipstreamDiscovery::new(&url))
+            }
+            DexFamily::Curve => AnyDiscovery::Curve(CurveDiscovery::new(&url)),
+            DexFamily::KlaySwap => {
+                tracing::warn!("registry: {} (KlaySwap) needs a factory, not a subgraph — skipped", dex.name);
+                continue;
+            }
+        };
+        tracing::info!("registry: {} ({:?}) discovery enabled", dex.name, dex.family);
+        out.push(disc);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::primitives::address;
+
+    const SAMPLE: &[DexEntry] = &[
+        DexEntry::new(
+            "uniswap_v3",
+            DexFamily::UniswapV3,
+            "FUbEPQw1oMghy39fwWBFY5fE6MXPXZQtjncQy2cXdrNS",
+            Some(address!("3d4e44Eb1374240CE5F1B871ab261CD16335B76a")),
+        ),
+        DexEntry::new("aerodrome", DexFamily::Slipstream, "REPLACE_AERO_CL", None),
+    ];
+
+    #[test]
+    fn builds_discoveries_per_family() {
+        let disc = build_discoveries(SAMPLE, "test_key");
+        assert_eq!(disc.len(), 2);
+        assert!(matches!(disc[0], AnyDiscovery::UniswapV3(_)));
+        assert!(matches!(disc[1], AnyDiscovery::VelodromeSlipstream(_)));
+    }
+
+    #[test]
+    fn v3_entry_carries_quoter() {
+        assert_eq!(SAMPLE[0].family, DexFamily::UniswapV3);
+        assert!(SAMPLE[0].quoter.is_some());
+        assert!(SAMPLE[1].quoter.is_none());
+    }
+
+    #[test]
+    fn empty_registry_yields_no_discoveries() {
+        assert!(build_discoveries(&[], "k").is_empty());
+    }
+
+    // Parity guards: the real chain configs must produce the same discovery set
+    // the old hardcoded wiring did (env vars unset → defaults from subgraph ids).
+    #[test]
+    fn sepolia_config_yields_v3_and_v4() {
+        let disc = build_discoveries(crate::constants::SEPOLIA_CONFIG.dexes, "k");
+        assert_eq!(disc.len(), 2);
+        assert!(matches!(disc[0], AnyDiscovery::UniswapV3(_)));
+        assert!(matches!(disc[1], AnyDiscovery::UniswapV4(_)));
+    }
+
+    #[test]
+    fn ethereum_config_yields_v2_v3_v4() {
+        let disc = build_discoveries(crate::constants::ETHEREUM_CONFIG.dexes, "k");
+        assert_eq!(disc.len(), 3);
+        assert!(matches!(disc[0], AnyDiscovery::UniswapV2(_)));
+        assert!(matches!(disc[1], AnyDiscovery::UniswapV3(_)));
+        assert!(matches!(disc[2], AnyDiscovery::UniswapV4(_)));
+    }
+
+    // Base's velodrome entries are env-only (empty subgraph id) — inactive
+    // unless VELODROME_* env vars are set, so the default set has exactly one
+    // V3 discovery and no V2/V4, matching old behavior. (Asserted on V3 presence
+    // rather than total count so a velodrome env var in the test shell can't
+    // flake this.)
+    #[test]
+    fn base_config_default_has_v3_no_v2_v4() {
+        let disc = build_discoveries(crate::constants::BASE_CONFIG.dexes, "k");
+        let v3 = disc.iter().filter(|d| matches!(d, AnyDiscovery::UniswapV3(_))).count();
+        assert_eq!(v3, 1);
+        assert!(!disc.iter().any(|d| matches!(d, AnyDiscovery::UniswapV2(_) | AnyDiscovery::UniswapV4(_))));
+    }
+}

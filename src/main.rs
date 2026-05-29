@@ -1,5 +1,4 @@
-use arlanda::{ArlandaError, Chain, Engine, TradeInstruction, UniswapV2Discovery, UniswapV3Discovery, constants};
-use arlanda::discovery::{AnyDiscovery, velodrome_v2::VelodromeDiscovery};
+use arlanda::{ArlandaError, Chain, Engine, TradeInstruction, constants};
 use arlanda::pool::DexType;
 use alloy::primitives::{Address, U256, Bytes, TxKind};
 use alloy::rpc::types::{TransactionRequest, TransactionInput, BlockId};
@@ -84,6 +83,29 @@ sol! {
             address profitToken,
             uint256 minProfit
         ) external payable returns (uint256 profit);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DragonArbExecutor (V4-independent V2/V3 cycle executor — Kaia/DragonSwap)
+// ---------------------------------------------------------------------------
+sol! {
+    #[sol(rpc)]
+    interface IDragonArbExecutor {
+        struct Leg {
+            uint8 kind;       // 0 = V2, 1 = V3
+            address router;
+            address tokenIn;
+            address tokenOut;
+            uint24 fee;       // V3 only
+        }
+        function executeCycle(
+            Leg[] calldata legs,
+            uint256 startAmount,
+            address profitToken,
+            uint256 minOut,
+            uint256 deadline
+        ) external returns (uint256 out);
     }
 }
 
@@ -1153,6 +1175,155 @@ async fn broadcast_cycles_parallel(
     println!("Parallel broadcast: {}/{} cycles landed on-chain", ok, report.instructions.len());
 }
 
+/// Map a validated cycle to `DragonArbExecutor.Leg[]`. Each leg is tagged V2/V3
+/// from `pool_info`, with the chain-appropriate DragonSwap router and (for V3)
+/// the pool fee. Returns `None` if a leg isn't a V2/V3 pool (the executor only
+/// handles those).
+fn cycle_to_legs(
+    cycle: &[TradeInstruction],
+    pool_info: &HashMap<Address, (DexType, u32)>,
+    chain: Chain,
+) -> Option<Vec<IDragonArbExecutor::Leg>> {
+    let v2_router = constants::DRAGONSWAP_V2_ROUTER;
+    let v3_router = constants::uniswap_v3_router(chain);
+    let mut legs = Vec::with_capacity(cycle.len());
+    for leg in cycle {
+        let (dex, fee) = pool_info.get(&leg.pool_id).copied()?;
+        let (kind, router, fee_u24) = match dex {
+            DexType::UniswapV2 => (0u8, v2_router, 0u32),
+            DexType::UniswapV3 => (1u8, v3_router, fee),
+            _ => return None, // executor handles only V2/V3
+        };
+        legs.push(IDragonArbExecutor::Leg {
+            kind,
+            router,
+            tokenIn: leg.token_in,
+            tokenOut: leg.token_out,
+            fee: alloy::primitives::Uint::<24, 1>::from(fee_u24),
+        });
+    }
+    Some(legs)
+}
+
+/// Execute validated cycles on Kaia/DragonSwap via the V4-independent
+/// `DragonArbExecutor`. Approves the profit token (cycle start token) to the
+/// executor once, then sends one `executeCycle` per cycle sequentially. The
+/// signer must already hold the start token (e.g. WKAIA). `minOut == startAmount`
+/// is a no-loss floor; the executor returns the full output and reverts below it.
+async fn broadcast_cycles_kaia(
+    report: &arlanda::RouteReport,
+    executor: Address,
+    private_key: &str,
+    rpc_url: &str,
+    chain: Chain,
+) {
+    use alloy::signers::local::PrivateKeySigner;
+    use alloy::network::EthereumWallet;
+    use alloy::providers::ProviderBuilder;
+
+    let signer: PrivateKeySigner = match private_key.parse() {
+        Ok(s) => s,
+        Err(e) => { eprintln!("PRIVATE_KEY parse failed: {}", e); return; }
+    };
+    let from = signer.address();
+    let url = match Url::parse(rpc_url) {
+        Ok(u) => u,
+        Err(e) => { eprintln!("invalid RPC_URL for Kaia broadcast: {}", e); return; }
+    };
+    let wprovider = ProviderBuilder::new()
+        .wallet(EthereumWallet::from(signer))
+        .connect_http(url);
+
+    let profit_token = report.profit_token;
+    let latest = wprovider.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.ok().flatten();
+    let deadline = latest.as_ref().map(|b| b.header.timestamp + 86_400).unwrap_or(u64::MAX / 2);
+    let base_fee = latest.as_ref().and_then(|b| b.header.base_fee_per_gas).unwrap_or(50_000_000_000) as u128;
+    let prio: u128 = 1_000_000_000;
+    let max_fee = base_fee * 2 + prio;
+    const GAS_LIMIT: u64 = 1_500_000;
+
+    // Total start amount we need approved = sum of each cycle's leg0 input.
+    let total_start: U256 = report.instructions.iter()
+        .filter_map(|c| c.first().map(|l| l.amount_in))
+        .fold(U256::ZERO, |a, b| a.saturating_add(b));
+
+    println!(
+        "\n--- Kaia executeCycle broadcast: {} cycles from {:?} via executor {:?} ---",
+        report.instructions.len(), from, executor
+    );
+
+    // Verify the signer holds enough start token, then approve the executor.
+    match wprovider.call(TransactionRequest {
+        to: Some(TxKind::Call(profit_token)),
+        input: TransactionInput::new(IERC20::balanceOfCall { account: from }.abi_encode().into()),
+        ..Default::default()
+    }).await {
+        Ok(ret) => {
+            let bal = U256::from_be_slice(&ret);
+            println!("  start-token balance: {} (need >= {})", bal, total_start);
+            if bal < total_start {
+                eprintln!("  insufficient start-token balance — wrap/fund {:?} first; aborting", profit_token);
+                return;
+            }
+        }
+        Err(e) => { eprintln!("  balance check failed: {}; aborting", e); return; }
+    }
+
+    let approve_data = IERC20::approveCall { spender: executor, amount: U256::MAX }.abi_encode();
+    let nonce = match wprovider.get_transaction_count(from).await {
+        Ok(n) => n, Err(e) => { eprintln!("nonce fetch failed: {}", e); return; }
+    };
+    let approve_tx = TransactionRequest {
+        from: Some(from), to: Some(TxKind::Call(profit_token)),
+        input: TransactionInput::new(approve_data.into()),
+        gas: Some(120_000), nonce: Some(nonce),
+        max_fee_per_gas: Some(max_fee), max_priority_fee_per_gas: Some(prio),
+        ..Default::default()
+    };
+    match wprovider.send_transaction(approve_tx).await {
+        Ok(p) => { let _ = p.get_receipt().await; println!("  approved executor for start token"); }
+        Err(e) => { eprintln!("  approve failed: {}; aborting", e); return; }
+    }
+
+    let mut next_nonce = nonce + 1;
+    let mut ok = 0usize;
+    for (i, cycle) in report.instructions.iter().enumerate() {
+        let Some(legs) = cycle_to_legs(cycle, &report.pool_info, chain) else {
+            println!("  cycle {}: skipped (non-V2/V3 leg)", i);
+            continue;
+        };
+        let start_amount = cycle.first().map(|l| l.amount_in).unwrap_or(U256::ZERO);
+        if start_amount.is_zero() { println!("  cycle {}: skipped (zero start)", i); continue; }
+        let data = IDragonArbExecutor::executeCycleCall {
+            legs,
+            startAmount: start_amount,
+            profitToken: profit_token,
+            minOut: start_amount, // no-loss floor; executor reverts below this
+            deadline: U256::from(deadline),
+        }.abi_encode();
+        let tx = TransactionRequest {
+            from: Some(from), to: Some(TxKind::Call(executor)),
+            input: TransactionInput::new(data.into()),
+            gas: Some(GAS_LIMIT), nonce: Some(next_nonce),
+            max_fee_per_gas: Some(max_fee), max_priority_fee_per_gas: Some(prio),
+            ..Default::default()
+        };
+        next_nonce += 1;
+        match wprovider.send_transaction(tx).await {
+            Ok(pending) => {
+                let hash = *pending.tx_hash();
+                match pending.get_receipt().await {
+                    Ok(rcpt) if rcpt.status() => { ok += 1; println!("  cycle {}: SUCCESS tx {:?}", i, hash); }
+                    Ok(_) => println!("  cycle {}: reverted tx {:?}", i, hash),
+                    Err(e) => println!("  cycle {}: receipt error: {}", i, e),
+                }
+            }
+            Err(e) => println!("  cycle {}: send failed: {}", i, e),
+        }
+    }
+    println!("Kaia executeCycle broadcast: {}/{} cycles landed", ok, report.instructions.len());
+}
+
 async fn submit_merged_cycles_tx(
     provider: &impl Provider,
     router: Address,
@@ -1395,11 +1566,9 @@ async fn simulate_mpo_dag_onchain<P: Provider + Clone + 'static>(
 // Main
 // ---------------------------------------------------------------------------
 
-#[tokio::main]
-async fn main() {
-    tracing_subscriber::fmt::init();
-
-    let chain = std::env::var("CHAIN")
+/// Resolve the target chain from the `CHAIN` env var (default Ethereum).
+fn parse_chain() -> Chain {
+    std::env::var("CHAIN")
         .ok()
         .map(|s| match s.to_lowercase().as_str() {
             "arbitrum" => Chain::Arbitrum,
@@ -1407,302 +1576,117 @@ async fn main() {
             "base" => Chain::Base,
             "polygon" => Chain::Polygon,
             "sepolia" => Chain::Sepolia,
+            "kaia" | "klaytn" | "cypress" => Chain::Kaia,
+            "kairos" | "baobab" => Chain::KaiaKairos,
             _ => Chain::Ethereum,
         })
-        .unwrap_or(Chain::Ethereum);
-    // Resolve the chain-aware V3 SwapRouter02 + V4 PoolManager once, before any
-    // calldata is built.
-    let _ = V3_ROUTER.set(constants::uniswap_v3_router(chain));
-    let _ = V4_PM.set(constants::uniswap_v4_pool_manager(chain));
+        .unwrap_or(Chain::Ethereum)
+}
 
-    let config = constants::get_config(chain);
+/// Register the chain's DEX discoveries from the config-driven registry.
+fn wire_discovery<P: Provider + Clone + 'static>(
+    engine: &mut Engine<P>,
+    config: &constants::ChainConfig,
+    chain: Chain,
+) {
+    let discoveries = arlanda::registry::build_discoveries(config.dexes, "1002e50af6d7c36e73dd4025908b89b7");
+    let n_disc = discoveries.len();
+    for disc in discoveries {
+        engine.add_discovery(disc);
+    }
+    tracing::info!("registry: {} discovery target(s) enabled for {:?}", n_disc, chain);
+}
 
-    // Load Balanced Transport with multiple endpoints.
-    // If RPC_URL is set, use it directly (for anvil/local testing).
-    let provider = if let Ok(rpc_url) = std::env::var("RPC_URL") {
-        let url = Url::parse(&rpc_url).expect("invalid RPC_URL");
-        alloy::providers::ProviderBuilder::new()
-            .connect_http(url)
-    } else {
-        let transport = LoadBalancedTransport::builder(
-            config.default_rpc_endpoints
-                .iter()
-                .map(|&url| (Url::parse(url).unwrap(), Weight(100)))
-                .collect(),
-        )
-        .build();
-        let client = RpcClient::new(transport, true);
-        alloy::providers::ProviderBuilder::new().connect_client(client)
+/// `WS_SUB=1` mode: spawn a real-time Sync/Swap subscription that keeps the
+/// engine's cached topology fresh via push, then solve on the live topology for
+/// a few ticks without per-call refresh.
+async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync + 'static>(
+    engine: Engine<P>,
+    chain: Chain,
+    profit_token: Address,
+) {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use alloy::providers::{ProviderBuilder, WsConnect};
+
+    let ws_url = std::env::var("WS_RPC_URL").unwrap_or_else(|_| "ws://localhost:8545".to_string());
+    let ticks: u64 = std::env::var("WS_TICKS").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
+    let tick_secs: u64 = std::env::var("WS_TICK_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
+
+    println!("\n=== WebSocket log-subscription mode: {} ===", ws_url);
+
+    let ws = match ProviderBuilder::new().connect_ws(WsConnect::new(ws_url.clone())).await {
+        Ok(p) => p,
+        Err(e) => { eprintln!("failed to connect WS provider at {}: {}", ws_url, e); return; }
     };
 
-    // Clone provider before moving it into Engine — we need it for eth_call later.
-    let provider_for_tx = provider.clone();
+    let engine = Arc::new(engine);
+    let _sub = match engine.clone().spawn_log_subscription(ws, chain, profit_token).await {
+        Ok(handle) => handle,
+        Err(e) => { eprintln!("spawn_log_subscription failed: {}", e); return; }
+    };
+    println!("WS subscription spawned; topology now push-updated. Solving on live topology...");
 
-    // Subgraph URLs: only the env var override and the chain-specific config ID are honoured.
-    // If neither is set for a given chain, that discovery is skipped entirely — we don't
-    // fall back to the Ethereum subgraph, because that would feed Ethereum pool addresses
-    // into a non-Ethereum chain's RPC and produce ghost pools.
-    let subgraph_url = std::env::var("SUBGRAPH_URL").ok().or_else(|| {
-        config
-            .uniswap_v2_subgraph_id
-            .map(|id| constants::build_subgraph_url(id, "1002e50af6d7c36e73dd4025908b89b7"))
-    });
+    for i in 1..=ticks {
+        let started = std::time::Instant::now();
+        match engine.find_best_route_async(chain, profit_token).await {
+            Ok(report) => println!(
+                "Tick {}: solved in {:?} (no refresh — WS-driven), cycles={}, est_profit={}",
+                i, started.elapsed(), report.instructions.len(), report.estimated_net_profit
+            ),
+            Err(e) => println!("Tick {}: {} (in {:?})", i, e, started.elapsed()),
+        }
+        tokio::time::sleep(Duration::from_secs(tick_secs)).await;
+    }
+    println!("WS demo finished (subscription aborted on drop).");
+}
 
-    let v3_subgraph_url = std::env::var("V3_SUBGRAPH_URL").ok().or_else(|| {
-        config
-            .uniswap_v3_subgraph_id
-            .map(|id| constants::build_subgraph_url(id, "1002e50af6d7c36e73dd4025908b89b7"))
-    });
+/// `BG_ROUTE_LOOP=1` mode: run the periodic background refresh loop and sample
+/// the cached snapshot for a few ticks (the hot-loop read pattern).
+async fn run_background_mode<P: Provider + Clone + Send + core::marker::Sync + 'static>(
+    engine: Engine<P>,
+    chain: Chain,
+    profit_token: Address,
+) {
+    use std::time::Duration;
+    let interval_secs: u64 = std::env::var("BG_ROUTE_INTERVAL_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+    let ticks: u64 = std::env::var("BG_ROUTE_TICKS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
 
-    let v4_subgraph_url = std::env::var("V4_SUBGRAPH_URL").ok().or_else(|| {
-        config
-            .uniswap_v4_subgraph_id
-            .map(|id| constants::build_subgraph_url(id, "1002e50af6d7c36e73dd4025908b89b7"))
-    });
+    println!("\n=== Background route updater: interval={}s, observe {} ticks ===", interval_secs, ticks);
 
-    let velodrome_subgraph_url = std::env::var("VELODROME_SUBGRAPH_URL").unwrap_or_else(|_| {
-        config.velodrome_subgraph_id
-            .map(|id| constants::build_subgraph_url(id, "1002e50af6d7c36e73dd4025908b89b7"))
-            .unwrap_or_default()
-    });
+    let finder = arlanda::BackgroundRouteFinder::new(engine, chain, profit_token, Duration::from_secs(interval_secs));
 
-    // Velodrome Slipstream (V3-style concentrated liquidity) — Optimism/Base only.
-    // No constants entry yet; pass the subgraph URL via env var to enable.
-    let velodrome_slipstream_subgraph_url =
-        std::env::var("VELODROME_SLIPSTREAM_SUBGRAPH_URL").unwrap_or_default();
-
-    // Velodrome V2 Solidly stable/volatile pools (Messari schema). Distinct from
-    // the Slipstream/CL subgraph above — runs alongside it so all three pool
-    // kinds (Slip / Stable / Volatile) are discovered.
-    let velodrome_v2_subgraph_url = std::env::var("VELODROME_V2_SUBGRAPH_URL").unwrap_or_else(|_| {
-        config.velodrome_v2_subgraph_id
-            .map(|id| constants::build_subgraph_url(id, "1002e50af6d7c36e73dd4025908b89b7"))
-            .unwrap_or_default()
-    });
-
-    let weth_address = config.weth;
-
-    let profit_token: Address = std::env::var("PROFIT_TOKEN")
-        .ok()
-        .and_then(|s| s.parse::<Address>().ok())
-        .unwrap_or(weth_address);
-
-    let mut engine = Engine::new(provider);
-
-    if let Some(url) = subgraph_url.as_deref() {
-        engine.add_discovery(AnyDiscovery::UniswapV2(UniswapV2Discovery::new(url)));
-    } else {
-        tracing::info!("UniswapV2 discovery disabled (no subgraph configured for {:?})", chain);
+    let t0 = std::time::Instant::now();
+    match finder.wait_for_first(Duration::from_secs(600)).await {
+        Some(snap) => println!(
+            "First snapshot #{}: cycles={}, est_profit={}, arrived after {:?}",
+            snap.generation, snap.report.instructions.len(), snap.report.estimated_net_profit, t0.elapsed()
+        ),
+        None => { println!("WARN: first snapshot didn't arrive in 300s"); return; }
     }
 
-    if let Some(url) = v3_subgraph_url.as_deref() {
-        engine.add_discovery(AnyDiscovery::UniswapV3(UniswapV3Discovery::new(url)));
-    } else {
-        tracing::info!("UniswapV3 discovery disabled (no subgraph configured for {:?})", chain);
-    }
-
-    // Uniswap V4 — enabled when a V4 subgraph is configured (env override or the
-    // chain's constants id). V4 pools share V3 math (hooked pools with custom
-    // swap math are filtered in discovery); the contract's _execV4Swap path
-    // handles execution.
-    if let Some(v4_url) = v4_subgraph_url.as_deref().filter(|u| !u.is_empty()) {
-        use arlanda::UniswapV4Discovery;
-        engine.add_discovery(AnyDiscovery::UniswapV4(UniswapV4Discovery::new(v4_url)));
-        tracing::info!("UniswapV4 discovery enabled");
-    } else {
-        tracing::info!("UniswapV4 discovery disabled (no subgraph configured for {:?})", chain);
-    }
-
-    // The Velodrome subgraph IDs in `constants.rs` are Slipstream (V3-style)
-    // subgraphs — they use the `Pool` entity with `feeTier` and no `isStable`
-    // flag. Route them to the Slipstream discovery on chains where Slipstream
-    // is the primary Velodrome deployment (Optimism, Base). V2 Velodrome
-    // (Solidly-style with stable/volatile pairs) is only attempted when
-    // VELODROME_SUBGRAPH_URL is explicitly set AND the chain isn't Slipstream.
-    let chain_uses_slipstream = matches!(chain, Chain::Optimism | Chain::Base);
-
-    if !velodrome_subgraph_url.is_empty() {
-        if chain_uses_slipstream {
-            use arlanda::VelodromeSlipstreamDiscovery;
-            engine.add_discovery(AnyDiscovery::VelodromeSlipstream(
-                VelodromeSlipstreamDiscovery::new(&velodrome_subgraph_url),
-            ));
-        } else {
-            engine.add_discovery(AnyDiscovery::Velodrome(VelodromeDiscovery::new(&velodrome_subgraph_url)));
+    for i in 1..=ticks {
+        tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+        match finder.latest().await {
+            Some(snap) => println!(
+                "Tick {}: latest snapshot #{} (computed {:?} ago), cycles={}, est_profit={}",
+                i, snap.generation, snap.computed_at.elapsed(), snap.report.instructions.len(), snap.report.estimated_net_profit
+            ),
+            None => println!("Tick {}: no snapshot available", i),
         }
     }
+    println!("Background updater demo finished (cache dropped, task aborted).");
+}
 
-    if !velodrome_slipstream_subgraph_url.is_empty() {
-        use arlanda::VelodromeSlipstreamDiscovery;
-        engine.add_discovery(AnyDiscovery::VelodromeSlipstream(
-            VelodromeSlipstreamDiscovery::new(&velodrome_slipstream_subgraph_url),
-        ));
-    }
-
-    // Velodrome V2 Solidly (stable/volatile) via Messari schema — registered
-    // independently of chain so it runs alongside Slipstream on OP/Base.
-    if !velodrome_v2_subgraph_url.is_empty() {
-        use arlanda::VelodromeV2MessariDiscovery;
-        engine.add_discovery(AnyDiscovery::VelodromeV2Messari(
-            VelodromeV2MessariDiscovery::new(&velodrome_v2_subgraph_url),
-        ));
-        tracing::info!("Velodrome V2 (Solidly stable/volatile) discovery enabled");
-    } else {
-        tracing::info!("Velodrome V2 (Solidly) discovery disabled (no subgraph configured for {:?})", chain);
-    }
-
-    // --- WebSocket log-subscription mode ---
-    // WS_SUB=1 spawns a real-time Sync/Swap subscription that keeps the engine's
-    // cached topology fresh via push. find_best_route_async then skips its own
-    // refresh entirely (ws_active) and just solves on the live topology.
-    if std::env::var("WS_SUB").is_ok() {
-        use std::sync::Arc;
-        use std::time::Duration;
-        use alloy::providers::{ProviderBuilder, WsConnect};
-
-        let ws_url = std::env::var("WS_RPC_URL")
-            .unwrap_or_else(|_| "ws://localhost:8545".to_string());
-        let ticks: u64 = std::env::var("WS_TICKS").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
-        let tick_secs: u64 = std::env::var("WS_TICK_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
-
-        println!("\n=== WebSocket log-subscription mode: {} ===", ws_url);
-
-        let ws = match ProviderBuilder::new().connect_ws(WsConnect::new(ws_url.clone())).await {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("failed to connect WS provider at {}: {}", ws_url, e);
-                return;
-            }
-        };
-
-        let engine = Arc::new(engine);
-        let _sub = match engine.clone().spawn_log_subscription(ws, chain, profit_token).await {
-            Ok(handle) => handle,
-            Err(e) => {
-                eprintln!("spawn_log_subscription failed: {}", e);
-                return;
-            }
-        };
-        println!("WS subscription spawned; topology now push-updated. Solving on live topology...");
-
-        for i in 1..=ticks {
-            let started = std::time::Instant::now();
-            match engine.find_best_route_async(chain, profit_token).await {
-                Ok(report) => println!(
-                    "Tick {}: solved in {:?} (no refresh — WS-driven), cycles={}, est_profit={}",
-                    i, started.elapsed(), report.instructions.len(), report.estimated_net_profit
-                ),
-                Err(e) => println!("Tick {}: {} (in {:?})", i, e, started.elapsed()),
-            }
-            tokio::time::sleep(Duration::from_secs(tick_secs)).await;
-        }
-        println!("WS demo finished (subscription aborted on drop).");
-        return;
-    }
-
-    // --- Background route updater mode ---
-    // BG_ROUTE_LOOP=1 starts the periodic refresh loop instead of doing one
-    // synchronous find_best_route. Demonstrates the hot-loop pattern: each
-    // "tick" reads the cached snapshot instantly without recomputing.
-    if std::env::var("BG_ROUTE_LOOP").is_ok() {
-        use std::time::Duration;
-        let interval_secs: u64 = std::env::var("BG_ROUTE_INTERVAL_SECS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(60);
-        let ticks: u64 = std::env::var("BG_ROUTE_TICKS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(3);
-
-        println!(
-            "\n=== Background route updater: interval={}s, observe {} ticks ===",
-            interval_secs, ticks
-        );
-
-        let finder = arlanda::BackgroundRouteFinder::new(
-            engine,
-            chain,
-            profit_token,
-            Duration::from_secs(interval_secs),
-        );
-
-        // Wait for the first snapshot, then sample every interval to show
-        // reads are instant and generation advances asynchronously.
-        let t0 = std::time::Instant::now();
-        let first = finder.wait_for_first(Duration::from_secs(600)).await;
-        match first {
-            Some(snap) => {
-                println!(
-                    "First snapshot #{}: cycles={}, est_profit={}, arrived after {:?}",
-                    snap.generation,
-                    snap.report.instructions.len(),
-                    snap.report.estimated_net_profit,
-                    t0.elapsed()
-                );
-            }
-            None => {
-                println!("WARN: first snapshot didn't arrive in 300s");
-                return;
-            }
-        }
-
-        for i in 1..=ticks {
-            tokio::time::sleep(Duration::from_secs(interval_secs)).await;
-            let snap_opt = finder.latest().await;
-            match snap_opt {
-                Some(snap) => println!(
-                    "Tick {}: latest snapshot #{} (computed {:?} ago), cycles={}, est_profit={}",
-                    i,
-                    snap.generation,
-                    snap.computed_at.elapsed(),
-                    snap.report.instructions.len(),
-                    snap.report.estimated_net_profit
-                ),
-                None => println!("Tick {}: no snapshot available", i),
-            }
-        }
-
-        println!("Background updater demo finished (cache dropped, task aborted).");
-        return;
-    }
-
-    match engine.find_best_route(chain, profit_token).await {
-        Ok(report) => {
-            println!("Engine route found. cycles={} estimated_profit={}", report.instructions.len(), report.estimated_net_profit);
-            for (i, cycle) in report.instructions.iter().enumerate() {
-                println!("Cycle {}: steps={}", i, cycle.len());
-                for step in cycle {
-                    println!("  - {:?} ({} -> {}) amount_in={} amount_out={}", step.pool_id, step.token_in, step.token_out, step.amount_in, step.amount_out);
-                }
-            }
-
-            // --- Parallel broadcast (gated: ARBITRAGE_ROUTER + PRIVATE_KEY) ---
-            // Fires each validated cycle as its own tx concurrently. No-op (and
-            // safe) unless BOTH ARBITRAGE_ROUTER (deployed on the target chain)
-            // and PRIVATE_KEY (funded signer) are set.
-            match (resolve_arbitrage_router(), std::env::var("PRIVATE_KEY").ok()) {
-                (Some(router), Some(pk)) if !pk.trim().is_empty() => {
-                    let rpc = std::env::var("RPC_URL")
-                        .unwrap_or_else(|_| config.default_rpc_endpoints[0].to_string());
-                    let protect = std::env::var("FLASHBOTS_PROTECT").ok().filter(|s| !s.trim().is_empty());
-                    let relay = std::env::var("FLASHBOTS_RELAY").ok().filter(|s| !s.trim().is_empty());
-                    if let Some(p) = protect {
-                        // Private tx via Flashbots Protect (eth_sendRawTransaction).
-                        broadcast_cycles_protect(&report, router, pk.trim(), &rpc, p.trim()).await;
-                    } else if let Some(r) = relay {
-                        // Execution via Flashbots relay bundle (separate endpoint).
-                        broadcast_cycles_flashbots(&report, router, pk.trim(), &rpc, r.trim()).await;
-                    } else {
-                        // Public-mempool broadcast.
-                        broadcast_cycles_parallel(&report, router, pk.trim(), &rpc).await;
-                    }
-                }
-                _ => {
-                    println!("\nparallel broadcast skipped (set ARBITRAGE_ROUTER + PRIVATE_KEY to enable)");
-                }
-            }
-
+/// Demo/inspection-only on-chain simulations (gated on `ARBITRAGE_ROUTER`):
+/// per-cycle eth_call profit, component-split vs all-merged comparison, optional
+/// real submission (`SUBMIT_TX=1`), and the experimental MPO-DAG path. This is a
+/// harness for the V4 router on Ethereum-family chains; it does not run the
+/// active chain's real execution (that happens before this is called).
+async fn run_onchain_diagnostics<P: Provider + Clone + 'static>(
+    provider_for_tx: &P,
+    report: &arlanda::RouteReport,
+) {
             // --- Debug: print pool_info for all cycles ---
             println!("\n--- Pool Info Diagnostic ---");
             for (i, cycle) in report.instructions.iter().enumerate() {
@@ -1944,7 +1928,7 @@ async fn main() {
                         report.instructions.iter().map(|c| c.len()).sum::<usize>()
                     );
                     match simulate_mpo_dag_onchain(
-                        &provider_for_tx,
+                        provider_for_tx,
                         router_addr,
                         &report.raw_mpo_instructions,
                         &report.pools,
@@ -1968,6 +1952,105 @@ async fn main() {
             } else {
                 println!("\nTip: Set ARBITRAGE_ROUTER=<contract_address> to simulate on-chain via eth_call");
             }
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt::init();
+
+    let chain = parse_chain();
+    // Resolve the chain-aware V3 SwapRouter02 + V4 PoolManager once, before any
+    // calldata is built.
+    let _ = V3_ROUTER.set(constants::uniswap_v3_router(chain));
+    let _ = V4_PM.set(constants::uniswap_v4_pool_manager(chain));
+    let config = constants::get_config(chain);
+
+    // RPC_URL forces a single endpoint (anvil/local); otherwise load-balance the
+    // chain's default endpoints.
+    let provider = if let Ok(rpc_url) = std::env::var("RPC_URL") {
+        let url = Url::parse(&rpc_url).expect("invalid RPC_URL");
+        alloy::providers::ProviderBuilder::new().connect_http(url)
+    } else {
+        let transport = LoadBalancedTransport::builder(
+            config.default_rpc_endpoints.iter().map(|&url| (Url::parse(url).unwrap(), Weight(100))).collect(),
+        ).build();
+        alloy::providers::ProviderBuilder::new().connect_client(RpcClient::new(transport, true))
+    };
+    // Clone provider before moving it into Engine — needed for eth_call later.
+    let provider_for_tx = provider.clone();
+
+    let profit_token: Address = std::env::var("PROFIT_TOKEN")
+        .ok()
+        .and_then(|s| s.parse::<Address>().ok())
+        .unwrap_or(config.weth);
+
+    let mut engine = Engine::new(provider);
+    wire_discovery(&mut engine, config, chain);
+
+    // --- WebSocket log-subscription mode (WS_SUB=1) ---
+    if std::env::var("WS_SUB").is_ok() {
+        run_ws_mode(engine, chain, profit_token).await;
+        return;
+    }
+
+    // --- Background route updater mode (BG_ROUTE_LOOP=1) ---
+    if std::env::var("BG_ROUTE_LOOP").is_ok() {
+        run_background_mode(engine, chain, profit_token).await;
+        return;
+    }
+
+    match engine.find_best_route(chain, profit_token).await {
+        Ok(report) => {
+            println!("Engine route found. cycles={} estimated_profit={}", report.instructions.len(), report.estimated_net_profit);
+            for (i, cycle) in report.instructions.iter().enumerate() {
+                println!("Cycle {}: steps={}", i, cycle.len());
+                for step in cycle {
+                    println!("  - {:?} ({} -> {}) amount_in={} amount_out={}", step.pool_id, step.token_in, step.token_out, step.amount_in, step.amount_out);
+                }
+            }
+
+            // --- Kaia/DragonSwap execution (V4-independent DragonArbExecutor) ---
+            // Kaia has no Uniswap V4, so the V4 flash-accounting router path below
+            // doesn't apply. If the chain has a deployed DragonArbExecutor and a
+            // PRIVATE_KEY signer (holding the start token, e.g. WKAIA), execute
+            // each validated cycle via executeCycle and skip the V4 path.
+            let kaia_executor = constants::dragon_arb_executor(chain);
+            if let (Some(exec), Some(pk)) = (kaia_executor, std::env::var("PRIVATE_KEY").ok().filter(|s| !s.trim().is_empty())) {
+                let rpc = std::env::var("RPC_URL").unwrap_or_else(|_| config.default_rpc_endpoints[0].to_string());
+                broadcast_cycles_kaia(&report, exec, pk.trim(), &rpc, chain).await;
+                return;
+            }
+
+            // --- Parallel broadcast (gated: ARBITRAGE_ROUTER + PRIVATE_KEY) ---
+            // Fires each validated cycle as its own tx concurrently. No-op (and
+            // safe) unless BOTH ARBITRAGE_ROUTER (deployed on the target chain)
+            // and PRIVATE_KEY (funded signer) are set.
+            match (resolve_arbitrage_router(), std::env::var("PRIVATE_KEY").ok()) {
+                (Some(router), Some(pk)) if !pk.trim().is_empty() => {
+                    let rpc = std::env::var("RPC_URL")
+                        .unwrap_or_else(|_| config.default_rpc_endpoints[0].to_string());
+                    let protect = std::env::var("FLASHBOTS_PROTECT").ok().filter(|s| !s.trim().is_empty());
+                    let relay = std::env::var("FLASHBOTS_RELAY").ok().filter(|s| !s.trim().is_empty());
+                    if let Some(p) = protect {
+                        // Private tx via Flashbots Protect (eth_sendRawTransaction).
+                        broadcast_cycles_protect(&report, router, pk.trim(), &rpc, p.trim()).await;
+                    } else if let Some(r) = relay {
+                        // Execution via Flashbots relay bundle (separate endpoint).
+                        broadcast_cycles_flashbots(&report, router, pk.trim(), &rpc, r.trim()).await;
+                    } else {
+                        // Public-mempool broadcast.
+                        broadcast_cycles_parallel(&report, router, pk.trim(), &rpc).await;
+                    }
+                }
+                _ => {
+                    println!("\nparallel broadcast skipped (set ARBITRAGE_ROUTER + PRIVATE_KEY to enable)");
+                }
+            }
+
+            // Diagnostic eth_call simulations + optional submission (gated on
+            // ARBITRAGE_ROUTER). Demo/inspection only — the real execution path
+            // for the active chain ran above (Kaia executor or V4 broadcast).
+            run_onchain_diagnostics(&provider_for_tx, &report).await;
         }
         Err(e) => {
             eprintln!("Engine flow failed: {}", e);
