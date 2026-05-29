@@ -999,13 +999,25 @@ async fn broadcast_cycles_parallel(
         Ok(n) => n,
         Err(e) => { eprintln!("get_transaction_count failed: {}", e); return; }
     };
-    let deadline = wprovider
+    let latest = wprovider
         .get_block_by_number(alloy::eips::BlockNumberOrTag::Latest)
         .await
         .ok()
-        .flatten()
+        .flatten();
+    let deadline = latest.as_ref()
         .map(|b| b.header.timestamp + 86_400)
         .unwrap_or(u64::MAX / 2);
+    // Explicit EIP-1559 fees from the live base fee. We must set these (and a
+    // realistic gas limit) ourselves: the RPC admits a tx only if
+    // balance >= gas_limit * max_fee_per_gas + value, and alloy's default filler
+    // pairs an aggressive max_fee with our 12M ceiling, which overshoots a
+    // modestly-funded testnet wallet. ~2M gas covers a 2-hop V4 arb with room.
+    let base_fee = latest.as_ref()
+        .and_then(|b| b.header.base_fee_per_gas)
+        .unwrap_or(2_000_000_000) as u128;
+    let prio: u128 = 1_500_000_000;
+    let max_fee = base_fee * 2 + prio;
+    const GAS_LIMIT: u64 = 2_000_000;
 
     let pool_info = &report.pool_info;
     let v4_keys = build_v4_keys(&report.pools);
@@ -1027,9 +1039,10 @@ async fn broadcast_cycles_parallel(
                 from: Some(from),
                 to: Some(TxKind::Call(router)),
                 input: TransactionInput::new(data.into()),
-                // Under Sepolia's per-tx gas cap (2^24 = 16,777,216).
-                gas: Some(12_000_000),
+                gas: Some(GAS_LIMIT),
                 nonce: Some(nonce),
+                max_fee_per_gas: Some(max_fee),
+                max_priority_fee_per_gas: Some(prio),
                 ..Default::default()
             };
             match wprovider.send_transaction(tx).await {
