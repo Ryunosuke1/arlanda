@@ -98,32 +98,48 @@ impl PoolDiscovery for UniswapV3FactoryDiscovery {
             }
         }
         if seen.is_empty() {
+            // Most likely `from_block` is past the factory deploy (so the scan
+            // missed every PoolCreated), not that the DEX is empty. Warn loudly —
+            // a silent empty result looks like "no pools" but is a config bug.
+            tracing::warn!(
+                "onchain_v3: factory {:?} produced ZERO pools scanning [{}, {}] — check from_block ({}) is at/before the factory deploy",
+                self.factory, self.from_block, latest, self.from_block
+            );
             return Ok(vec![]);
         }
         tracing::info!("onchain_v3: factory {:?} -> {} pools from PoolCreated scan", self.factory, seen.len());
 
-        // decimals per unique token (individual calls, default 18 on failure).
+        // decimals per unique token. A failed decimals() is treated as a hard
+        // error for that token: we DROP pools using it rather than defaulting to
+        // 18, which would misprice any non-18-dec token (e.g. 6-dec USDT) by
+        // orders of magnitude and poison cycle ranking.
         let mut unique: Vec<Address> = seen.values().flat_map(|(a, b, _)| [*a, *b]).collect();
         unique.sort_unstable();
         unique.dedup();
         let dec_results = join_all(unique.iter().map(|&t| {
             let provider = provider.clone();
-            async move {
-                let d = IERC20Dec3::new(t, &provider).decimals().call().await.unwrap_or(18);
-                (t, d)
-            }
+            async move { (t, IERC20Dec3::new(t, &provider).decimals().call().await.ok()) }
         }))
         .await;
-        let decimals: HashMap<Address, u8> = dec_results.into_iter().collect();
+        let decimals: HashMap<Address, Option<u8>> = dec_results.into_iter().collect();
 
         let mut pools = Vec::with_capacity(seen.len());
+        let mut dropped = 0usize;
         for (pool, (t0, t1, fee)) in seen {
-            let d0 = decimals.get(&t0).copied().unwrap_or(18);
-            let d1 = decimals.get(&t1).copied().unwrap_or(18);
+            let (Some(d0), Some(d1)) = (
+                decimals.get(&t0).copied().flatten(),
+                decimals.get(&t1).copied().flatten(),
+            ) else {
+                dropped += 1;
+                continue;
+            };
             pools.push(AnyPool::UniswapV3(
                 UniswapV3Pool::new(chain, pool, t0, t1, d0, d1, U256::ZERO, 0, 0, fee)
                     .with_quoter(self.quoter),
             ));
+        }
+        if dropped > 0 {
+            tracing::warn!("onchain_v3: dropped {} pool(s) whose token decimals() failed", dropped);
         }
         Ok(pools)
     }

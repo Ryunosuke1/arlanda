@@ -224,7 +224,7 @@ pub const DRAGONSWAP_V2_ROUTER: Address = address!("8203cBc504CE43c3Cad07Be0e057
 /// where it isn't deployed. Kairos testnet deploy verified on-chain.
 pub fn dragon_arb_executor(chain: Chain) -> Option<Address> {
     match chain {
-        Chain::KaiaKairos => Some(address!("87b465301E805e44BB4729D0116211106fc453F6")),
+        Chain::KaiaKairos => Some(address!("c7D428E633a14432569247E1B2b84054A0d56407")),
         // Chain::Kaia => Some(...) once deployed on mainnet.
         _ => None,
     }

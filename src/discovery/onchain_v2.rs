@@ -95,29 +95,36 @@ impl PoolDiscovery for UniswapV2FactoryDiscovery {
             }
         }
 
-        // 3. decimals per unique token (individual calls; default 18 on failure
-        //    so a single non-standard token can't drop the whole DEX).
+        // 3. decimals per unique token. A failed decimals() drops the pools that
+        //    use that token rather than defaulting to 18 — a wrong default
+        //    misprices non-18-dec tokens (6-dec USDT etc.) by orders of magnitude.
         let mut unique: Vec<Address> = tokens.iter().flat_map(|(a, b)| [*a, *b]).collect();
         unique.sort_unstable();
         unique.dedup();
         let dec_results = join_all(unique.iter().map(|&t| {
             let provider = provider.clone();
-            async move {
-                let d = IERC20Dec::new(t, &provider).decimals().call().await.unwrap_or(18);
-                (t, d)
-            }
+            async move { (t, IERC20Dec::new(t, &provider).decimals().call().await.ok()) }
         }))
         .await;
-        let decimals: HashMap<Address, u8> = dec_results.into_iter().collect();
+        let decimals: HashMap<Address, Option<u8>> = dec_results.into_iter().collect();
 
         // 4. Build pools (reserves filled later by refresh).
         let mut pools = Vec::with_capacity(pairs.len());
+        let mut dropped = 0usize;
         for (pair, (t0, t1)) in pairs.into_iter().zip(tokens.into_iter()) {
-            let d0 = decimals.get(&t0).copied().unwrap_or(18);
-            let d1 = decimals.get(&t1).copied().unwrap_or(18);
+            let (Some(d0), Some(d1)) = (
+                decimals.get(&t0).copied().flatten(),
+                decimals.get(&t1).copied().flatten(),
+            ) else {
+                dropped += 1;
+                continue;
+            };
             pools.push(AnyPool::UniswapV2(UniswapV2Pool::new(
                 chain, pair, t0, t1, d0, d1, U256::ZERO, U256::ZERO,
             )));
+        }
+        if dropped > 0 {
+            tracing::warn!("onchain_v2: dropped {} pair(s) whose token decimals() failed", dropped);
         }
         tracing::info!("onchain_v2: built {} pools from factory {:?}", pools.len(), self.factory);
         Ok(pools)

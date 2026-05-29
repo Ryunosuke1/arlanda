@@ -72,7 +72,11 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
                 .for_each_concurrent(16, |p| {
                     let provider = provider.clone();
                     async move {
-                        let _ = p.refresh(&provider).await;
+                        // On refresh failure, flag stale so quote_swap rejects it
+                        // rather than pricing off last-known (now stale) reserves.
+                        if p.refresh(&provider).await.is_err() {
+                            p.stale = true;
+                        }
                     }
                 })
                 .await;

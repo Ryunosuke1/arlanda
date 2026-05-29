@@ -73,11 +73,13 @@ impl KlaySwapPool {
     }
 
     /// Map a graph-facing token (WKAIA) back to the on-chain token (`0x0` for
-    /// native KAIA) that `estimatePos` expects. Returns `None` if not in pool.
-    fn onchain_input(&self, graph_token_in: Address) -> Option<Address> {
-        if graph_token_in == self.tokens[0] {
+    /// native KAIA) that `estimatePos` / `exchangePos` expect. Returns `None` if
+    /// the token isn't in this pool. Used both for quoting and for building the
+    /// executor's KLAYswap leg (which needs the real on-chain token addresses).
+    pub fn onchain_token(&self, graph_token: Address) -> Option<Address> {
+        if graph_token == self.tokens[0] {
             Some(self.token_a_onchain)
-        } else if graph_token_in == self.tokens[1] {
+        } else if graph_token == self.tokens[1] {
             Some(self.token_b_onchain)
         } else {
             None
@@ -101,7 +103,7 @@ impl KlaySwapPool {
 
     /// Authoritative on-chain quote via `estimatePos` (output net of fee).
     pub async fn eth_call_quote<P: Provider>(&self, provider: &P, token_in: Address, _token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
-        let onchain_in = self.onchain_input(token_in).ok_or(ArlandaError::UnsupportedPair(token_in, Address::ZERO))?;
+        let onchain_in = self.onchain_token(token_in).ok_or(ArlandaError::UnsupportedPair(token_in, Address::ZERO))?;
         let ex = IKLAYswapExchange::new(self.id, provider);
         let out = ex.estimatePos(onchain_in, amount_in).call().await
             .map_err(|e| ArlandaError::RpcError(format!("KLAYswap estimatePos {:?}: {}", self.id, e)))?;
@@ -177,7 +179,7 @@ mod tests {
         let wkaia = crate::constants::get_config(Chain::Kaia).weth;
         assert_eq!(pool.tokens[0], wkaia);
         // estimatePos must receive the on-chain 0x0 for the KAIA side.
-        assert_eq!(pool.onchain_input(wkaia), Some(Address::ZERO));
+        assert_eq!(pool.onchain_token(wkaia), Some(Address::ZERO));
     }
 
     #[test]

@@ -12,8 +12,11 @@ import {DragonArbExecutor} from "../DragonArbExecutor.sol";
 ///       --private-key $KAIROS_PK --broadcast
 contract DeployDragonArbExecutor is Script {
     function run() external {
+        // WKAIA (wrapped native) for the target chain — Kairos default; override
+        // via env WKAIA. Used for KLAYswap native-KAIA wrap/unwrap.
+        address wkaia = vm.envOr("WKAIA", 0x043c471bEe060e00A56CcD02c0Ca286808a5A436);
         vm.startBroadcast();
-        DragonArbExecutor exec = new DragonArbExecutor();
+        DragonArbExecutor exec = new DragonArbExecutor(wkaia);
         vm.stopBroadcast();
         console.log("DragonArbExecutor deployed at:", address(exec));
     }
