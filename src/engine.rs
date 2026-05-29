@@ -66,6 +66,10 @@ pub enum Chain {
     Base,
     Polygon,
     Sepolia,
+    /// Kaia mainnet (formerly Klaytn; chain id 8217).
+    Kaia,
+    /// Kaia Kairos testnet (formerly Baobab; chain id 1001).
+    KaiaKairos,
 }
 
 /// Results of a successful route optimization.

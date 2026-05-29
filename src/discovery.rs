@@ -16,6 +16,9 @@ pub mod sky;
 pub mod velodrome_slipstream;
 pub mod velodrome_v2;
 pub mod velodrome_v2_messari;
+pub mod onchain_v2;
+pub mod onchain_v3;
+pub mod klayswap;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveryConfig {
@@ -48,10 +51,16 @@ pub enum AnyDiscovery {
     Velodrome(velodrome_v2::VelodromeDiscovery),
     VelodromeV2Messari(velodrome_v2_messari::VelodromeV2MessariDiscovery),
     VelodromeSlipstream(velodrome_slipstream::VelodromeSlipstreamDiscovery),
+    /// On-chain V2 factory enumeration (for chains without a usable subgraph).
+    UniswapV2Factory(onchain_v2::UniswapV2FactoryDiscovery),
+    /// On-chain V3 PoolCreated event scan (for chains without a usable subgraph).
+    UniswapV3Factory(onchain_v3::UniswapV3FactoryDiscovery),
+    /// KLAYswap (custom constant-product AMM on Kaia) factory enumeration.
+    KlaySwap(klayswap::KlaySwapDiscovery),
 }
 
 impl AnyDiscovery {
-    pub async fn discover<P: Provider>(
+    pub async fn discover<P: Provider + Clone + 'static>(
         &self,
         provider: &P,
         chain: Chain,
@@ -67,6 +76,9 @@ impl AnyDiscovery {
             Self::Velodrome(d) => d.discover(provider, chain).await,
             Self::VelodromeV2Messari(d) => d.discover(provider, chain).await,
             Self::VelodromeSlipstream(d) => d.discover(provider, chain).await,
+            Self::UniswapV2Factory(d) => d.discover(provider, chain).await,
+            Self::UniswapV3Factory(d) => d.discover(provider, chain).await,
+            Self::KlaySwap(d) => d.discover(provider, chain).await,
         }?;
 
         if let Some(allowed) = &config.allowed_tokens {
@@ -79,7 +91,11 @@ impl AnyDiscovery {
     }
 }
 
+/// Pool discovery driver. Subgraph-based impls ignore `provider`; on-chain
+/// factory-enumeration impls use it (multicall / event scan), hence the
+/// `Clone + 'static` bound (required by alloy multicall, matching the engine's
+/// provider bound).
 #[allow(async_fn_in_trait)]
 pub trait PoolDiscovery: Send + Sync {
-    async fn discover<P: Provider>(&self, provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError>;
+    async fn discover<P: Provider + Clone + 'static>(&self, provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError>;
 }

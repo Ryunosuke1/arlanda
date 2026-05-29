@@ -1,6 +1,7 @@
 use alloy::primitives::{address, Address};
 use std::collections::HashSet;
 use crate::engine::Chain;
+use crate::registry::{DexEntry, DexFamily};
 
 /// Configuration for a specific blockchain network.
 #[derive(Debug, Clone, Copy)]
@@ -12,19 +13,14 @@ pub struct ChainConfig {
     pub usds: Option<Address>,
     /// Optional sUSDS address for Sky Protocol
     pub susds: Option<Address>,
-    /// Subgraph ID for Uniswap V2 (Decentralized Gateway)
-    pub uniswap_v2_subgraph_id: Option<&'static str>,
-    /// Subgraph ID for Uniswap V3 (Decentralized Gateway)
-    pub uniswap_v3_subgraph_id: Option<&'static str>,
-    /// Subgraph ID for Uniswap V4 (Decentralized Gateway)
-    pub uniswap_v4_subgraph_id: Option<&'static str>,
-    /// Subgraph ID for Velodrome Slipstream / CL (V3-style schema, Decentralized Gateway)
-    pub velodrome_subgraph_id: Option<&'static str>,
-    /// Subgraph ID for Velodrome V2 Solidly stable/volatile pools.
-    /// Uses the Messari-standardized schema (`liquidityPools` + `_stable`).
-    pub velodrome_v2_subgraph_id: Option<&'static str>,
     /// Default RPC endpoints for this chain
     pub default_rpc_endpoints: &'static [&'static str],
+    /// The chain's DEX deployments — the single source of truth for discovery.
+    /// Onboard a minor-chain fork by adding a [`DexEntry`] row here: no new code,
+    /// as long as it's a known [`DexFamily`](crate::registry::DexFamily). Each
+    /// entry's subgraph URL resolves from its `env_override` (if set) else its
+    /// `subgraph_id`. Built into discoveries by [`crate::registry::build_discoveries`].
+    pub dexes: &'static [DexEntry],
 }
 
 // --- Ethereum Mainnet ---
@@ -34,15 +30,15 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
     usdc: address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"),
     usds: Some(address!("dc035d45d973E3EC169d22766439399F43e44331")),
     susds: Some(address!("a3931d71877C0E7a3148CB7Eb4463524FEc27fbD")),
-    uniswap_v2_subgraph_id: Some("A3Np3RQbaBA6oKJgiwDJeo5T3zrYfGHPWFYayMwtNDum"),
-    uniswap_v3_subgraph_id: Some("5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV"),
-    uniswap_v4_subgraph_id: Some("DiYPVdygkfjDWhbxGSqAQxwBKmfKnkWQojqeM2rkLb3G"),
-    velodrome_subgraph_id: None,
-    velodrome_v2_subgraph_id: None,
     default_rpc_endpoints: &[
         "https://eth-mainnet.g.alchemy.com/v2/REDACTED",
         "https://lb.drpc.live/ethereum/REDACTED",
         "https://mainnet.gateway.tenderly.co/REDACTED",
+    ],
+    dexes: &[
+        DexEntry::with_env("uniswap_v2", DexFamily::UniswapV2, "A3Np3RQbaBA6oKJgiwDJeo5T3zrYfGHPWFYayMwtNDum", None, "SUBGRAPH_URL"),
+        DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV", None, "V3_SUBGRAPH_URL"),
+        DexEntry::with_env("uniswap_v4", DexFamily::UniswapV4, "DiYPVdygkfjDWhbxGSqAQxwBKmfKnkWQojqeM2rkLb3G", None, "V4_SUBGRAPH_URL"),
     ],
 };
 
@@ -53,14 +49,13 @@ pub const ARBITRUM_CONFIG: ChainConfig = ChainConfig {
     usdc: address!("af88d065e77c8cC2239327C5EDb3A432268e5831"),
     usds: None,
     susds: None,
-    uniswap_v2_subgraph_id: None, // V2 is not prominent on Arbitrum
-    uniswap_v3_subgraph_id: Some("FQ6JYszEKApsBpAmiHesRsd9Ygc6mzmpNRANeVQFYoVX"),
-    uniswap_v4_subgraph_id: None,
-    velodrome_subgraph_id: None,
-    velodrome_v2_subgraph_id: None,
     default_rpc_endpoints: &[
         "https://arb-mainnet.g.alchemy.com/v2/REDACTED",
         "https://arbitrum.drpc.live/arbitrum/REDACTED",
+    ],
+    dexes: &[
+        // V2 is not prominent on Arbitrum.
+        DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "FQ6JYszEKApsBpAmiHesRsd9Ygc6mzmpNRANeVQFYoVX", None, "V3_SUBGRAPH_URL"),
     ],
 };
 
@@ -71,15 +66,16 @@ pub const OPTIMISM_CONFIG: ChainConfig = ChainConfig {
     usdc: address!("0b2C639c533813f4Aa9D7837CAf62653d097Ff85"),
     usds: None,
     susds: None,
-    uniswap_v2_subgraph_id: None,
-    uniswap_v3_subgraph_id: Some("Cghf4LfVqPiFw6fp6Y5X5Ubc8UpmUhSfJL82zwiBFLaj"),
-    uniswap_v4_subgraph_id: Some("6RBtsmGUYfeLeZsYyxyKSUiaA6WpuC69shMEQ1Cfuj9u"),
-    velodrome_subgraph_id: Some("BsBDqDf6rJJyxKACZrCHAa8Gaf384cmL2hxfLaDuB8XM"),
-    velodrome_v2_subgraph_id: Some("A4Y1A82YhSLTn998BVVELC8eWzhi992k4ZitByvssxqA"),
     default_rpc_endpoints: &[
         "https://opt-mainnet.g.alchemy.com/v2/REDACTED",
         "https://optimism.drpc.live/optimism/REDACTED",
         "https://mainnet.optimism.io",
+    ],
+    dexes: &[
+        DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "Cghf4LfVqPiFw6fp6Y5X5Ubc8UpmUhSfJL82zwiBFLaj", None, "V3_SUBGRAPH_URL"),
+        DexEntry::with_env("uniswap_v4", DexFamily::UniswapV4, "6RBtsmGUYfeLeZsYyxyKSUiaA6WpuC69shMEQ1Cfuj9u", None, "V4_SUBGRAPH_URL"),
+        DexEntry::with_env("velodrome_slipstream", DexFamily::Slipstream, "BsBDqDf6rJJyxKACZrCHAa8Gaf384cmL2hxfLaDuB8XM", None, "VELODROME_SUBGRAPH_URL"),
+        DexEntry::with_env("velodrome_v2", DexFamily::SolidlyV2, "A4Y1A82YhSLTn998BVVELC8eWzhi992k4ZitByvssxqA", None, "VELODROME_V2_SUBGRAPH_URL"),
     ],
 };
 
@@ -90,14 +86,15 @@ pub const BASE_CONFIG: ChainConfig = ChainConfig {
     usdc: address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
     usds: None,
     susds: None,
-    uniswap_v2_subgraph_id: None,
-    uniswap_v3_subgraph_id: Some("FUbEPQw1oMghy39fwWBFY5fE6MXPXZQtjncQy2cXdrNS"),
-    uniswap_v4_subgraph_id: None,
-    velodrome_subgraph_id: None,
-    velodrome_v2_subgraph_id: None,
     default_rpc_endpoints: &[
         "https://base-mainnet.g.alchemy.com/v2/REDACTED",
         "https://base.drpc.live/base/REDACTED",
+    ],
+    dexes: &[
+        DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "FUbEPQw1oMghy39fwWBFY5fE6MXPXZQtjncQy2cXdrNS", None, "V3_SUBGRAPH_URL"),
+        // Aerodrome (Velodrome forks). Env-only until a default subgraph id is set.
+        DexEntry::with_env("aerodrome_slipstream", DexFamily::Slipstream, "", None, "VELODROME_SUBGRAPH_URL"),
+        DexEntry::with_env("aerodrome_v2", DexFamily::SolidlyV2, "", None, "VELODROME_V2_SUBGRAPH_URL"),
     ],
 };
 
@@ -108,14 +105,13 @@ pub const POLYGON_CONFIG: ChainConfig = ChainConfig {
     usdc: address!("3c499c542cEF5E3811e1192ce70d8cC03d5c3359"),
     usds: None,
     susds: None,
-    uniswap_v2_subgraph_id: Some("763927..."), // Placeholder
-    uniswap_v3_subgraph_id: Some("3hCPRGf4z88VC5rsBKU5AA9FBBq5nF3jbKJG7VZCbhjm"),
-    uniswap_v4_subgraph_id: None,
-    velodrome_subgraph_id: None,
-    velodrome_v2_subgraph_id: None,
     default_rpc_endpoints: &[
         "https://polygon-mainnet.g.alchemy.com/v2/REDACTED",
         "https://polygon.drpc.live/polygon/REDACTED",
+    ],
+    dexes: &[
+        DexEntry::with_env("uniswap_v2", DexFamily::UniswapV2, "763927...", None, "SUBGRAPH_URL"), // Placeholder id
+        DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "3hCPRGf4z88VC5rsBKU5AA9FBBq5nF3jbKJG7VZCbhjm", None, "V3_SUBGRAPH_URL"),
     ],
 };
 
@@ -126,15 +122,62 @@ pub const SEPOLIA_CONFIG: ChainConfig = ChainConfig {
     usdc: address!("1c7d4b196cb0c7b01d743fbc6116a902379c7238"),
     usds: None,
     susds: None,
-    uniswap_v2_subgraph_id: None,
-    uniswap_v3_subgraph_id: Some("2vXTcbEvA3TGTufatwRVUXQjJZDKCHmzZmZKYYXxaeeR"),
-    uniswap_v4_subgraph_id: Some("7KUyzQckjY261mNAtcBp6yof6Vfxhsge7M4K3CDFopdQ"),
-    velodrome_subgraph_id: None,
-    velodrome_v2_subgraph_id: None,
     default_rpc_endpoints: &[
         "https://ethereum-sepolia-rpc.publicnode.com",
         "https://sepolia.drpc.org",
         "https://rpc.sepolia.org",
+    ],
+    dexes: &[
+        DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "2vXTcbEvA3TGTufatwRVUXQjJZDKCHmzZmZKYYXxaeeR", None, "V3_SUBGRAPH_URL"),
+        DexEntry::with_env("uniswap_v4", DexFamily::UniswapV4, "7KUyzQckjY261mNAtcBp6yof6Vfxhsge7M4K3CDFopdQ", None, "V4_SUBGRAPH_URL"),
+    ],
+};
+
+// --- Kaia mainnet (formerly Klaytn; chain id 8217) ---
+// DragonSwap (PancakeSwap V2/V3 fork) is the dominant DEX. Its subgraph has no
+// indexer allocations on The Graph gateway, so its `dexes` use on-chain factory
+// enumeration (see registry DiscoverySource::OnchainFactory) rather than a
+// subgraph id. WKAIA reports symbol "WKLAY" on-chain (pre-rename) but is the
+// canonical wrapped native. Addresses verified against the Kaia public RPC and
+// the dragon-swap-klaytn/dragon-smart-contracts `deployments/cypress.json`.
+pub const KAIA_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Kaia,
+    weth: address!("19Aac5f612f524B754CA7e7c41cbFa2E981A4432"), // WKAIA (canonical wrapped native)
+    usdc: address!("608792Deb376CCE1c9FA4D0E6B7b44f507CfFa6A"), // USDC (DragonSwap whitelist)
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &[
+        "https://public-en.node.kaia.io",
+        "https://rpc.ankr.com/kaia",
+        "https://klaytn.drpc.org",
+    ],
+    // DragonSwap V2/V3 (PancakeSwap forks) via on-chain factory enumeration —
+    // Kaia's subgraph has no indexer allocations. V3 scan starts at the factory
+    // deploy block (145_315_248, binary-searched on-chain).
+    dexes: &[
+        DexEntry::onchain_v2("dragonswap_v2", DRAGONSWAP_V2_FACTORY),
+        DexEntry::onchain_v3("dragonswap_v3", DRAGONSWAP_V3_FACTORY, DRAGONSWAP_V3_QUOTER_V2, 145_315_248),
+        DexEntry::klayswap("klayswap", KLAYSWAP_FACTORY),
+    ],
+};
+
+// --- Kaia Kairos testnet (formerly Baobab; chain id 1001) ---
+// DragonSwap V2 is deployed at the SAME addresses as mainnet (factory present,
+// ~6 dust test pairs). V3 factory is NOT at the mainnet address on Kairos, and
+// KLAYswap is absent — so Kairos runs DragonSwap V2 only. Wrapped native
+// (WKAIA-testnet) read from the V2 Router's WETH(). Used for execution testing.
+pub const KAIA_KAIROS_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::KaiaKairos,
+    weth: address!("043c471bEe060e00A56CcD02c0Ca286808a5A436"), // WKAIA (Kairos testnet)
+    usdc: address!("043c471bEe060e00A56CcD02c0Ca286808a5A436"), // no canonical testnet USDC; reuse wrapped native
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &[
+        "https://public-en-kairos.node.kaia.io",
+        "https://rpc.ankr.com/kaia_testnet",
+    ],
+    dexes: &[
+        DexEntry::onchain_v2("dragonswap_v2", DRAGONSWAP_V2_FACTORY),
     ],
 };
 
@@ -147,6 +190,8 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Base => &BASE_CONFIG,
         Chain::Polygon => &POLYGON_CONFIG,
         Chain::Sepolia => &SEPOLIA_CONFIG,
+        Chain::Kaia => &KAIA_CONFIG,
+        Chain::KaiaKairos => &KAIA_KAIROS_CONFIG,
     }
 }
 
@@ -165,9 +210,40 @@ pub const UNISWAP_V3_ROUTER: Address = address!("E592427A0AEce92De3Edee1F18E0157
 pub fn uniswap_v3_router(chain: Chain) -> Address {
     match chain {
         Chain::Sepolia => address!("3bfa4769fb09eefc5a80d6e87c3b9c650f7ae48e"),
+        // DragonSwap V3 SwapRouter (PancakeV3 fork) — same address on Kaia & Kairos.
+        Chain::Kaia | Chain::KaiaKairos => address!("A324880f884036E3d21a09B90269E1aC57c7EC8a"),
         _ => address!("68b3465833fb72a70ecdf485e0e4c7bd8665fc45"),
     }
 }
+
+/// DragonSwap V2 Router (PancakeV2 fork) — same address on Kaia & Kairos. Target
+/// for V2 swap legs in [`crate::registry::DexFamily::UniswapV2`] execution.
+pub const DRAGONSWAP_V2_ROUTER: Address = address!("8203cBc504CE43c3Cad07Be0e057f25B1d4DB578");
+
+/// `DragonArbExecutor` (V4-independent V2/V3 cycle executor) per chain. `None`
+/// where it isn't deployed. Kairos testnet deploy verified on-chain.
+pub fn dragon_arb_executor(chain: Chain) -> Option<Address> {
+    match chain {
+        Chain::KaiaKairos => Some(address!("87b465301E805e44BB4729D0116211106fc453F6")),
+        // Chain::Kaia => Some(...) once deployed on mainnet.
+        _ => None,
+    }
+}
+
+/// DragonSwap V3 QuoterV2 on Kaia (PancakeV3 fork). Same QuoterV2 interface as
+/// Uniswap V3, so the existing `IQuoterV2` ABI works. Verified deployed on-chain.
+pub const DRAGONSWAP_V3_QUOTER_V2: Address = address!("673d88960D320909af24db6eE7665aF223fec060");
+
+/// DragonSwap V2 factory (PancakeV2 fork) on Kaia — used for on-chain pool
+/// enumeration since the subgraph is unavailable.
+pub const DRAGONSWAP_V2_FACTORY: Address = address!("224302153096E3ba16c4423d9Ba102D365a94B2B");
+
+/// DragonSwap V3 factory (PancakeV3 fork) on Kaia.
+pub const DRAGONSWAP_V3_FACTORY: Address = address!("7431A23897ecA6913D5c81666345D39F27d946A4");
+
+/// KLAYswap (Ozys) factory on Kaia — custom constant-product AMM, enumerated via
+/// getPoolCount/getPoolAddress. Quotes use the pool's on-chain `estimatePos`.
+pub const KLAYSWAP_FACTORY: Address = address!("C6a2Ad8cc6e4A7E08fC37cC5954be07d499E7654");
 
 // Global defaults for backward compatibility where chain is not easily accessible
 pub const WETH_ADDRESS: Address = ETHEREUM_CONFIG.weth;

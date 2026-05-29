@@ -118,7 +118,7 @@ async fn fetch_page(
 }
 
 impl PoolDiscovery for VelodromeSlipstreamDiscovery {
-    async fn discover<P: Provider>(&self, _provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
+    async fn discover<P: Provider + Clone + 'static>(&self, _provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
         let client = reqwest::Client::new();
         
         let mut pools: Vec<AnyPool> = Vec::new();

@@ -15,6 +15,7 @@ pub mod velodrome_v1_stable;
 pub mod velodrome_v2_volatile;
 pub mod velodrome_v2_stable;
 pub mod velodrome_slipstream;
+pub mod klayswap;
 
 pub use curve::CurvePool;
 pub use identity::IdentityPool;
@@ -28,3 +29,4 @@ pub use velodrome_v1_stable::VelodromeV1StablePool;
 pub use velodrome_v2_volatile::VelodromeV2VolatilePool;
 pub use velodrome_v2_stable::VelodromeV2StablePool;
 pub use velodrome_slipstream::VelodromeSlipstreamPool;
+pub use klayswap::KlaySwapPool;

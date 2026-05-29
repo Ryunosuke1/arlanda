@@ -58,7 +58,7 @@ struct SubgraphToken {
 }
 
 impl PoolDiscovery for UniswapV4Discovery {
-    async fn discover<P: Provider>(&self, _provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
+    async fn discover<P: Provider + Clone + 'static>(&self, _provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
         // V4 dynamic-fee sentinel (LPFeeLibrary.DYNAMIC_FEE_FLAG): the feeTier
         // field is 0x800000, and the real fee is decided by the hook at swap
         // time. Our closed-form compute_delta needs a known static fee, so these
