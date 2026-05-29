@@ -256,6 +256,52 @@ pub fn discover_candidates(graph: &PoolGraph, config: &TopologyConfig) -> (Vec<C
     (selected, report)
 }
 
+/// Enumerate negative-weight cycles that pass through `source`, via budgeted DFS
+/// anchored at `source`.
+///
+/// Unlike [`discover_candidates`] — which runs per-source Bellman-Ford and tends
+/// to collapse onto the single globally-dominant negative cycle (and is unaware
+/// of any particular token) — every cycle returned here starts and ends at
+/// `source`. A profit-token-anchored caller (the loop solver) can therefore size
+/// all of them. Results are deduped (rotation-invariant) and diversified via
+/// top-k, bounded by `config.search_budget` / `max_hops` / `max_candidates`.
+pub fn discover_candidates_from(
+    graph: &PoolGraph,
+    config: &TopologyConfig,
+    source: Address,
+) -> Vec<CandidateCycle> {
+    if graph.edges.is_empty() {
+        return vec![];
+    }
+    let mut by_from: HashMap<Address, Vec<usize>> = HashMap::new();
+    for (i, e) in graph.edges.iter().enumerate() {
+        by_from.entry(e.from).or_default().push(i);
+    }
+
+    let mut out = Vec::new();
+    let mut remaining_budget = config.search_budget;
+    let mut iterations = 0usize;
+    let mut visited = HashSet::new();
+    visited.insert(source);
+    let mut path_edges: Vec<usize> = Vec::new();
+    dfs_cycles(
+        graph,
+        &by_from,
+        source,
+        source,
+        &mut visited,
+        &mut path_edges,
+        0.0,
+        config.max_hops,
+        &mut remaining_budget,
+        &mut iterations,
+        &mut out,
+    );
+
+    let deduped = dedup_cycles(out);
+    select_topk_diverse(deduped, config.max_candidates, config.overlap_threshold)
+}
+
 fn enumerate_negative_cycles_dfs(
     graph: &PoolGraph,
     config: &TopologyConfig,

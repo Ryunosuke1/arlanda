@@ -65,6 +65,7 @@ pub enum Chain {
     Optimism,
     Base,
     Polygon,
+    Sepolia,
 }
 
 /// Results of a successful route optimization.
@@ -460,17 +461,33 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         ).solve();
         tracing::info!("loop solver produced {} candidate cycles", sol.cycles.len());
 
-        let mut final_cycles = Vec::new();
+        // Validate every candidate cycle on-chain concurrently — we don't know
+        // which will still be profitable on-chain, so simulate them all in
+        // parallel and keep the ones that come back profitable.
+        let pools_ref = &pools;
+        let mut final_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
         let mut estimated_net_profit = U256::ZERO;
-        for cycle in &sol.cycles {
-            match tx_decomposer::simulate_cycle_amount_onchain(cycle[0].amount_in, cycle, &pools, provider).await {
-                Ok((out, legs)) if out > cycle[0].amount_in => {
-                    estimated_net_profit = estimated_net_profit.saturating_add(out - cycle[0].amount_in);
-                    final_cycles.push(legs);
+        for chunk in sol.cycles.chunks(16) {
+            let results = futures::future::join_all(chunk.iter().map(|cycle| {
+                let amount_in = cycle[0].amount_in;
+                async move {
+                    let res = tx_decomposer::simulate_cycle_amount_onchain(
+                        amount_in, cycle, pools_ref, provider,
+                    ).await;
+                    (amount_in, res)
                 }
-                _ => {}
+            }))
+            .await;
+            for (amount_in, res) in results {
+                if let Ok((out, legs)) = res {
+                    if out > amount_in {
+                        estimated_net_profit = estimated_net_profit.saturating_add(out - amount_in);
+                        final_cycles.push(legs);
+                    }
+                }
             }
         }
+        tracing::info!("on-chain validated {} profitable cycles", final_cycles.len());
         if final_cycles.is_empty() {
             return Err(ArlandaError::NoArbitrageFound);
         }
