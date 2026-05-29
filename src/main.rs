@@ -191,7 +191,10 @@ fn build_v4_keys(pools: &[arlanda::pool::AnyPool]) -> HashMap<Address, V4Key> {
                 V4Key {
                     currency0: v4.tokens[0],
                     currency1: v4.tokens[1],
-                    fee: v4.fee_ppm,
+                    // PoolKey.fee must be the key fee (0x800000 for dynamic-fee
+                    // pools), NOT the displayed fee_ppm — else the PoolManager
+                    // derives a phantom poolId and reverts PoolNotInitialized.
+                    fee: v4.pool_key_fee,
                     tick_spacing: v4.tick_spacing,
                     hooks: v4.hooks,
                 },
