@@ -106,6 +106,22 @@ sol! {
             uint256 minOut,
             uint256 deadline
         ) external returns (uint256 out);
+        function executeCycleFlash(
+            Leg[] calldata legs,
+            address flashPair,
+            uint256 borrowAmount,
+            address profitToken,
+            uint256 minProfit,
+            uint256 deadline
+        ) external;
+        function executeCycleFlashV3(
+            Leg[] calldata legs,
+            address flashPool,
+            uint256 borrowAmount,
+            address profitToken,
+            uint256 minProfit,
+            uint256 deadline
+        ) external;
     }
 }
 
@@ -1185,7 +1201,7 @@ fn cycle_to_legs(
     chain: Chain,
 ) -> Option<Vec<IDragonArbExecutor::Leg>> {
     use arlanda::pool::AnyPool;
-    let v2_router = constants::DRAGONSWAP_V2_ROUTER;
+    let v2_router = constants::uniswap_v2_router(chain);
     let v3_router = constants::uniswap_v3_router(chain);
     let by_id: HashMap<Address, &AnyPool> = pools.iter().map(|p| (p.metadata().id, p)).collect();
 
@@ -1222,6 +1238,35 @@ fn cycle_to_legs(
     Some(legs)
 }
 
+/// Pick a DragonSwap pool to flash-borrow `need` of `profit_token` from: a pool
+/// holding profit_token, NOT used in the cycle (it's reentrancy-locked during its
+/// own flash callback), with >= 2x the borrow in reserve. Returns `(pool, is_v3)`
+/// and PREFERS V3 (deeper liquidity — V2 pools are often too shallow to flash a
+/// meaningful size). Falls back to V2 only if no V3 pool qualifies.
+fn find_flash_pool(
+    pools: &[arlanda::pool::AnyPool],
+    profit_token: Address,
+    cycle: &[TradeInstruction],
+    need: U256,
+) -> Option<(Address, bool)> {
+    use arlanda::pool::AnyPool;
+    let in_cycle: std::collections::HashSet<Address> = cycle.iter().map(|l| l.pool_id).collect();
+    let need2 = need.saturating_mul(U256::from(2u64));
+    let qualifies = |p: &AnyPool| -> bool {
+        let m = p.metadata();
+        if in_cycle.contains(&m.id) { return false; }
+        let (r0, r1) = p.reserves();
+        let side = if m.tokens[0] == profit_token { Some(r0) }
+            else if m.tokens[1] == profit_token { Some(r1) } else { None };
+        side.map(|r| r >= need2).unwrap_or(false)
+    };
+    // Prefer V3 (deeper), then V2.
+    pools.iter().find(|p| matches!(p, AnyPool::UniswapV3(_)) && qualifies(p))
+        .map(|p| (p.metadata().id, true))
+        .or_else(|| pools.iter().find(|p| matches!(p, AnyPool::UniswapV2(_)) && qualifies(p))
+            .map(|p| (p.metadata().id, false)))
+}
+
 /// Execute validated cycles on Kaia/DragonSwap via the V4-independent
 /// `DragonArbExecutor`. Approves the profit token (cycle start token) to the
 /// executor once, then sends one `executeCycle` per cycle sequentially. The
@@ -1252,6 +1297,8 @@ async fn broadcast_cycles_kaia(
         .connect_http(url);
 
     let profit_token = report.profit_token;
+    let simulate_only = std::env::var("KAIA_SIMULATE_ONLY").is_ok();
+    let flash = std::env::var("KAIA_FLASH").is_ok();
     let latest = wprovider.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.ok().flatten();
     let deadline = latest.as_ref().map(|b| b.header.timestamp + 86_400).unwrap_or(u64::MAX / 2);
     let base_fee = latest.as_ref().and_then(|b| b.header.base_fee_per_gas).unwrap_or(50_000_000_000) as u128;
@@ -1269,30 +1316,34 @@ async fn broadcast_cycles_kaia(
         report.instructions.len(), from, executor
     );
 
-    // Verify the signer holds enough start token, then approve the executor.
-    match wprovider.call(TransactionRequest {
-        to: Some(TxKind::Call(profit_token)),
-        input: TransactionInput::new(IERC20::balanceOfCall { account: from }.abi_encode().into()),
-        ..Default::default()
-    }).await {
-        Ok(ret) => {
-            let bal = U256::from_be_slice(&ret);
-            println!("  start-token balance: {} (need >= {})", bal, total_start);
-            if bal < total_start {
-                eprintln!("  insufficient start-token balance — wrap/fund {:?} first; aborting", profit_token);
-                return;
+    // Verify the signer holds enough start token (caller-funded path only). Flash
+    // mode pulls nothing from the caller, so balance/approval are not required.
+    if !flash {
+        match wprovider.call(TransactionRequest {
+            to: Some(TxKind::Call(profit_token)),
+            input: TransactionInput::new(IERC20::balanceOfCall { account: from }.abi_encode().into()),
+            ..Default::default()
+        }).await {
+            Ok(ret) => {
+                let bal = U256::from_be_slice(&ret);
+                println!("  start-token balance: {} (need >= {})", bal, total_start);
+                if bal < total_start {
+                    eprintln!("  insufficient start-token balance — wrap/fund {:?} first; aborting", profit_token);
+                    return;
+                }
             }
+            Err(e) => { eprintln!("  balance check failed: {}; aborting", e); return; }
         }
-        Err(e) => { eprintln!("  balance check failed: {}; aborting", e); return; }
+    } else {
+        println!("  flash mode: borrowing the cycle's start amount via DragonSwap flash (no upfront capital)");
     }
 
-    let simulate_only = std::env::var("KAIA_SIMULATE_ONLY").is_ok();
     let nonce = match wprovider.get_transaction_count(from).await {
         Ok(n) => n, Err(e) => { eprintln!("nonce fetch failed: {}", e); return; }
     };
-    // Approve the executor for the start token. Skipped in simulate-only mode
-    // (the eth_call sim then relies on any existing allowance).
-    if !simulate_only {
+    // Approve the executor for the start token. Skipped in simulate-only mode and
+    // in flash mode (flash funds the cycle from the pool, pulling nothing from us).
+    if !simulate_only && !flash {
         let approve_data = IERC20::approveCall { spender: executor, amount: U256::MAX }.abi_encode();
         let approve_tx = TransactionRequest {
             from: Some(from), to: Some(TxKind::Call(profit_token)),
@@ -1307,7 +1358,9 @@ async fn broadcast_cycles_kaia(
         }
     }
 
-    let mut next_nonce = nonce + 1;
+    // Flash mode sends no approve tx, so the first cycle tx uses `nonce` itself.
+    // Caller-funded mode consumed `nonce` on the approve, so it starts at nonce+1.
+    let mut next_nonce = if flash { nonce } else { nonce + 1 };
     let mut ok = 0usize;
     for (i, cycle) in report.instructions.iter().enumerate() {
         let Some(legs) = cycle_to_legs(cycle, &report.pools, chain) else {
@@ -1316,13 +1369,40 @@ async fn broadcast_cycles_kaia(
         };
         let start_amount = cycle.first().map(|l| l.amount_in).unwrap_or(U256::ZERO);
         if start_amount.is_zero() { println!("  cycle {}: skipped (zero start)", i); continue; }
-        let data = IDragonArbExecutor::executeCycleCall {
-            legs,
-            startAmount: start_amount,
-            profitToken: profit_token,
-            minOut: start_amount, // no-loss floor; executor reverts below this
-            deadline: U256::from(deadline),
-        }.abi_encode();
+        let data = if flash {
+            let Some((pool, is_v3)) = find_flash_pool(&report.pools, profit_token, cycle, start_amount) else {
+                println!("  cycle {}: skipped (no flash pool holding {:?} outside the cycle)", i, profit_token);
+                continue;
+            };
+            println!("  cycle {}: flash {} pool {:?}, borrow {}", i, if is_v3 { "V3" } else { "V2" }, pool, start_amount);
+            if is_v3 {
+                IDragonArbExecutor::executeCycleFlashV3Call {
+                    legs,
+                    flashPool: pool,
+                    borrowAmount: start_amount,
+                    profitToken: profit_token,
+                    minProfit: U256::ZERO,
+                    deadline: U256::from(deadline),
+                }.abi_encode()
+            } else {
+                IDragonArbExecutor::executeCycleFlashCall {
+                    legs,
+                    flashPair: pool,
+                    borrowAmount: start_amount,
+                    profitToken: profit_token,
+                    minProfit: U256::ZERO, // executor still reverts if it can't repay + profit
+                    deadline: U256::from(deadline),
+                }.abi_encode()
+            }
+        } else {
+            IDragonArbExecutor::executeCycleCall {
+                legs,
+                startAmount: start_amount,
+                profitToken: profit_token,
+                minOut: start_amount, // no-loss floor; executor reverts below this
+                deadline: U256::from(deadline),
+            }.abi_encode()
+        };
 
         // Pre-execution simulation. Kaia has no Flashbots / private mempool, so
         // there's no builder-side revert protection: a naive send burns gas if
@@ -1339,11 +1419,17 @@ async fn broadcast_cycles_kaia(
         };
         match wprovider.call(sim_tx).await {
             Ok(ret) => {
-                let out = U256::from_be_slice(ret.as_ref());
-                println!(
-                    "  cycle {}: eth_call OK — simulated out={} (start={}, net +{})",
-                    i, out, start_amount, out.saturating_sub(start_amount)
-                );
+                if flash {
+                    // executeCycleFlash has no return value; a non-reverting
+                    // eth_call means the cycle repays the flash + clears minProfit.
+                    println!("  cycle {}: eth_call OK (flash) — repays borrow + profit, no revert", i);
+                } else {
+                    let out = U256::from_be_slice(ret.as_ref());
+                    println!(
+                        "  cycle {}: eth_call OK — simulated out={} (start={}, net +{})",
+                        i, out, start_amount, out.saturating_sub(start_amount)
+                    );
+                }
             }
             Err(e) => { println!("  cycle {}: eth_call reverted — skipping (no gas spent): {}", i, e); continue; }
         }
@@ -1629,6 +1715,8 @@ fn parse_chain() -> Chain {
             "sepolia" => Chain::Sepolia,
             "kaia" | "klaytn" | "cypress" => Chain::Kaia,
             "kairos" | "baobab" => Chain::KaiaKairos,
+            "kava" => Chain::Kava,
+            "kava-testnet" | "kavatestnet" => Chain::KavaTestnet,
             _ => Chain::Ethereum,
         })
         .unwrap_or(Chain::Ethereum)

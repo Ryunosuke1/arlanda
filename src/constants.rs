@@ -181,6 +181,47 @@ pub const KAIA_KAIROS_CONFIG: ChainConfig = ChainConfig {
     ],
 };
 
+// --- Kava EVM mainnet (chain id 2222) ---
+// Kinetix Finance (Uniswap V2/V3 fork) is the main spot DEX; addresses from
+// kinetixfi/v3-deploy-scripts. Equilibre (Solidly/ve(3,3) fork) is the other
+// live DEX — added once an on-chain Solidly discovery exists. Discovery is
+// on-chain factory enumeration (subgraph availability unconfirmed).
+// NOTE: WKAVA + the V3 deploy block are pending on-chain verification.
+pub const KAVA_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Kava,
+    weth: address!("c86c7C0eFbd6A49B35E8714C5f59D99De09A225b"), // WKAVA (verify on kavascan)
+    usdc: address!("c86c7C0eFbd6A49B35E8714C5f59D99De09A225b"), // TODO: real axlUSDC/USDt; placeholder = WKAVA
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &[
+        "https://evm.kava.io",
+        "https://kava-evm.publicnode.com",
+        "https://rpc.ankr.com/kava_evm",
+    ],
+    dexes: &[
+        DexEntry::onchain_v2("kinetix_v2", KINETIX_V2_FACTORY),
+        // from_block 0 = scan from genesis. The Kava public RPC prunes historical
+        // state (getCode/getLogs over old blocks return empty), so the deploy
+        // block can't be binary-searched here; 0 is correct but slow on cold
+        // start (cached after). Set the real deploy block via kavascan for speed.
+        DexEntry::onchain_v3("kinetix_v3", KINETIX_V3_FACTORY, KINETIX_V3_QUOTER_V2, 0),
+    ],
+};
+
+// --- Kava EVM testnet (chain id 2221) ---
+// Skeleton: DEX deployments on Kava testnet are unverified, so `dexes` is empty
+// until confirmed on-chain. Used for execution testing once an executor is
+// deployed there.
+pub const KAVA_TESTNET_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::KavaTestnet,
+    weth: address!("c86c7C0eFbd6A49B35E8714C5f59D99De09A225b"), // TODO: verify testnet WKAVA
+    usdc: address!("c86c7C0eFbd6A49B35E8714C5f59D99De09A225b"),
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://evm.testnet.kava.io"],
+    dexes: &[],
+};
+
 /// Get the configuration for a specific chain.
 pub fn get_config(chain: Chain) -> &'static ChainConfig {
     match chain {
@@ -192,6 +233,8 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Sepolia => &SEPOLIA_CONFIG,
         Chain::Kaia => &KAIA_CONFIG,
         Chain::KaiaKairos => &KAIA_KAIROS_CONFIG,
+        Chain::Kava => &KAVA_CONFIG,
+        Chain::KavaTestnet => &KAVA_TESTNET_CONFIG,
     }
 }
 
@@ -212,9 +255,33 @@ pub fn uniswap_v3_router(chain: Chain) -> Address {
         Chain::Sepolia => address!("3bfa4769fb09eefc5a80d6e87c3b9c650f7ae48e"),
         // DragonSwap V3 SwapRouter (PancakeV3 fork) — same address on Kaia & Kairos.
         Chain::Kaia | Chain::KaiaKairos => address!("A324880f884036E3d21a09B90269E1aC57c7EC8a"),
+        // Kinetix V3 SwapRouter02 on Kava.
+        Chain::Kava | Chain::KavaTestnet => KINETIX_V3_ROUTER,
         _ => address!("68b3465833fb72a70ecdf485e0e4c7bd8665fc45"),
     }
 }
+
+/// Per-chain Uniswap-V2-fork router (target for V2 swap legs). DragonSwap on
+/// Kaia, Kinetix on Kava, canonical UniswapV2 elsewhere.
+pub fn uniswap_v2_router(chain: Chain) -> Address {
+    match chain {
+        Chain::Kaia | Chain::KaiaKairos => DRAGONSWAP_V2_ROUTER,
+        Chain::Kava | Chain::KavaTestnet => KINETIX_V2_ROUTER,
+        _ => UNISWAP_V2_ROUTER,
+    }
+}
+
+// --- Kinetix Finance (Uniswap V2/V3 fork) on Kava — kinetixfi/v3-deploy-scripts.
+/// Kinetix V3 factory (PoolCreated enumeration).
+pub const KINETIX_V3_FACTORY: Address = address!("2dBB6254231C5569B6A4313c6C1F5Fe1340b35C2");
+/// Kinetix V3 QuoterV2 (accurate on-chain quotes).
+pub const KINETIX_V3_QUOTER_V2: Address = address!("fa737a10f74831aA3cC1D4e3BdcC6aF997f16CCD");
+/// Kinetix V3 SwapRouter02.
+pub const KINETIX_V3_ROUTER: Address = address!("c8f22018D3c5f5A4101fB1448d5E5CcdDA4f123e");
+/// Kinetix V2 factory (allPairs enumeration).
+pub const KINETIX_V2_FACTORY: Address = address!("E8E917BC80A26CDacc9aA42C0F4965d2E1Fa52da");
+/// Kinetix V2 Router02.
+pub const KINETIX_V2_ROUTER: Address = address!("A95612940e99260f9f7Aa66b91B4754881A663e9");
 
 /// DragonSwap V2 Router (PancakeV2 fork) — same address on Kaia & Kairos. Target
 /// for V2 swap legs in [`crate::registry::DexFamily::UniswapV2`] execution.
@@ -224,7 +291,7 @@ pub const DRAGONSWAP_V2_ROUTER: Address = address!("8203cBc504CE43c3Cad07Be0e057
 /// where it isn't deployed. Kairos testnet deploy verified on-chain.
 pub fn dragon_arb_executor(chain: Chain) -> Option<Address> {
     match chain {
-        Chain::KaiaKairos => Some(address!("c7D428E633a14432569247E1B2b84054A0d56407")),
+        Chain::KaiaKairos => Some(address!("308C14a9FAB781Da121503843E3F650BE622b44c")),
         // Chain::Kaia => Some(...) once deployed on mainnet.
         _ => None,
     }
