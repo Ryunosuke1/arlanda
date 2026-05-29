@@ -97,6 +97,13 @@ fn v3_router() -> Address {
     V3_ROUTER.get().copied().unwrap_or_else(|| constants::uniswap_v3_router(Chain::Ethereum))
 }
 
+/// Chain-aware Uniswap V4 PoolManager, set once at startup from CHAIN. The V4
+/// swap-leg target must equal the deployed router's poolManager.
+static V4_PM: std::sync::OnceLock<Address> = std::sync::OnceLock::new();
+fn v4_pool_manager() -> Address {
+    V4_PM.get().copied().unwrap_or_else(|| constants::uniswap_v4_pool_manager(Chain::Ethereum))
+}
+
 fn take_sentinel() -> Address {
     let mut b = [0u8; 20];
     b[19] = 1;
@@ -225,7 +232,7 @@ fn encode_v4_swap_call(key: &V4Key, token_in: Address, amount_in: U256) -> IArbi
     };
     let data: Vec<u8> = (pool_key, params, Bytes::new()).abi_encode_params();
     IArbitrageRouter::Call3 {
-        target: constants::UNISWAP_V4_POOL_MANAGER,
+        target: v4_pool_manager(),
         data: data.into(),
     }
 }
@@ -1155,8 +1162,10 @@ async fn main() {
             _ => Chain::Ethereum,
         })
         .unwrap_or(Chain::Ethereum);
-    // Resolve the chain-aware V3 SwapRouter02 once, before any calldata is built.
+    // Resolve the chain-aware V3 SwapRouter02 + V4 PoolManager once, before any
+    // calldata is built.
     let _ = V3_ROUTER.set(constants::uniswap_v3_router(chain));
+    let _ = V4_PM.set(constants::uniswap_v4_pool_manager(chain));
 
     let config = constants::get_config(chain);
 
