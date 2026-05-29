@@ -452,6 +452,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         let min_v3_liquidity: u128 = 1_000_000_000_000u128;
         pools.retain(|p| match p {
             AnyPool::UniswapV3(v3) => v3.liquidity >= min_v3_liquidity,
+            AnyPool::UniswapV4(v4) => v4.liquidity > 0,
             _ => true,
         });
         tracing::info!("pools after liquidity filter: {}", pools.len());
@@ -467,24 +468,20 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         let pools_ref = &pools;
         let mut final_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
         let mut estimated_net_profit = U256::ZERO;
-        for chunk in sol.cycles.chunks(16) {
+        for chunk in sol.cycles.chunks(8) {
             let results = futures::future::join_all(chunk.iter().map(|cycle| {
-                let amount_in = cycle[0].amount_in;
+                let seed = cycle[0].amount_in;
                 async move {
-                    let res = tx_decomposer::simulate_cycle_amount_onchain(
-                        amount_in, cycle, pools_ref, provider,
-                    ).await;
-                    (amount_in, res)
+                    tx_decomposer::optimize_cycle_size_onchain(
+                        seed, cycle, pools_ref, provider,
+                    ).await
                 }
             }))
             .await;
-            for (amount_in, res) in results {
-                if let Ok((out, legs)) = res {
-                    if out > amount_in {
-                        estimated_net_profit = estimated_net_profit.saturating_add(out - amount_in);
-                        final_cycles.push(legs);
-                    }
-                }
+            for res in results.into_iter().flatten() {
+                let (best_in, best_out, legs) = res;
+                estimated_net_profit = estimated_net_profit.saturating_add(best_out - best_in);
+                final_cycles.push(legs);
             }
         }
         tracing::info!("on-chain validated {} profitable cycles", final_cycles.len());

@@ -63,12 +63,43 @@ pub struct UniswapV4Pool {
     pub sqrt_price_x96: U256,
     pub liquidity: u128,
     pub tick: i32,
+    /// Fee used for the in-memory swap MATH (a real ppm value, e.g. 3000). For
+    /// dynamic-fee pools this is the *current displayed* fee, not the key fee.
     pub fee_ppm: u32,
+    /// The actual `PoolKey.fee` — what hashes to `pool_id` and must be sent to
+    /// the PoolManager/Quoter. Equals `fee_ppm` for static pools, or the dynamic
+    /// sentinel `0x800000` for dynamic-fee pools (whose real fee the hook sets
+    /// at swap time). Using `fee_ppm` here produces a wrong poolId for dynamic
+    /// pools → PoolNotInitialized.
+    pub pool_key_fee: u32,
     /// V4 PoolKey component — needed to reconstruct the key for swap/quote.
     pub tick_spacing: i32,
     /// V4 PoolKey component — the hooks contract (address(0) = no hooks).
     pub hooks: Address,
     pub stale: bool,
+}
+
+/// V4 dynamic-fee sentinel (`LPFeeLibrary.DYNAMIC_FEE_FLAG`). A PoolKey with
+/// this fee defers the actual fee to the hook at swap time.
+pub const DYNAMIC_FEE_FLAG: u32 = 0x800000;
+
+/// Compute a V4 PoolId = keccak256(abi.encode(PoolKey)). PoolKey is the static
+/// tuple (currency0, currency1, uint24 fee, int24 tickSpacing, address hooks),
+/// each field left-/sign-extended to a 32-byte word.
+pub fn compute_pool_id(c0: Address, c1: Address, fee: u32, tick_spacing: i32, hooks: Address) -> B256 {
+    let mut buf = [0u8; 160];
+    buf[12..32].copy_from_slice(c0.as_slice());
+    buf[44..64].copy_from_slice(c1.as_slice());
+    // uint24 fee, right-aligned in word [64..96].
+    buf[93..96].copy_from_slice(&fee.to_be_bytes()[1..4]);
+    // int24 tickSpacing, sign-extended into word [96..128].
+    if tick_spacing < 0 {
+        for b in buf[96..128].iter_mut() { *b = 0xff; }
+    }
+    buf[125..128].copy_from_slice(&tick_spacing.to_be_bytes()[1..4]);
+    // address hooks, right-aligned in word [128..160].
+    buf[140..160].copy_from_slice(hooks.as_slice());
+    alloy::primitives::keccak256(buf)
 }
 
 impl UniswapV4Pool {
@@ -89,6 +120,22 @@ impl UniswapV4Pool {
     ) -> Self {
         // Synthesize an Address id from the first 20 bytes of the pool_id.
         let id = Address::from_slice(&pool_id.as_slice()[0..20]);
+        // Determine the real PoolKey.fee. The subgraph's feeTier is the *current
+        // displayed* fee; for dynamic-fee pools the key actually carries the
+        // 0x800000 sentinel. Recompute the poolId both ways and keep whichever
+        // reproduces the authoritative subgraph pool_id.
+        let (pool_key_fee, math_fee) = if compute_pool_id(token0, token1, fee_ppm, tick_spacing, hooks) == pool_id {
+            (fee_ppm, fee_ppm)
+        } else if compute_pool_id(token0, token1, DYNAMIC_FEE_FLAG, tick_spacing, hooks) == pool_id {
+            // Dynamic pool: sentinel is the key fee; use the displayed fee for
+            // math (or a sane default if the subgraph gave us the sentinel).
+            let m = if fee_ppm == DYNAMIC_FEE_FLAG { 3000 } else { fee_ppm };
+            (DYNAMIC_FEE_FLAG, m)
+        } else {
+            // Can't reconcile (e.g. native-ETH currency ordering); fall back to
+            // the subgraph fee. A wrong key fee will be filtered by the Quoter.
+            (fee_ppm, fee_ppm)
+        };
         Self {
             chain,
             id,
@@ -99,7 +146,8 @@ impl UniswapV4Pool {
             sqrt_price_x96,
             liquidity,
             tick,
-            fee_ppm,
+            fee_ppm: math_fee,
+            pool_key_fee,
             tick_spacing,
             hooks,
             stale: false,
@@ -133,6 +181,13 @@ impl UniswapV4Pool {
         if let Ok(slot0) = view.getSlot0(self.pool_id).call().await {
             self.sqrt_price_x96 = U256::from(slot0.sqrtPriceX96);
             self.tick = slot0.tick.as_i32();
+            // slot0.lpFee is the CURRENT effective fee (for dynamic pools the
+            // hook may have set it). Use it for the swap math; the key fee
+            // (pool_key_fee) is unaffected and still identifies the pool.
+            let lp_fee: u32 = slot0.lpFee.to();
+            if lp_fee > 0 && lp_fee != DYNAMIC_FEE_FLAG {
+                self.fee_ppm = lp_fee;
+            }
         }
         if let Ok(liq) = view.getLiquidity(self.pool_id).call().await {
             self.liquidity = liq;
@@ -169,7 +224,7 @@ impl UniswapV4Pool {
             poolKey: IV4Quoter::PoolKey {
                 currency0: self.tokens[0],
                 currency1: self.tokens[1],
-                fee: alloy::primitives::Uint::<24, 1>::from(self.fee_ppm),
+                fee: alloy::primitives::Uint::<24, 1>::from(self.pool_key_fee),
                 tickSpacing: alloy::primitives::Signed::<24, 1>::try_from(self.tick_spacing)
                     .unwrap_or(alloy::primitives::Signed::<24, 1>::ZERO),
                 hooks: self.hooks,
@@ -319,5 +374,50 @@ mod tests {
 
         // Hook with AFTER_SWAP (0x40) but no return-delta → safe.
         assert!(!mk(address!("0000000000000000000000000000000000000040")).has_custom_swap_math());
+    }
+
+    // Real Sepolia USDC/WETH pools (verified on-chain via StateView.getSlot0).
+    const USDC: Address = address!("1c7d4b196cb0c7b01d743fbc6116a902379c7238");
+    const WETH: Address = address!("fff9976782d46cc05630d1f6ebab18b2324d6b14");
+
+    #[test]
+    fn test_compute_pool_id_matches_onchain() {
+        use alloy::primitives::b256;
+        // Static fee=3000 pool.
+        assert_eq!(
+            compute_pool_id(USDC, WETH, 3000, 120, address!("de28c71c1275e8e4a0bf14025e9746cfa0fcd0c0")),
+            b256!("1e4b619a38116e30191161fe61a7674468769f475b5cecba691e083d3a855861"),
+        );
+        // Dynamic-fee pool: key fee is the 0x800000 sentinel, NOT the displayed
+        // feeTier (3600). Reconstructing with 3600 gives a different (phantom) id.
+        let hook = address!("9e429573b5ba36bbd687867031d99a0f4ac350c0");
+        let real = b256!("e03f35dc34de0ed2a50e82e790a8ed1bbb77012cfd3d84ec3ea5b6bfcb1e1d60");
+        assert_eq!(compute_pool_id(USDC, WETH, DYNAMIC_FEE_FLAG, 120, hook), real);
+        assert_ne!(compute_pool_id(USDC, WETH, 3600, 120, hook), real);
+    }
+
+    #[test]
+    fn test_new_detects_dynamic_fee_key() {
+        use alloy::primitives::b256;
+        // Discovery passes the subgraph's displayed feeTier (3600) as fee_ppm.
+        // new() must recover the real key fee (0x800000) from the pool_id.
+        let dynamic = UniswapV4Pool::new(
+            Chain::Sepolia,
+            b256!("e03f35dc34de0ed2a50e82e790a8ed1bbb77012cfd3d84ec3ea5b6bfcb1e1d60"),
+            USDC, WETH, 6, 18, U256::from(1u64), 0, 0,
+            3600, 120, address!("9e429573b5ba36bbd687867031d99a0f4ac350c0"),
+        );
+        assert_eq!(dynamic.pool_key_fee, DYNAMIC_FEE_FLAG, "key fee must be the sentinel");
+        assert_eq!(dynamic.fee_ppm, 3600, "math fee keeps the displayed value");
+
+        // Static pool: key fee == math fee == feeTier.
+        let static_pool = UniswapV4Pool::new(
+            Chain::Sepolia,
+            b256!("1e4b619a38116e30191161fe61a7674468769f475b5cecba691e083d3a855861"),
+            USDC, WETH, 6, 18, U256::from(1u64), 0, 0,
+            3000, 120, address!("de28c71c1275e8e4a0bf14025e9746cfa0fcd0c0"),
+        );
+        assert_eq!(static_pool.pool_key_fee, 3000);
+        assert_eq!(static_pool.fee_ppm, 3000);
     }
 }

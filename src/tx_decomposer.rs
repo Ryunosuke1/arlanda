@@ -360,6 +360,52 @@ pub async fn simulate_cycle_amount_onchain<P: Provider>(
     Ok((current_in, simulated_legs))
 }
 
+/// Find the input size that maximizes on-chain cycle profit, evaluated against
+/// the real Quoter/eth_call via `simulate_cycle_amount_onchain`.
+///
+/// The in-memory solver sizes cycles using a single-range closed form that
+/// assumes unbounded liquidity, so on thin pools it badly over-sizes (the leg
+/// then reverts `NotEnoughLiquidity` and the cycle looks unprofitable). Profit
+/// vs input is unimodal with a revert cliff at the liquidity bound, so we ladder
+/// geometrically around the solver's seed and keep the best *feasible* point.
+///
+/// Returns `(best_in, best_out, legs)` for the most profitable feasible size, or
+/// `None` if no sampled size returns more than it spends.
+pub async fn optimize_cycle_size_onchain<P: Provider>(
+    seed_amount: U256,
+    cycle: &[TradeInstruction],
+    pools: &[AnyPool],
+    provider: &P,
+) -> Option<(U256, U256, Vec<TradeInstruction>)> {
+    if seed_amount.is_zero() {
+        return None;
+    }
+    // Fractions of the seed: span seed/256 .. seed*2 so we bracket optima well
+    // below an over-sized seed as well as modestly above it.
+    const FACTORS: [(u64, u64); 13] = [
+        (1, 256), (1, 128), (1, 64), (1, 32), (1, 16), (1, 8), (1, 4),
+        (1, 2), (2, 3), (1, 1), (4, 3), (3, 2), (2, 1),
+    ];
+    let mut best: Option<(U256, U256, Vec<TradeInstruction>)> = None;
+    let mut best_profit = U256::ZERO;
+    for (num, den) in FACTORS {
+        let amt = seed_amount.saturating_mul(U256::from(num)) / U256::from(den);
+        if amt.is_zero() {
+            continue;
+        }
+        if let Ok((out, legs)) = simulate_cycle_amount_onchain(amt, cycle, pools, provider).await {
+            if out > amt {
+                let profit = out - amt;
+                if best.is_none() || profit > best_profit {
+                    best_profit = profit;
+                    best = Some((amt, out, legs));
+                }
+            }
+        }
+    }
+    best
+}
+
 /// Attempt to reconstruct a single instruction as a non-negative combination of cycles.
 /// Greedy algorithm: probe each cycle efficiency and allocate input from the instruction
 /// starting with most efficient cycles until target amount_out is met or input exhausted.

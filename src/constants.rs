@@ -208,14 +208,16 @@ pub fn uniswap_v4_pool_manager(chain: Chain) -> Address {
 pub fn uniswap_v4_quoter(chain: Chain) -> Option<Address> {
     match chain {
         Chain::Ethereum => Some(address!("52F0E24D1c21C8A0cB1e5a5dD6198556BD9E1203")),
+        Chain::Sepolia => Some(address!("61B3f2011A92d183C7dbaDBdA940a7555Ccf9227")),
         _ => None,
     }
 }
 
-/// Uniswap V4 StateView (mainnet) — read-only view over PoolManager state.
+/// Uniswap V4 StateView — read-only view over PoolManager state.
 pub fn uniswap_v4_state_view(chain: Chain) -> Option<Address> {
     match chain {
         Chain::Ethereum => Some(address!("7fFE42C4a5DEeA5b0feC41C94C136Cf115597227")),
+        Chain::Sepolia => Some(address!("E1Dd9c3fA50EDB962E442f60DfBc432e24537E4C")),
         _ => None,
     }
 }
