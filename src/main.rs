@@ -89,6 +89,14 @@ sol! {
 
 /// Sentinel address: target == THIS means "take tokens from V4".
 /// The contract will call poolManager.take(currency, address(this), amount).
+/// Chain-aware Uniswap V3 SwapRouter02 address, set once at startup from CHAIN.
+/// Encoded into V3 swap calldata so `ArbitrageRouter._execV3Swap` calls the
+/// right router per chain (Sepolia vs mainnet).
+static V3_ROUTER: std::sync::OnceLock<Address> = std::sync::OnceLock::new();
+fn v3_router() -> Address {
+    V3_ROUTER.get().copied().unwrap_or_else(|| constants::uniswap_v3_router(Chain::Ethereum))
+}
+
 fn take_sentinel() -> Address {
     let mut b = [0u8; 20];
     b[19] = 1;
@@ -341,7 +349,7 @@ fn encode_cycle_calldata(
             DexType::UniswapV3 if has_v4 => {
                 let fee = alloy::primitives::Uint::<24, 1>::from(fee_bps);
                 let data: Vec<u8> = (
-                    constants::UNISWAP_V3_ROUTER,
+                    v3_router(),
                     leg.token_in,
                     leg.token_out,
                     fee,
@@ -357,7 +365,7 @@ fn encode_cycle_calldata(
             DexType::UniswapV3 => {
                 let fee = alloy::primitives::Uint::<24, 1>::from(fee_bps);
                 let data: Vec<u8> = (
-                    constants::UNISWAP_V3_ROUTER,
+                    v3_router(),
                     leg.token_in,
                     leg.token_out,
                     fee,
@@ -558,7 +566,7 @@ fn encode_mpo_dag(
             DexType::UniswapV3 => {
                 let fee = alloy::primitives::Uint::<24, 1>::from(fee_bps);
                 let data: Vec<u8> = (
-                    constants::UNISWAP_V3_ROUTER,
+                    v3_router(),
                     inst.token_in,
                     inst.token_out,
                     fee,
@@ -765,7 +773,7 @@ fn encode_merged_cycles(
                 DexType::UniswapV3 => {
                     let fee = alloy::primitives::Uint::<24, 1>::from(fee_bps);
                     let data: Vec<u8> = (
-                        constants::UNISWAP_V3_ROUTER,
+                        v3_router(),
                         leg.token_in,
                         leg.token_out,
                         fee,
@@ -1146,6 +1154,8 @@ async fn main() {
             _ => Chain::Ethereum,
         })
         .unwrap_or(Chain::Ethereum);
+    // Resolve the chain-aware V3 SwapRouter02 once, before any calldata is built.
+    let _ = V3_ROUTER.set(constants::uniswap_v3_router(chain));
 
     let config = constants::get_config(chain);
 
