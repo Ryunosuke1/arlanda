@@ -39,10 +39,8 @@ struct SubgraphPool {
     id: String,
     token0: SubgraphToken,
     token1: SubgraphToken,
-    #[serde(rename = "sqrtPrice")]
-    sqrt_price: Option<String>,
-    liquidity: Option<String>,
-    tick: Option<String>,
+    // sqrtPrice/liquidity/tick come from the subgraph but are not used: V3 pools
+    // are constructed empty and hydrated by the on-chain refresh.
     #[serde(rename = "feeTier")]
     fee_tier: String,
 }
@@ -67,9 +65,6 @@ impl PoolDiscovery for UniswapV3Discovery {
                     id
                     token0 {{ id decimals }}
                     token1 {{ id decimals }}
-                    sqrtPrice
-                    liquidity
-                    tick
                     feeTier
                 }}
             }}"#, limit, skip);

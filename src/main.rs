@@ -1,4 +1,4 @@
-use arlanda::{ArlandaError, Chain, CurveDiscovery, Engine, TradeInstruction, UniswapV2Discovery, UniswapV3Discovery, constants};
+use arlanda::{ArlandaError, Chain, Engine, TradeInstruction, UniswapV2Discovery, UniswapV3Discovery, constants};
 use arlanda::discovery::{AnyDiscovery, velodrome_v2::VelodromeDiscovery};
 use arlanda::pool::DexType;
 use alloy::primitives::{Address, U256, Bytes, TxKind};
@@ -276,7 +276,6 @@ fn encode_cycle_calldata(
     cycle: &[TradeInstruction],
     pool_info: &HashMap<Address, (DexType, u32)>,
     v4_keys: &HashMap<Address, V4Key>,
-    router: Address,
     block_deadline: u64,
     profit_token: Address,
     min_profit: U256,
@@ -898,7 +897,7 @@ async fn broadcast_cycles_flashbots(
     );
 
     for (i, cycle) in report.instructions.iter().enumerate() {
-        let data = encode_cycle_calldata(cycle, pool_info, &v4_keys, router, deadline, report.profit_token, U256::ZERO);
+        let data = encode_cycle_calldata(cycle, pool_info, &v4_keys, deadline, report.profit_token, U256::ZERO);
         // Same (current) nonce for every candidate: these are competing
         // alternatives for one opportunity — only the best valid one can land,
         // the rest are mutually excluded (no gas, never executed).
@@ -1024,7 +1023,7 @@ async fn broadcast_cycles_protect(
         protect_url, report.instructions.len(), from, base_nonce
     );
     for (i, cycle) in report.instructions.iter().enumerate() {
-        let data = encode_cycle_calldata(cycle, pool_info, &v4_keys, router, deadline, report.profit_token, U256::ZERO);
+        let data = encode_cycle_calldata(cycle, pool_info, &v4_keys, deadline, report.profit_token, U256::ZERO);
         let nonce = base_nonce + i as u64;
         let tx = TransactionRequest {
             from: Some(from),
@@ -1116,7 +1115,7 @@ async fn broadcast_cycles_parallel(
     let wprovider = &wprovider;
     let futs = report.instructions.iter().enumerate().map(|(i, cycle)| {
         let data = encode_cycle_calldata(
-            cycle, pool_info, &v4_keys, router, deadline, report.profit_token, min_profit,
+            cycle, pool_info, &v4_keys, deadline, report.profit_token, min_profit,
         );
         let nonce = base_nonce + i as u64;
         async move {
@@ -1272,7 +1271,7 @@ async fn simulate_cycle_onchain(
         .ok_or_else(|| ArlandaError::RpcError("block not found".into()))?;
     let block_ts: u64 = block.header.timestamp;
     let deadline = block_ts + 86400; // +1 hour
-    let data = encode_cycle_calldata(cycle, pool_info, v4_keys, router, deadline, profit_token, min_profit);
+    let data = encode_cycle_calldata(cycle, pool_info, v4_keys, deadline, profit_token, min_profit);
 
     let tx = TransactionRequest {
         to: Some(TxKind::Call(router)),

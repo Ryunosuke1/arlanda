@@ -58,13 +58,19 @@ fn test_extreme_values_loop_solver() {
             leg.token_in, leg.token_out, leg.pool_id, leg.amount_in, leg.amount_out);
     }
 
-    // Closed loop anchored at the profit token (WETH).
+    // Closed loop anchored at the profit token (WETH), seeded with a positive
+    // input. The solver only seeds; on-chain profitability is the engine's
+    // Quoter search, so we verify the found cycle is a genuine arb by simulating
+    // it through the pools here.
     assert_eq!(cyc.first().unwrap().token_in, weth);
     assert_eq!(cyc.last().unwrap().token_out, weth);
-    assert!(cyc[0].amount_in > U256::ZERO, "input should be sized to a positive amount");
+    assert!(cyc[0].amount_in > U256::ZERO, "input should be seeded to a positive amount");
 
-    // Round-trip profitable in-memory.
-    let final_out = cyc.last().unwrap().amount_out;
-    println!("round-trip: in={} out={}", cyc[0].amount_in, final_out);
-    assert!(final_out > cyc[0].amount_in, "extreme-values cycle should be profitable in-memory");
+    let mut amt = cyc[0].amount_in;
+    for leg in cyc {
+        let pool = pools.iter().find(|p| p.metadata().id == leg.pool_id).unwrap();
+        amt = pool.quote_swap(leg.token_in, leg.token_out, amt).unwrap().amount_out;
+    }
+    println!("round-trip: in={} out={}", cyc[0].amount_in, amt);
+    assert!(amt > cyc[0].amount_in, "the cycle the solver found should be a real arb");
 }

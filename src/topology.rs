@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use alloy::primitives::{Address, U256};
+use alloy::primitives::Address;
 use serde::Serialize;
 
 use crate::pool::{u256_to_f64, AnyPool};
@@ -11,7 +11,6 @@ pub struct TopologyConfig {
     pub max_candidates: usize,
     pub max_hops: usize,
     pub search_budget: usize,
-    pub overlap_threshold: f64,
     pub allowed_tokens: Option<HashSet<Address>>,
 }
 
@@ -21,7 +20,6 @@ impl TopologyConfig {
             max_candidates: 16,
             max_hops: 8,
             search_budget: 10_000,
-            overlap_threshold: 0.7,
             allowed_tokens: None,
         }
     }
@@ -33,7 +31,6 @@ impl Default for TopologyConfig {
             max_candidates: 16,
             max_hops: 8,
             search_budget: 10_000,
-            overlap_threshold: 0.7,
             allowed_tokens: Some(default_ethereum_token_set()),
         }
     }
@@ -63,17 +60,6 @@ pub struct CandidateCycle {
     pub total_weight: f64,
     pub estimated_multiplier: f64,
     pub hop_count: usize,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct TopologyReport {
-    pub node_count: usize,
-    pub edge_count: usize,
-    pub raw_cycle_count: usize,
-    pub dedup_cycle_count: usize,
-    pub topk_cycle_count: usize,
-    pub search_iterations: usize,
-    pub budget_exhausted: bool,
 }
 
 pub fn marginal_weight(rate: f64, fee_ppm: u32) -> Option<(f64, f64)> {
@@ -167,107 +153,11 @@ pub fn build_graph(pools: &[AnyPool], config: &TopologyConfig) -> PoolGraph {
     }
 }
 
-pub fn discover_candidates(graph: &PoolGraph, config: &TopologyConfig) -> (Vec<CandidateCycle>, TopologyReport) {
-    let mut report = TopologyReport {
-        node_count: graph.tokens.len(),
-        edge_count: graph.edges.len(),
-        ..Default::default()
-    };
-
-    if graph.tokens.is_empty() || graph.edges.is_empty() {
-        return (vec![], report);
-    }
-
-    let token_to_idx: HashMap<Address, usize> = graph.tokens.iter().enumerate().map(|(i, &t)| (t, i)).collect();
-    let n = graph.tokens.len();
-
-    let mut edge_idx = Vec::with_capacity(graph.edges.len());
-    for (i, e) in graph.edges.iter().enumerate() {
-        if let (Some(&u), Some(&v)) = (token_to_idx.get(&e.from), token_to_idx.get(&e.to)) {
-            edge_idx.push((i, u, v));
-        }
-    }
-
-    let mut raw_cycles: Vec<CandidateCycle> = Vec::new();
-    let mut iterations = 0usize;
-    let mut budget_exhausted = false;
-
-    for source in 0..n {
-        if iterations >= config.search_budget {
-            budget_exhausted = true;
-            break;
-        }
-
-        let mut dist = vec![f64::INFINITY; n];
-        let mut pred_node: Vec<Option<usize>> = vec![None; n];
-        let mut pred_edge: Vec<Option<usize>> = vec![None; n];
-        dist[source] = 0.0;
-
-        for _ in 0..n.saturating_sub(1) {
-            let mut updated = false;
-            for &(e_idx, u, v) in &edge_idx {
-                let w = graph.edges[e_idx].weight;
-                if dist[u].is_finite() && dist[u] + w < dist[v] {
-                    dist[v] = dist[u] + w;
-                    pred_node[v] = Some(u);
-                    pred_edge[v] = Some(e_idx);
-                    updated = true;
-                }
-            }
-            if !updated {
-                break;
-            }
-        }
-
-        let mut touched = Vec::new();
-        for &(e_idx, u, v) in &edge_idx {
-            let w = graph.edges[e_idx].weight;
-            if dist[u].is_finite() && dist[u] + w < dist[v] {
-                touched.push(v);
-            }
-        }
-
-        for &t in &touched {
-            iterations += 1;
-            if iterations > config.search_budget {
-                budget_exhausted = true;
-                break;
-            }
-            if let Some(c) = extract_cycle(&graph.tokens, &pred_node, &pred_edge, t, config.max_hops, graph) {
-                raw_cycles.push(c);
-            }
-        }
-        if budget_exhausted {
-            break;
-        }
-    }
-
-    if raw_cycles.is_empty() && !budget_exhausted && iterations < config.search_budget {
-        raw_cycles = enumerate_negative_cycles_dfs(graph, config, config.search_budget.saturating_sub(iterations), &mut iterations);
-    }
-
-    report.raw_cycle_count = raw_cycles.len();
-    report.search_iterations = iterations;
-    report.budget_exhausted = budget_exhausted;
-
-    let deduped = dedup_cycles(raw_cycles);
-    report.dedup_cycle_count = deduped.len();
-
-    let selected = select_topk_diverse(deduped, config.max_candidates, config.overlap_threshold);
-    report.topk_cycle_count = selected.len();
-
-    (selected, report)
-}
-
-/// Enumerate negative-weight cycles that pass through `source`, via budgeted DFS
-/// anchored at `source`.
-///
-/// Unlike [`discover_candidates`] — which runs per-source Bellman-Ford and tends
-/// to collapse onto the single globally-dominant negative cycle (and is unaware
-/// of any particular token) — every cycle returned here starts and ends at
-/// `source`. A profit-token-anchored caller (the loop solver) can therefore size
-/// all of them. Results are deduped (rotation-invariant) and diversified via
-/// top-k, bounded by `config.search_budget` / `max_hops` / `max_candidates`.
+/// Enumerate negative-weight cycles that pass through `source` via budgeted DFS
+/// anchored at `source`: every cycle returned starts and ends at `source`, so a
+/// profit-token-anchored caller (the loop solver) can size all of them. Results
+/// are deduped (rotation-invariant), sorted by profitability, and capped at
+/// `config.max_candidates`, bounded by `config.search_budget` / `max_hops`.
 pub fn discover_candidates_from(
     graph: &PoolGraph,
     config: &TopologyConfig,
@@ -325,42 +215,6 @@ pub fn discover_candidates_from(
     });
     deduped.truncate(config.max_candidates);
     deduped
-}
-
-fn enumerate_negative_cycles_dfs(
-    graph: &PoolGraph,
-    config: &TopologyConfig,
-    mut remaining_budget: usize,
-    iterations: &mut usize,
-) -> Vec<CandidateCycle> {
-    let mut by_from: HashMap<Address, Vec<usize>> = HashMap::new();
-    for (i, e) in graph.edges.iter().enumerate() {
-        by_from.entry(e.from).or_default().push(i);
-    }
-
-    let mut out = Vec::new();
-    for &start in &graph.tokens {
-        let mut visited = HashSet::new();
-        visited.insert(start);
-        let mut path_edges: Vec<usize> = Vec::new();
-        dfs_cycles(
-            graph,
-            &by_from,
-            start,
-            start,
-            &mut visited,
-            &mut path_edges,
-            0.0,
-            config.max_hops,
-            &mut remaining_budget,
-            iterations,
-            &mut out,
-        );
-        if remaining_budget == 0 {
-            break;
-        }
-    }
-    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -439,76 +293,6 @@ fn dfs_cycles(
     }
 }
 
-fn extract_cycle(
-    tokens: &[Address],
-    pred_node: &[Option<usize>],
-    pred_edge: &[Option<usize>],
-    mut x: usize,
-    max_hops: usize,
-    graph: &PoolGraph,
-) -> Option<CandidateCycle> {
-    for _ in 0..tokens.len() {
-        x = pred_node.get(x).and_then(|v| *v)?;
-    }
-
-    let start = x;
-    let mut nodes_rev = Vec::new();
-    let mut edges_rev = Vec::new();
-    let mut cur = start;
-
-    loop {
-        let pe = pred_edge.get(cur).and_then(|v| *v)?;
-        let pn = pred_node.get(cur).and_then(|v| *v)?;
-        edges_rev.push(pe);
-        nodes_rev.push(cur);
-        cur = pn;
-
-        if cur == start || edges_rev.len() > tokens.len() {
-            break;
-        }
-    }
-
-    if cur != start || edges_rev.is_empty() {
-        return None;
-    }
-
-    edges_rev.reverse();
-    nodes_rev.reverse();
-
-    if edges_rev.len() > max_hops {
-        return None;
-    }
-
-    let mut token_path = Vec::with_capacity(edges_rev.len() + 1);
-    let mut pool_path = Vec::with_capacity(edges_rev.len());
-    let mut total_weight = 0.0;
-
-    let first_from = graph.edges[edges_rev[0]].from;
-    token_path.push(first_from);
-
-    for &ei in &edges_rev {
-        let e = &graph.edges[ei];
-        pool_path.push(e.pool_id);
-        token_path.push(e.to);
-        total_weight += e.weight;
-    }
-
-    if token_path.first() != token_path.last() {
-        return None;
-    }
-    if total_weight >= 0.0 {
-        return None;
-    }
-
-    Some(CandidateCycle {
-        token_path,
-        pool_path,
-        total_weight,
-        estimated_multiplier: (-total_weight).exp(),
-        hop_count: edges_rev.len(),
-    })
-}
-
 fn dedup_cycles(cycles: Vec<CandidateCycle>) -> Vec<CandidateCycle> {
     let mut best_by_key: HashMap<Vec<Address>, CandidateCycle> = HashMap::new();
     for c in cycles {
@@ -537,40 +321,6 @@ fn canonical_pool_cycle(pool_path: &[Address]) -> Vec<Address> {
         }
     }
     best
-}
-
-fn select_topk_diverse(mut cycles: Vec<CandidateCycle>, k: usize, overlap_threshold: f64) -> Vec<CandidateCycle> {
-    cycles.sort_by(|a, b| a.total_weight.partial_cmp(&b.total_weight).unwrap_or(std::cmp::Ordering::Equal));
-    let mut selected: Vec<CandidateCycle> = Vec::new();
-    for c in cycles {
-        if selected.len() >= k {
-            break;
-        }
-        let mut keep = true;
-        for s in &selected {
-            if pool_overlap_ratio(&c.pool_path, &s.pool_path) >= overlap_threshold {
-                keep = false;
-                break;
-            }
-        }
-        if keep {
-            selected.push(c);
-        }
-    }
-    selected
-}
-
-fn pool_overlap_ratio(a: &[Address], b: &[Address]) -> f64 {
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    let sa: HashSet<Address> = a.iter().copied().collect();
-    let sb: HashSet<Address> = b.iter().copied().collect();
-    let inter = sa.intersection(&sb).count() as f64;
-    // Intentionally divide by min(|A|,|B|) to suppress near-subset cycles.
-    // If almost all of the shorter cycle overlaps, we consider it non-diverse.
-    let denom = sa.len().min(sb.len()) as f64;
-    if denom == 0.0 { 0.0 } else { inter / denom }
 }
 
 #[cfg(test)]
@@ -615,7 +365,7 @@ mod tests {
         ];
         let cfg = TopologyConfig::unfiltered();
         let graph = build_graph(&pools, &cfg);
-        let (cycles, _report) = discover_candidates(&graph, &cfg);
+        let cycles = discover_candidates_from(&graph, &cfg, Address::repeat_byte(1));
         assert!(!cycles.is_empty(), "expected at least one negative cycle");
         assert!(cycles.iter().all(|c| c.total_weight < 0.0));
     }
