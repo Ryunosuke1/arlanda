@@ -23,8 +23,6 @@ pub struct ChainConfig {
     /// Subgraph ID for Velodrome V2 Solidly stable/volatile pools.
     /// Uses the Messari-standardized schema (`liquidityPools` + `_stable`).
     pub velodrome_v2_subgraph_id: Option<&'static str>,
-    /// Chainlink Feed Registry address (primarily Ethereum)
-    pub chainlink_feed_registry: Option<Address>,
     /// Default RPC endpoints for this chain
     pub default_rpc_endpoints: &'static [&'static str],
 }
@@ -41,7 +39,6 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
     uniswap_v4_subgraph_id: Some("DiYPVdygkfjDWhbxGSqAQxwBKmfKnkWQojqeM2rkLb3G"),
     velodrome_subgraph_id: None,
     velodrome_v2_subgraph_id: None,
-    chainlink_feed_registry: Some(address!("47Fb2585D2C56Fe188D0E6ec628a38b74fCeeeDf")),
     default_rpc_endpoints: &[
         "https://eth-mainnet.g.alchemy.com/v2/scuUU20T7Pi3WXSfgvkrZp1DpdoY1dW5",
         "https://lb.drpc.live/ethereum/Ag6ugRad9kCbiihkxUOZOMd99pjKwlwR765ZIlZWwHzR",
@@ -61,7 +58,6 @@ pub const ARBITRUM_CONFIG: ChainConfig = ChainConfig {
     uniswap_v4_subgraph_id: None,
     velodrome_subgraph_id: None,
     velodrome_v2_subgraph_id: None,
-    chainlink_feed_registry: Some(address!("47Fb2585D2C56Fe188D0E6ec628a38b74fCeeeDf")), // Arbitrum has a registry
     default_rpc_endpoints: &[
         "https://arb-mainnet.g.alchemy.com/v2/scuUU20T7Pi3WXSfgvkrZp1DpdoY1dW5",
         "https://arbitrum.drpc.live/arbitrum/Ag6ugRad9kCbiihkxUOZOMd99pjKwlwR765ZIlZWwHzR",
@@ -80,7 +76,6 @@ pub const OPTIMISM_CONFIG: ChainConfig = ChainConfig {
     uniswap_v4_subgraph_id: Some("6RBtsmGUYfeLeZsYyxyKSUiaA6WpuC69shMEQ1Cfuj9u"),
     velodrome_subgraph_id: Some("BsBDqDf6rJJyxKACZrCHAa8Gaf384cmL2hxfLaDuB8XM"),
     velodrome_v2_subgraph_id: Some("A4Y1A82YhSLTn998BVVELC8eWzhi992k4ZitByvssxqA"),
-    chainlink_feed_registry: None,
     default_rpc_endpoints: &[
         "https://opt-mainnet.g.alchemy.com/v2/scuUU20T7Pi3WXSfgvkrZp1DpdoY1dW5",
         "https://optimism.drpc.live/optimism/Ag6ugRad9kCbiihkxUOZOMd99pjKwlwR765ZIlZWwHzR",
@@ -100,7 +95,6 @@ pub const BASE_CONFIG: ChainConfig = ChainConfig {
     uniswap_v4_subgraph_id: None,
     velodrome_subgraph_id: None,
     velodrome_v2_subgraph_id: None,
-    chainlink_feed_registry: None,
     default_rpc_endpoints: &[
         "https://base-mainnet.g.alchemy.com/v2/scuUU20T7Pi3WXSfgvkrZp1DpdoY1dW5",
         "https://base.drpc.live/base/Ag6ugRad9kCbiihkxUOZOMd99pjKwlwR765ZIlZWwHzR",
@@ -119,7 +113,6 @@ pub const POLYGON_CONFIG: ChainConfig = ChainConfig {
     uniswap_v4_subgraph_id: None,
     velodrome_subgraph_id: None,
     velodrome_v2_subgraph_id: None,
-    chainlink_feed_registry: None,
     default_rpc_endpoints: &[
         "https://polygon-mainnet.g.alchemy.com/v2/scuUU20T7Pi3WXSfgvkrZp1DpdoY1dW5",
         "https://polygon.drpc.live/polygon/Ag6ugRad9kCbiihkxUOZOMd99pjKwlwR765ZIlZWwHzR",
@@ -138,7 +131,6 @@ pub const SEPOLIA_CONFIG: ChainConfig = ChainConfig {
     uniswap_v4_subgraph_id: Some("7KUyzQckjY261mNAtcBp6yof6Vfxhsge7M4K3CDFopdQ"),
     velodrome_subgraph_id: None,
     velodrome_v2_subgraph_id: None,
-    chainlink_feed_registry: None,
     default_rpc_endpoints: &[
         "https://ethereum-sepolia-rpc.publicnode.com",
         "https://sepolia.drpc.org",
