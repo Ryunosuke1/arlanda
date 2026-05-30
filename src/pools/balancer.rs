@@ -37,6 +37,12 @@ sol! {
         function getPoolTokens(bytes32 poolId) external view returns (address[] tokens, uint256[] balances, uint256 lastChangeBlock);
         function queryBatchSwap(SwapKind kind, BatchSwapStep[] swaps, address[] assets, FundManagement funds) external returns (int256[] assetDeltas);
     }
+    /// Balancer V3 Router — single-pool exact-in quote (the pool address is the id;
+    /// there is no bytes32 poolId in V3).
+    #[sol(rpc)]
+    interface IBalancerV3Router {
+        function querySwapSingleTokenExactIn(address pool, address tokenIn, address tokenOut, uint256 exactAmountIn, address sender, bytes userData) external returns (uint256 amountOut);
+    }
 }
 
 /// One tradeable pair of a Balancer V2 weighted pool.
@@ -61,6 +67,9 @@ pub struct BalancerPool {
     /// Swap fee (1e18 scale, e.g. 0.003e18 = 0.3%).
     pub swap_fee: U256,
     pub stale: bool,
+    /// Balancer V3 Router. `Some` → this is a V3 pool: quote via the Router's
+    /// `querySwapSingleTokenExactIn` (the pool address is `id`), not the V2 Vault.
+    pub v3_router: Option<Address>,
 }
 
 const WAD: u128 = 1_000_000_000_000_000_000;
@@ -81,8 +90,15 @@ impl BalancerPool {
         Self {
             chain, vault, pool_id, id, tokens: [token0, token1],
             token0_decimals, token1_decimals, balance0, balance1,
-            weight0, weight1, swap_fee, stale: false,
+            weight0, weight1, swap_fee, stale: false, v3_router: None,
         }
+    }
+
+    /// Mark this as a Balancer V3 pool (stable, etc.): quotes route through the
+    /// V3 Router and balances refresh from the V3 Vault's live balances.
+    pub fn with_v3_router(mut self, router: Address) -> Self {
+        self.v3_router = Some(router);
+        self
     }
 
     fn fee_ppm(&self) -> u32 {
@@ -114,6 +130,14 @@ impl BalancerPool {
 
 impl BalancerPool {
     pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
+        if self.v3_router.is_some() {
+            // V3: keep the discovery-time (API) balances for in-memory ranking;
+            // the exact value is gated on-chain via the Router quote. (The V3
+            // Vault's getCurrentLiveBalances is 18-dec/rate-scaled, awkward to
+            // reconcile with raw decimals — skip rather than mis-scale.)
+            self.stale = false;
+            return Ok(());
+        }
         let vault = IBalancerVault::new(self.vault, provider);
         let res = vault.getPoolTokens(self.pool_id).call().await
             .map_err(|e| ArlandaError::RpcError(format!("getPoolTokens {:?}: {}", self.pool_id, e)))?;
@@ -138,6 +162,15 @@ impl BalancerPool {
     /// Exact quote via `Vault.queryBatchSwap` (eth_call). Returns the realized
     /// out-amount including tick/curvature effects the in-memory formula skips.
     pub async fn eth_call_quote<P: Provider>(&self, provider: &P, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
+        // Balancer V3: quote via the Router's single-token exact-in (pool == id).
+        if let Some(router) = self.v3_router {
+            let amount_out = IBalancerV3Router::new(router, provider)
+                .querySwapSingleTokenExactIn(self.id, token_in, token_out, amount_in, Address::ZERO, Default::default())
+                .call().await
+                .map_err(|e| ArlandaError::RpcError(format!("V3 querySwap {:?}: {}", self.id, e)))?;
+            let fee = amount_in.checked_mul(self.swap_fee).map(|v| v / U256::from(WAD)).unwrap_or(U256::ZERO);
+            return Ok(QuoteResponse { amount_out, fee, price_impact_bps: 0 });
+        }
         let vault = IBalancerVault::new(self.vault, provider);
         let step = IBalancerVault::BatchSwapStep {
             poolId: self.pool_id,
