@@ -432,6 +432,11 @@ pub const SUSHISWAP_V3_ROUTER: Address = address!("2214A42d8e2A1d20635c2cb066442
 /// quotes use `Vault.queryBatchSwap` via eth_call, and live balances via
 /// `Vault.getPoolTokens`.
 pub const BALANCER_V2_VAULT: Address = address!("BA12222222228d8Ba445958a75a0704d566BF2C8");
+/// Balancer V3 Vault (live balances) + Router (single-token exact-in quote). V3
+/// STABLE pools (where Balancer's stable liquidity migrated) use the pool address
+/// as the id and quote via the Router, not the V2 Vault.
+pub const BALANCER_V3_VAULT: Address = address!("bA1333333333a1BA1108E8412f11850A5C319bA9");
+pub const BALANCER_V3_ROUTER: Address = address!("AE563E3f8219521950555F5962419C8919758Ea2");
 
 /// Curve StableSwap-NG factory (Ethereum) — `pool_count`/`pool_list`/`get_coins`
 /// enumeration. NG pools reuse `CurvePool` (same `get_dy(int128,int128,uint256)`).

@@ -162,8 +162,65 @@ impl PoolDiscovery for BalancerDiscovery {
             if len < page { break; }
             skip += page;
         }
+        let v2_pairs = pools.len();
 
-        tracing::info!("balancer: {} weighted pool-pairs from Balancer API ({:?})", pools.len(), chain);
+        // Balancer V3 STABLE pools — Balancer's stable liquidity migrated to V3.
+        // V3 has no bytes32 poolId (the pool address is the id) and quotes through
+        // the V3 Router, not the V2 Vault. Stable pools have null weights, so we
+        // assign 0.5/0.5 for the in-memory constant-product proxy; the Router
+        // quote is the exact gate, and balances stay at the API snapshot.
+        let v3_query = format!(r#"{{
+            poolGetPools(first: 200, where: {{ chainIn: [{gql_chain}], protocolVersionIn: [3], poolTypeIn: [STABLE], minTvl: {min_tvl} }}, orderBy: totalLiquidity, orderDirection: desc) {{
+                id address dynamicData {{ swapFee }} poolTokens {{ address decimals weight balance }}
+            }}
+        }}"#, gql_chain = gql_chain, min_tvl = MIN_TVL_USD);
+        match fetch_api(&client, &self.api_url, v3_query).await {
+            Ok(data) => {
+                let half = U256::from(500_000_000_000_000_000u128); // 0.5e18
+                for p in data.pools {
+                    let Ok(addr) = p.address.parse::<Address>() else { continue };
+                    let swap_fee = frac_to_wad(&p.dynamic_data.swap_fee);
+                    let toks: Vec<(Address, u8, U256)> = p.pool_tokens.iter().filter_map(|t| {
+                        let a = t.address.parse::<Address>().ok()?;
+                        Some((a, t.decimals, human_to_raw(&t.balance, t.decimals)))
+                    }).collect();
+                    for i in 0..toks.len() {
+                        for j in (i + 1)..toks.len() {
+                            let (ti, di, bi) = toks[i];
+                            let (tj, dj, bj) = toks[j];
+                            pools.push(AnyPool::Balancer(
+                                BalancerPool::new(chain, crate::constants::BALANCER_V3_VAULT, B256::ZERO, addr, ti, tj, di, dj, bi, bj, half, half, swap_fee)
+                                    .with_v3_router(crate::constants::BALANCER_V3_ROUTER),
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(e) => tracing::warn!("balancer: V3 STABLE fetch failed ({}) — V2 weighted only", e),
+        }
+
+        tracing::info!("balancer: {} V2-weighted + {} V3-stable pool-pairs ({:?})", v2_pairs, pools.len() - v2_pairs, chain);
         Ok(pools)
     }
+}
+
+/// One retrying Balancer API request (transient transport/decode errors).
+async fn fetch_api(client: &reqwest::Client, url: &str, query: String) -> Result<ApiData, ArlandaError> {
+    let mut body: Option<ApiResponse> = None;
+    let mut last = String::new();
+    for attempt in 0u64..4 {
+        match client.post(url).json(&GraphQLQuery { query: query.clone() }).send().await {
+            Ok(resp) => match resp.json::<ApiResponse>().await {
+                Ok(b) => { body = Some(b); break; }
+                Err(e) => last = format!("decode: {}", e),
+            },
+            Err(e) => last = format!("send: {}", e),
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200 * (attempt + 1))).await;
+    }
+    let body = body.ok_or_else(|| ArlandaError::RpcError(format!("Balancer API failed: {}", last)))?;
+    if !body.errors.is_empty() {
+        return Err(ArlandaError::RpcError(format!("Balancer API errors: {:?}", body.errors)));
+    }
+    body.data.ok_or_else(|| ArlandaError::RpcError("Balancer API: no data".into()))
 }
