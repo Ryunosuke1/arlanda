@@ -28,7 +28,7 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Ethereum,
     weth: address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"),
     usdc: address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"),
-    usds: Some(address!("dc035d45d973E3EC169d22766439399F43e44331")),
+    usds: Some(address!("dC035D45d973E3EC169d2276DDab16f1e407384F")),
     susds: Some(address!("a3931d71877C0E7a3148CB7Eb4463524FEc27fbD")),
     default_rpc_endpoints: &[
         "https://eth-mainnet.g.alchemy.com/v2/scuUU20T7Pi3WXSfgvkrZp1DpdoY1dW5",
@@ -458,6 +458,10 @@ pub const FRAXSWAP_V2_ROUTER:  Address = address!("C14d550632db8592D1243Edc8B95b
 pub const DAI_ADDRESS: Address = address!("6B175474E89094C44Da98b954EedeAC495271d0F");
 /// Spark sDAI (Savings DAI) — ERC-4626 vault over DAI; rate via `convertToAssets`.
 pub const SDAI_ADDRESS: Address = address!("83F20F44975D03b1b09e64809B757c47f942BEeA");
+/// Maker/Sky LitePSM (USDC) — 1:1 DAI↔USDC via sellGem/buyGem (fees 0).
+pub const LITEPSM_USDC: Address = address!("f6e72Db5454dd049d0788e411b06CfAF16853042");
+/// Sky DaiUsds 1:1 converter (daiToUsds / usdsToDai).
+pub const DAIUSDS_CONVERTER: Address = address!("3225737a9Bbb6473CB4a45b7244ACa2BeFdB276A");
 
 // --- Tier-1 mint/redeem venues (Ethereum) — SkyPool synthetic legs ---
 // All on-chain-verified. token0 = vault/wrapper, token1 = underlying. ERC-4626

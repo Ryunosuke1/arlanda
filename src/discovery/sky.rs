@@ -49,10 +49,8 @@ impl PoolDiscovery for SkyDiscovery {
         let mut pools: Vec<AnyPool> = Vec::new();
         let (usdc_dec, usds_dec, susds_dec) = (6u8, 18u8, 18u8); // Default decimals
 
-        // 1. USDS/USDC 1:1 pair (fixed rate)
-        if let (Some(usds), Some(usdc)) = (self.usds_address, self.usdc_address) {
-            pools.push(AnyPool::Sky(SkyPool::usds_usdc_pair(chain, usds, usdc, usds_dec, usdc_dec)));
-        }
+        // 1. (USDS↔USDC is routed via USDS↔DAI [DaiUsds] + DAI↔USDC [litePSM],
+        //     both executable 1:1 legs below — no direct edge needed.)
 
         // 2. sUSDS/USDS variable rate pair
         if let (Some(susds), Some(usds)) = (self.susds_address, self.usds_address) {
