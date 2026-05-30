@@ -216,10 +216,22 @@ fn encode_balancer_swap_call(
 
 fn swap_v3_deadline_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 10; Address::new(b) }
 fn swap_curve_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 7; Address::new(b) }
+fn swap_curve_crypto_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 14; Address::new(b) }
 fn swap_erc4626_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 8; Address::new(b) }
 fn swap_wrap_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 9; Address::new(b) }
 fn swap_litepsm_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 11; Address::new(b) }
 fn swap_daiusds_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 12; Address::new(b) }
+fn swap_balancer_v3_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 13; Address::new(b) }
+
+/// Encode a Balancer V3 swap leg (Router-based, Permit2-funded). `amount_in =
+/// None` → dynamic. Returns None if the pool carries no (router, pool).
+fn encode_balancer_v3_call(rp: Option<(Address, Address)>, token_in: Address, token_out: Address, amount_in: Option<U256>, block_deadline: u64) -> Option<IArbitrageRouter::Call3> {
+    let (router, pool) = rp?;
+    let data: Vec<u8> = (
+        router, pool, token_in, token_out, amount_in.unwrap_or(U256::ZERO), U256::from(block_deadline),
+    ).abi_encode_params();
+    Some(IArbitrageRouter::Call3 { target: swap_balancer_v3_sentinel(), data: data.into() })
+}
 
 /// How a Sky-family synthetic leg is executed (all Sky pools share id 0x0, so the
 /// encoder resolves the leg by token pair, not pool id).
@@ -247,15 +259,17 @@ fn encode_daiusds_call(converter: Address, dai: Address, usds: Address, token_in
     IArbitrageRouter::Call3 { target: swap_daiusds_sentinel(), data: data.into() }
 }
 
-/// Encode a Curve 2-coin exchange leg. `coin0` is the pool's `coins[0]` (to
-/// derive the int128 i/j). `amount_in = None` → dynamic (balanceOf).
-fn encode_curve_swap_call(pool: Address, coin0: Address, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
-    // i/j are 0 or 1 (2-coin pools); uint256(0|1) is byte-identical to int128(0|1)
-    // in the ABI slot, so we encode them as U256 (the contract decodes int128).
-    let (i, j): (u64, u64) = if token_in == coin0 { (0, 1) } else { (1, 0) };
+/// Encode a Curve exchange leg. `tok0`/`idx` give the pool's token0 address and
+/// the pair's real coin indices [idx0, idx1] (Tricrypto pairs aren't [0,1]).
+/// `is_crypto` selects the uint256-index exchange. `amount_in = None` → dynamic.
+fn encode_curve_swap_call(pool: Address, tok0: Address, idx: [u8; 2], is_crypto: bool, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
+    // uint256(0..2) is byte-identical to int128(0..2) in the ABI slot, so the
+    // same data serves both the int128 (stable) and uint256 (crypto) exchange.
+    let (i, j): (u64, u64) = if token_in == tok0 { (idx[0] as u64, idx[1] as u64) } else { (idx[1] as u64, idx[0] as u64) };
     let amount = amount_in.unwrap_or(U256::ZERO);
     let data: Vec<u8> = (pool, token_in, U256::from(i), U256::from(j), amount).abi_encode_params();
-    IArbitrageRouter::Call3 { target: swap_curve_sentinel(), data: data.into() }
+    let target = if is_crypto { swap_curve_crypto_sentinel() } else { swap_curve_sentinel() };
+    IArbitrageRouter::Call3 { target, data: data.into() }
 }
 
 /// Encode an ERC-4626 deposit/redeem leg (direction inferred by the contract
@@ -341,8 +355,10 @@ fn build_v4_keys(pools: &[arlanda::pool::AnyPool]) -> HashMap<Address, V4Key> {
 struct PoolExec {
     router: Option<Address>,
     balancer: Option<(Address, alloy::primitives::B256)>,
-    /// Curve pool's `coins[0]` — to derive the int128 i/j for `exchange`.
-    curve_coin0: Option<Address>,
+    /// Balancer V3 (router, pool address) — quotes/swaps via the V3 Router.
+    balancer_v3: Option<(Address, Address)>,
+    /// Curve exchange info: (token0 addr, [coin idx0, idx1], is_crypto).
+    curve: Option<(Address, [u8; 2], bool)>,
 }
 
 /// Build a `pool_id → PoolExec` lookup from the route's pool snapshots.
@@ -353,8 +369,15 @@ fn build_pool_exec(pools: &[arlanda::pool::AnyPool]) -> HashMap<Address, PoolExe
         match p {
             AnyPool::UniswapV2(u) => { m.insert(u.id, PoolExec { router: u.router, ..Default::default() }); }
             AnyPool::UniswapV3(u) => { m.insert(u.id, PoolExec { router: u.router, ..Default::default() }); }
-            AnyPool::Balancer(b) => { m.insert(b.id, PoolExec { balancer: Some((b.vault, b.pool_id)), ..Default::default() }); }
-            AnyPool::Curve(c) => { m.insert(c.id, PoolExec { curve_coin0: Some(c.tokens[0]), ..Default::default() }); }
+            AnyPool::Balancer(b) => {
+                let pe = if let Some(router) = b.v3_router {
+                    PoolExec { balancer_v3: Some((router, b.id)), ..Default::default() }
+                } else {
+                    PoolExec { balancer: Some((b.vault, b.pool_id)), ..Default::default() }
+                };
+                m.insert(b.id, pe);
+            }
+            AnyPool::Curve(c) => { m.insert(c.id, PoolExec { curve: Some((c.tokens[0], c.coin_index, c.is_crypto)), ..Default::default() }); }
             _ => {}
         }
     }
@@ -593,17 +616,24 @@ fn encode_cycle_calldata(
                 // Fixed amount when the cycle has a V4 leg (preserve the V4 settle
                 // reserve, like the V2/V3 arms); dynamic balanceOf otherwise.
                 let amt = if has_v4 { Some(leg.amount_in) } else { None };
-                match encode_balancer_swap_call(exec.balancer, leg.token_in, leg.token_out, amt, block_deadline) {
-                    Some(call) => calls.push(call),
-                    None => eprintln!("WARN: Balancer pool {:?} missing vault/poolId — skipping leg", leg.pool_id),
+                if exec.balancer_v3.is_some() {
+                    match encode_balancer_v3_call(exec.balancer_v3, leg.token_in, leg.token_out, amt, block_deadline) {
+                        Some(call) => calls.push(call),
+                        None => eprintln!("WARN: Balancer V3 pool {:?} missing router/pool — skipping leg", leg.pool_id),
+                    }
+                } else {
+                    match encode_balancer_swap_call(exec.balancer, leg.token_in, leg.token_out, amt, block_deadline) {
+                        Some(call) => calls.push(call),
+                        None => eprintln!("WARN: Balancer pool {:?} missing vault/poolId — skipping leg", leg.pool_id),
+                    }
                 }
             }
 
             DexType::Curve => {
                 let amt = if has_v4 { Some(leg.amount_in) } else { None };
-                match exec.curve_coin0 {
-                    Some(coin0) => calls.push(encode_curve_swap_call(leg.pool_id, coin0, leg.token_in, amt)),
-                    None => eprintln!("WARN: Curve pool {:?} missing coin0 — skipping leg", leg.pool_id),
+                match exec.curve {
+                    Some((tok0, idx, crypto)) => calls.push(encode_curve_swap_call(leg.pool_id, tok0, idx, crypto, leg.token_in, amt)),
+                    None => eprintln!("WARN: Curve pool {:?} missing exec info — skipping leg", leg.pool_id),
                 }
             }
 
@@ -1028,15 +1058,19 @@ fn encode_merged_cycles(
                     });
                 }
                 DexType::Balancer => {
-                    if let Some(call) = encode_balancer_swap_call(exec.balancer, leg.token_in, leg.token_out, Some(leg.amount_in), block_deadline) {
-                        calls.push(call);
+                    let call = if exec.balancer_v3.is_some() {
+                        encode_balancer_v3_call(exec.balancer_v3, leg.token_in, leg.token_out, Some(leg.amount_in), block_deadline)
                     } else {
-                        tracing::debug!("encode_merged_cycles: Balancer pool {:?} missing vault/poolId", leg.pool_id);
+                        encode_balancer_swap_call(exec.balancer, leg.token_in, leg.token_out, Some(leg.amount_in), block_deadline)
+                    };
+                    match call {
+                        Some(c) => calls.push(c),
+                        None => tracing::debug!("encode_merged_cycles: Balancer pool {:?} missing exec info", leg.pool_id),
                     }
                 }
                 DexType::Curve => {
-                    if let Some(coin0) = exec.curve_coin0 {
-                        calls.push(encode_curve_swap_call(leg.pool_id, coin0, leg.token_in, Some(leg.amount_in)));
+                    if let Some((tok0, idx, crypto)) = exec.curve {
+                        calls.push(encode_curve_swap_call(leg.pool_id, tok0, idx, crypto, leg.token_in, Some(leg.amount_in)));
                     }
                 }
                 DexType::Sky => match sky_exec_lookup(leg.token_in, leg.token_out) {
@@ -2519,14 +2553,15 @@ mod tests {
         let coin0: Address = "0x1111111111111111111111111111111111111111".parse().unwrap();
         let coin1: Address = "0x2222222222222222222222222222222222222222".parse().unwrap();
 
-        // Curve: token_in == coin0 -> i=0, j=1.
-        let c = encode_curve_swap_call(pool, coin0, coin0, Some(U256::from(7u64)));
+        // Stable Curve: idx [0,1], token_in == tok0 -> i=0, j=1.
+        let c = encode_curve_swap_call(pool, coin0, [0, 1], false, coin0, Some(U256::from(7u64)));
         assert_eq!(c.target, swap_curve_sentinel());
         let exp_c: Vec<u8> = (pool, coin0, U256::ZERO, U256::from(1u64), U256::from(7u64)).abi_encode_params();
         assert_eq!(c.data.as_ref(), exp_c.as_slice());
-        // token_in == coin1 -> i=1, j=0.
-        let c2 = encode_curve_swap_call(pool, coin0, coin1, None);
-        let exp_c2: Vec<u8> = (pool, coin1, U256::from(1u64), U256::ZERO, U256::ZERO).abi_encode_params();
+        // Crypto Tricrypto pair idx [2,0], token_in == coin1(=tok0) -> i=2, j=0.
+        let c2 = encode_curve_swap_call(pool, coin1, [2, 0], true, coin1, None);
+        assert_eq!(c2.target, swap_curve_crypto_sentinel());
+        let exp_c2: Vec<u8> = (pool, coin1, U256::from(2u64), U256::ZERO, U256::ZERO).abi_encode_params();
         assert_eq!(c2.data.as_ref(), exp_c2.as_slice());
 
         // ERC-4626: (vault, asset, tokenIn, amount).

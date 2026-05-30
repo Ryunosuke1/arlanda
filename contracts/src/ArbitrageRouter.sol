@@ -66,6 +66,11 @@ interface ICurveExchange {
     function exchange(int128 i, int128 j, uint256 dx, uint256 min_dy) external returns (uint256);
 }
 
+/// Curve CryptoSwap/Tricrypto exchange — uint256 coin indices.
+interface ICurveCryptoExchange {
+    function exchange(uint256 i, uint256 j, uint256 dx, uint256 min_dy) external returns (uint256);
+}
+
 /// ERC-4626 tokenized vault (savings tokens: sfrxETH, scrvUSD, sUSDe, …).
 interface IERC4626Vault {
     function deposit(uint256 assets, address receiver) external returns (uint256 shares);
@@ -106,6 +111,25 @@ interface ILitePsm {
 interface IDaiUsds {
     function daiToUsds(address usr, uint256 wad) external;
     function usdsToDai(address usr, uint256 wad) external;
+}
+
+/// Balancer V3 Router single-token exact-in swap (pulls token-in via Permit2).
+interface IBalancerV3Router {
+    function swapSingleTokenExactIn(
+        address pool,
+        address tokenIn,
+        address tokenOut,
+        uint256 exactAmountIn,
+        uint256 minAmountOut,
+        uint256 deadline,
+        bool wethIsEth,
+        bytes calldata userData
+    ) external payable returns (uint256 amountOut);
+}
+
+/// Permit2 allowance approval (token -> spender).
+interface IPermit2 {
+    function approve(address token, address spender, uint160 amount, uint48 expiration) external;
 }
 
 /// @title  ArbitrageRouter
@@ -163,6 +187,9 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
     /// Sentinel: Curve StableSwap exchange. `data` =
     /// (pool, tokenIn, int128 i, int128 j, amountIn) — amountIn == 0 → dynamic.
     address constant SWAP_CURVE = address(0x0000000000000000000000000000000000000007);
+    /// Sentinel: Curve CryptoSwap/Tricrypto exchange (uint256 indices). Same data
+    /// layout as SWAP_CURVE (i/j are 0..2, byte-identical to int128).
+    address constant SWAP_CURVE_CRYPTO = address(uint160(14));
     /// Sentinel: ERC-4626 deposit/redeem. `data` = (vault, asset, tokenIn, amountIn).
     /// tokenIn == asset → deposit (asset→shares); tokenIn == vault → redeem.
     address constant SWAP_ERC4626 = address(0x0000000000000000000000000000000000000008);
@@ -179,6 +206,11 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
     /// Sentinel: Sky DaiUsds 1:1 converter. `data` =
     /// (converter, dai, usds, tokenIn, amountIn). tokenIn == dai → daiToUsds; else usdsToDai.
     address constant SWAP_DAIUSDS = address(uint160(12));
+    /// Sentinel: Balancer V3 swap via the Router (Permit2-funded). `data` =
+    /// (router, pool, tokenIn, tokenOut, amountIn, deadline); amountIn == 0 → dynamic.
+    address constant SWAP_BALANCER_V3 = address(uint160(13));
+    /// Canonical Permit2 (Balancer V3 pulls token-in through it).
+    address constant PERMIT2 = 0x000000000022D473030F116dDEE9F6B43aC78BA3;
 
     // ABI-compatible struct for decoding — matches Call3 layout.
     struct Call3Data {
@@ -271,6 +303,8 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
                 _execBalancerSwap(calls[i].data);
             } else if (calls[i].target == SWAP_CURVE) {
                 _execCurveSwap(calls[i].data);
+            } else if (calls[i].target == SWAP_CURVE_CRYPTO) {
+                _execCurveCryptoSwap(calls[i].data);
             } else if (calls[i].target == SWAP_ERC4626) {
                 _execErc4626(calls[i].data);
             } else if (calls[i].target == SWAP_WRAP) {
@@ -281,6 +315,8 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
                 _execLitePsm(calls[i].data);
             } else if (calls[i].target == SWAP_DAIUSDS) {
                 _execDaiUsds(calls[i].data);
+            } else if (calls[i].target == SWAP_BALANCER_V3) {
+                _execBalancerV3Swap(calls[i].data);
             } else {
                 _execExternal(calls[i], i);
             }
@@ -506,6 +542,19 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
         ICurveExchange(pool).exchange(i, j, amountIn, 0);
     }
 
+    /// Curve CryptoSwap/Tricrypto exchange (uint256 indices). data:
+    /// (pool, tokenIn, uint256 i, uint256 j, amountIn). amountIn == 0 → dynamic.
+    function _execCurveCryptoSwap(bytes memory data) internal {
+        (address pool, address tokenIn, uint256 i, uint256 j, uint256 amountIn) =
+            abi.decode(data, (address, address, uint256, uint256, uint256));
+        if (amountIn == 0) {
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IERC20(tokenIn).forceApprove(pool, amountIn);
+        ICurveCryptoExchange(pool).exchange(i, j, amountIn, 0);
+    }
+
     /// ERC-4626 deposit (asset→shares) or redeem (shares→asset), keyed by tokenIn.
     /// data: (vault, asset, tokenIn, amountIn). amountIn == 0 → full balance.
     function _execErc4626(bytes memory data) internal {
@@ -601,6 +650,23 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
             IERC20(usds).forceApprove(converter, amountIn);
             IDaiUsds(converter).usdsToDai(address(this), amountIn);
         }
+    }
+
+    /// Balancer V3 swap via the Router (funded through Permit2). data:
+    /// (router, pool, tokenIn, tokenOut, amountIn, deadline). amountIn == 0 → dynamic.
+    function _execBalancerV3Swap(bytes memory data) internal {
+        (address router, address pool, address tokenIn, address tokenOut, uint256 amountIn, uint256 deadline) =
+            abi.decode(data, (address, address, address, address, uint256, uint256));
+        if (amountIn == 0) {
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        // V3 pulls token-in via Permit2: approve token->Permit2, then Permit2->router.
+        IERC20(tokenIn).forceApprove(PERMIT2, amountIn);
+        IPermit2(PERMIT2).approve(tokenIn, router, uint160(amountIn), uint48(deadline));
+        IBalancerV3Router(router).swapSingleTokenExactIn(
+            pool, tokenIn, tokenOut, amountIn, 0, deadline, false, ""
+        );
     }
 
     function _recordSettle(Currency currency, uint256 amount) internal {
