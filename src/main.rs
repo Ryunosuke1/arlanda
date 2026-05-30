@@ -218,6 +218,8 @@ fn swap_v3_deadline_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 10; A
 fn swap_curve_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 7; Address::new(b) }
 fn swap_erc4626_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 8; Address::new(b) }
 fn swap_wrap_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 9; Address::new(b) }
+fn swap_litepsm_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 11; Address::new(b) }
+fn swap_daiusds_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 12; Address::new(b) }
 
 /// How a Sky-family synthetic leg is executed (all Sky pools share id 0x0, so the
 /// encoder resolves the leg by token pair, not pool id).
@@ -227,8 +229,22 @@ enum SkyExec {
     Erc4626 { vault: Address, asset: Address },
     /// wstETH/weETH-style wrap (underlying→wrapper) / unwrap.
     Wrap { wrapper: Address, underlying: Address },
-    /// 1:1 PSM (USDS/USDC, DAI converters) — execution not wired yet.
+    /// Maker/Sky LitePSM 1:1 DAI↔gem (sellGem/buyGem).
+    LitePsm { psm: Address, dai: Address, gem: Address },
+    /// Sky DaiUsds 1:1 converter.
+    DaiUsds { converter: Address, dai: Address, usds: Address },
+    /// Unhandled 1:1 PSM — detection only.
     Psm,
+}
+
+fn encode_litepsm_call(psm: Address, dai: Address, gem: Address, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
+    let data: Vec<u8> = (psm, dai, gem, token_in, amount_in.unwrap_or(U256::ZERO)).abi_encode_params();
+    IArbitrageRouter::Call3 { target: swap_litepsm_sentinel(), data: data.into() }
+}
+
+fn encode_daiusds_call(converter: Address, dai: Address, usds: Address, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
+    let data: Vec<u8> = (converter, dai, usds, token_in, amount_in.unwrap_or(U256::ZERO)).abi_encode_params();
+    IArbitrageRouter::Call3 { target: swap_daiusds_sentinel(), data: data.into() }
 }
 
 /// Encode a Curve 2-coin exchange leg. `coin0` is the pool's `coins[0]` (to
@@ -372,15 +388,23 @@ fn build_sky_exec(pools: &[arlanda::pool::AnyPool]) -> HashMap<(Address, Address
     let mut m = HashMap::new();
     for p in pools {
         if let AnyPool::Sky(s) = p {
+            let pair = sky_pair_key(s.tokens[0], s.tokens[1]);
             let ex = if s.rate.is_none() {
-                SkyExec::Psm
+                // 1:1 PSM legs, mapped to their specific contract by token pair.
+                if pair == sky_pair_key(constants::DAI_ADDRESS, constants::USDC_ADDRESS) {
+                    SkyExec::LitePsm { psm: constants::LITEPSM_USDC, dai: constants::DAI_ADDRESS, gem: constants::USDC_ADDRESS }
+                } else if pair == sky_pair_key(constants::USDS_ADDRESS, constants::DAI_ADDRESS) {
+                    SkyExec::DaiUsds { converter: constants::DAIUSDS_CONVERTER, dai: constants::DAI_ADDRESS, usds: constants::USDS_ADDRESS }
+                } else {
+                    SkyExec::Psm
+                }
             } else {
                 match s.rate_kind {
                     RateKind::ConvertToAssets => SkyExec::Erc4626 { vault: s.tokens[0], asset: s.tokens[1] },
                     RateKind::OneArg(_) | RateKind::NoArg(_) => SkyExec::Wrap { wrapper: s.tokens[0], underlying: s.tokens[1] },
                 }
             };
-            m.insert(sky_pair_key(s.tokens[0], s.tokens[1]), ex);
+            m.insert(pair, ex);
         }
     }
     m
@@ -588,6 +612,8 @@ fn encode_cycle_calldata(
                 match sky_exec_lookup(leg.token_in, leg.token_out) {
                     Some(SkyExec::Erc4626 { vault, asset }) => calls.push(encode_erc4626_call(vault, asset, leg.token_in, amt)),
                     Some(SkyExec::Wrap { wrapper, underlying }) => calls.push(encode_wrap_call(wrapper, underlying, leg.token_in, amt)),
+                    Some(SkyExec::LitePsm { psm, dai, gem }) => calls.push(encode_litepsm_call(psm, dai, gem, leg.token_in, amt)),
+                    Some(SkyExec::DaiUsds { converter, dai, usds }) => calls.push(encode_daiusds_call(converter, dai, usds, leg.token_in, amt)),
                     Some(SkyExec::Psm) | None => eprintln!("WARN: Sky leg {:?}→{:?} not executable (PSM/unknown) — skipping", leg.token_in, leg.token_out),
                 }
             }
@@ -1016,6 +1042,8 @@ fn encode_merged_cycles(
                 DexType::Sky => match sky_exec_lookup(leg.token_in, leg.token_out) {
                     Some(SkyExec::Erc4626 { vault, asset }) => calls.push(encode_erc4626_call(vault, asset, leg.token_in, Some(leg.amount_in))),
                     Some(SkyExec::Wrap { wrapper, underlying }) => calls.push(encode_wrap_call(wrapper, underlying, leg.token_in, Some(leg.amount_in))),
+                    Some(SkyExec::LitePsm { psm, dai, gem }) => calls.push(encode_litepsm_call(psm, dai, gem, leg.token_in, Some(leg.amount_in))),
+                    Some(SkyExec::DaiUsds { converter, dai, usds }) => calls.push(encode_daiusds_call(converter, dai, usds, leg.token_in, Some(leg.amount_in))),
                     _ => tracing::debug!("encode_merged_cycles: Sky leg not executable"),
                 },
                 _ => {

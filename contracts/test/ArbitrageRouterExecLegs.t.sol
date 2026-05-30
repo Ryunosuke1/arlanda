@@ -28,6 +28,14 @@ contract ArbitrageRouterExecLegsForkTest is Test {
     address constant PANCAKE_V3_ROUTER = 0x1b81D678ffb9C0263b24A97847620C99d213eB14;
     address constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
     address constant USDT = 0xdAC17F958D2ee523a2206206994597C13D831ec7;
+    // PSM legs.
+    address constant SWAP_LITEPSM = address(uint160(11));
+    address constant SWAP_DAIUSDS = address(uint160(12));
+    address constant LITEPSM = 0xf6e72Db5454dd049d0788e411b06CfAF16853042;
+    address constant DAIUSDS = 0x3225737a9Bbb6473CB4a45b7244ACa2BeFdB276A;
+    address constant DAI  = 0x6B175474E89094C44Da98b954EedeAC495271d0F;
+    address constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
+    address constant USDS = 0xdC035D45d973E3EC169d2276DDab16f1e407384F;
 
     ArbitrageRouter router;
 
@@ -91,6 +99,38 @@ contract ArbitrageRouterExecLegsForkTest is Test {
         assertEq(IERC20(USDT).balanceOf(address(router)), 0, "USDT fully swapped back");
         // 2x 0.05% fee + impact; allow ~1% band.
         assertGt(profit, seed * 99 / 100, "WETH round-tripped through Pancake V3 (deadline)");
+        assertLe(profit, seed, "no value created");
+    }
+
+    function test_litepsm_usdc_dai_round_trip() public {
+        uint256 seed = 10_000e6;
+        deal(USDC, address(router), seed);
+
+        Call3[] memory calls = new Call3[](2);
+        // USDC -> DAI (sellGem), dynamic.
+        calls[0] = Call3({target: SWAP_LITEPSM, data: abi.encode(LITEPSM, DAI, USDC, USDC, uint256(0))});
+        // DAI -> USDC (buyGem), dynamic.
+        calls[1] = Call3({target: SWAP_LITEPSM, data: abi.encode(LITEPSM, DAI, USDC, DAI, uint256(0))});
+
+        uint256 profit = router.multicall(calls, USDC, 0);
+        // 1:1, fee 0; round trip returns ~all USDC.
+        assertGt(profit, seed * 9999 / 10000, "USDC round-tripped through litePSM");
+        assertLe(profit, seed, "no value created");
+    }
+
+    function test_daiusds_round_trip() public {
+        uint256 seed = 10_000e18;
+        deal(DAI, address(router), seed);
+
+        Call3[] memory calls = new Call3[](2);
+        // DAI -> USDS, dynamic.
+        calls[0] = Call3({target: SWAP_DAIUSDS, data: abi.encode(DAIUSDS, DAI, USDS, DAI, uint256(0))});
+        // USDS -> DAI, dynamic.
+        calls[1] = Call3({target: SWAP_DAIUSDS, data: abi.encode(DAIUSDS, DAI, USDS, USDS, uint256(0))});
+
+        uint256 profit = router.multicall(calls, DAI, 0);
+        // 1:1 converter; round trip returns exactly the seed.
+        assertGe(profit, seed * 9999 / 10000, "DAI round-tripped through DaiUsds");
         assertLe(profit, seed, "no value created");
     }
 }

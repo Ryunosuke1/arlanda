@@ -94,6 +94,20 @@ interface IV3SwapRouterDeadline {
     function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
 }
 
+/// Maker/Sky LitePSM — 1:1 DAI↔gem (USDC). `sellGem` gives DAI for gem;
+/// `buyGem(usr, gemAmt)` takes `gemAmt * to18ConversionFactor` DAI for gemAmt gem.
+interface ILitePsm {
+    function sellGem(address usr, uint256 gemAmt) external returns (uint256 daiOutWad);
+    function buyGem(address usr, uint256 gemAmt) external returns (uint256 daiInWad);
+    function to18ConversionFactor() external view returns (uint256);
+}
+
+/// Sky DaiUsds 1:1 converter (both 18-dec).
+interface IDaiUsds {
+    function daiToUsds(address usr, uint256 wad) external;
+    function usdsToDai(address usr, uint256 wad) external;
+}
+
 /// @title  ArbitrageRouter
 /// @notice Multicall3-style arbitrage executor using Uniswap V4 flash accounting.
 ///
@@ -159,6 +173,12 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
     /// param (PancakeSwap V3 / DragonSwap). `data` =
     /// (router, tokenIn, tokenOut, fee, amountIn, deadline); amountIn == 0 → dynamic.
     address constant SWAP_V3_DEADLINE = address(0x000000000000000000000000000000000000000A);
+    /// Sentinel: Maker/Sky LitePSM DAI↔gem (USDC). `data` =
+    /// (psm, dai, gem, tokenIn, amountIn). tokenIn == gem → sellGem; else buyGem.
+    address constant SWAP_LITEPSM = address(uint160(11));
+    /// Sentinel: Sky DaiUsds 1:1 converter. `data` =
+    /// (converter, dai, usds, tokenIn, amountIn). tokenIn == dai → daiToUsds; else usdsToDai.
+    address constant SWAP_DAIUSDS = address(uint160(12));
 
     // ABI-compatible struct for decoding — matches Call3 layout.
     struct Call3Data {
@@ -257,6 +277,10 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
                 _execWrap(calls[i].data);
             } else if (calls[i].target == SWAP_V3_DEADLINE) {
                 _execV3SwapDeadline(calls[i].data);
+            } else if (calls[i].target == SWAP_LITEPSM) {
+                _execLitePsm(calls[i].data);
+            } else if (calls[i].target == SWAP_DAIUSDS) {
+                _execDaiUsds(calls[i].data);
             } else {
                 _execExternal(calls[i], i);
             }
@@ -539,6 +563,44 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
                 sqrtPriceLimitX96: 0
             })
         );
+    }
+
+    /// Maker/Sky LitePSM 1:1 DAI↔gem. data: (psm, dai, gem, tokenIn, amountIn).
+    ///   tokenIn == gem → sellGem (gem→DAI); else buyGem (DAI→gem).
+    function _execLitePsm(bytes memory data) internal {
+        (address psm, address dai, address gem, address tokenIn, uint256 amountIn) =
+            abi.decode(data, (address, address, address, address, uint256));
+        if (amountIn == 0) {
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        if (tokenIn == gem) {
+            IERC20(gem).forceApprove(psm, amountIn);
+            ILitePsm(psm).sellGem(address(this), amountIn);
+        } else {
+            // DAI → gem: gemAmt = daiIn / to18ConversionFactor (fees assumed 0).
+            uint256 gemAmt = amountIn / ILitePsm(psm).to18ConversionFactor();
+            if (gemAmt == 0) return;
+            IERC20(dai).forceApprove(psm, amountIn);
+            ILitePsm(psm).buyGem(address(this), gemAmt);
+        }
+    }
+
+    /// Sky DaiUsds 1:1 converter. data: (converter, dai, usds, tokenIn, amountIn).
+    function _execDaiUsds(bytes memory data) internal {
+        (address converter, address dai, address usds, address tokenIn, uint256 amountIn) =
+            abi.decode(data, (address, address, address, address, uint256));
+        if (amountIn == 0) {
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        if (tokenIn == dai) {
+            IERC20(dai).forceApprove(converter, amountIn);
+            IDaiUsds(converter).daiToUsds(address(this), amountIn);
+        } else {
+            IERC20(usds).forceApprove(converter, amountIn);
+            IDaiUsds(converter).usdsToDai(address(this), amountIn);
+        }
     }
 
     function _recordSettle(Currency currency, uint256 amount) internal {
