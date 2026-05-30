@@ -1,14 +1,33 @@
-use alloy::primitives::{Address, U256};
-use alloy::sol;
+use alloy::primitives::{Address, TxKind, U256};
 use alloy::providers::Provider;
+use alloy::rpc::types::{TransactionRequest, TransactionInput};
+use futures::future::join_all;
 use crate::engine::Chain;
 use crate::pool::{Pool, PoolMetadata, DexType, PoolType, QuoteResponse};
 use crate::errors::ArlandaError;
 
-sol! {
-    #[sol(rpc)]
-    interface ISky {
-        function convertToAssets(uint256 shares) external view returns (uint256);
+/// How a variable-rate Sky-style pool reads its share→asset rate. All variants
+/// resolve to "assets per 1e18 shares" (then RAY-scaled). `token0` is the
+/// vault/wrapper, `token1` the underlying asset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RateKind {
+    /// ERC-4626 `convertToAssets(shares)` (sel 0x07a2d13a). Exact per-amount.
+    ConvertToAssets,
+    /// A 1-arg view `f(shares) -> assets` (e.g. Lido `getStETHByWstETH`). Exact.
+    OneArg([u8; 4]),
+    /// A 0-arg view `f() -> rate` (1e18-scaled assets/1e18 shares, e.g. ether.fi
+    /// `getRate`). Quotes use the cached rate (no per-amount exact view).
+    NoArg([u8; 4]),
+}
+
+impl RateKind {
+    /// (4-byte selector, whether it takes a uint256 shares argument).
+    fn selector_and_arg(&self) -> ([u8; 4], bool) {
+        match self {
+            RateKind::ConvertToAssets => ([0x07, 0xa2, 0xd1, 0x3a], true),
+            RateKind::OneArg(s) => (*s, true),
+            RateKind::NoArg(s) => (*s, false),
+        }
     }
 }
 
@@ -26,13 +45,16 @@ pub struct SkyPool {
     /// Rate for variable-rate pairs (e.g., sUSDS/USDS)
     /// Represented as RAY (1 RAY = 1e27)
     pub rate: Option<U256>,
+    /// Which on-chain view supplies the rate (ERC-4626 by default).
+    pub rate_kind: RateKind,
 }
 
 const RAY: u128 = 1_000_000_000_000_000_000_000_000_000u128;
+const ONE_E18: u128 = 1_000_000_000_000_000_000u128;
 
 impl SkyPool {
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, fee_ppm: u32) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, fee_ppm, stale: false, rate: None }
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, fee_ppm, stale: false, rate: None, rate_kind: RateKind::ConvertToAssets }
     }
 
     /// Create a 1:1 USDS/USDC pair
@@ -45,10 +67,13 @@ impl SkyPool {
             fee_ppm: 0,
             stale: false,
             rate: None,
+            rate_kind: RateKind::ConvertToAssets,
         }
     }
 
-    /// Create a sUSDS/USDS pair with variable rate
+    /// Create a sUSDS/USDS-style variable-rate pair. `token0` (the vault/wrapper)
+    /// supplies the rate; defaults to ERC-4626 `convertToAssets` — override with
+    /// [`with_rate_kind`](Self::with_rate_kind) for non-4626 wrappers (wstETH, etc.).
     pub fn susds_usds_pair(chain: Chain, susds: Address, usds: Address, susds_decimals: u8, usds_decimals: u8, rate: U256) -> Self {
         Self {
             chain,
@@ -61,63 +86,81 @@ impl SkyPool {
             fee_ppm: 0,
             stale: false,
             rate: Some(rate),
+            rate_kind: RateKind::ConvertToAssets,
         }
+    }
+
+    /// Override the rate-view (for non-ERC-4626 wrappers like wstETH/weETH).
+    pub fn with_rate_kind(mut self, rate_kind: RateKind) -> Self {
+        self.rate_kind = rate_kind;
+        self
+    }
+
+    /// Raw eth_call of a vault's rate view. For arg-taking views (4626 / OneArg)
+    /// `shares` is the input; for NoArg views it's ignored. Returns the raw
+    /// uint256 output.
+    async fn rate_view_call<P: Provider>(provider: &P, vault: Address, kind: RateKind, shares: U256) -> Result<U256, ArlandaError> {
+        let (sel, has_arg) = kind.selector_and_arg();
+        let mut data = sel.to_vec();
+        if has_arg {
+            data.extend_from_slice(&shares.to_be_bytes::<32>());
+        }
+        let tx = TransactionRequest {
+            to: Some(TxKind::Call(vault)),
+            input: TransactionInput::new(data.into()),
+            ..Default::default()
+        };
+        let out = provider.call(tx).await
+            .map_err(|e| ArlandaError::RpcError(format!("Sky rate view {:?}: {}", vault, e)))?;
+        if out.len() < 32 {
+            return Err(ArlandaError::RpcError("Sky rate view returned < 32 bytes".into()));
+        }
+        Ok(U256::from_be_slice(&out[..32]))
+    }
+
+    async fn call_rate_view<P: Provider>(&self, provider: &P, shares: U256) -> Result<U256, ArlandaError> {
+        Self::rate_view_call(provider, self.tokens[0], self.rate_kind, shares).await
     }
 
     pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
         if pools.is_empty() {
             return Ok(());
         }
-
-        let mut variable_rate_pools: Vec<&mut SkyPool> = pools.iter_mut()
-            .map(|p| &mut **p)
-            .filter(|p| p.rate.is_some())
+        // Each variable-rate pool's rate view may be a different selector
+        // (convertToAssets / getStETHByWstETH / getRate / …), so we issue
+        // per-pool raw eth_calls concurrently rather than one typed multicall.
+        // Snapshot (index, token0, rate_kind) read-only, then assign back by index.
+        let jobs: Vec<(usize, Address, RateKind)> = pools.iter().enumerate()
+            .filter(|(_, p)| p.rate.is_some())
+            .map(|(i, p)| (i, p.tokens[0], p.rate_kind))
             .collect();
 
-        if variable_rate_pools.is_empty() {
-            for pool in pools.iter_mut() {
-                pool.stale = false;
-            }
-            return Ok(());
-        }
-
-        const BATCH_SIZE: usize = 100;
-        for chunk in variable_rate_pools.chunks_mut(BATCH_SIZE) {
-            let mut multicall = provider.multicall().dynamic();
-            for pool in chunk.iter() {
-                // Use token0 (sUSDS) as the vault address
-                multicall = multicall.add_dynamic(ISky::new(pool.tokens[0], provider).convertToAssets(U256::from(1_000_000_000_000_000_000u128)));
-            }
-
-            let results = multicall.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-
-            for (pool, res) in chunk.iter_mut().zip(results) {
-                pool.rate = Some(res * U256::from(1_000_000_000u128));
-                pool.stale = false;
+        if !jobs.is_empty() {
+            let results = join_all(jobs.iter().map(|&(i, addr, kind)| async move {
+                (i, Self::rate_view_call(provider, addr, kind, U256::from(ONE_E18)).await)
+            })).await;
+            for (i, r) in results {
+                match r {
+                    Ok(raw) => { pools[i].rate = Some(raw * U256::from(1_000_000_000u128)); pools[i].stale = false; }
+                    Err(_) => { pools[i].stale = true; }
+                }
             }
         }
 
-        // Ensure fixed-rate pools are also marked as not stale
+        // Fixed-rate pools are always fresh.
         for pool in pools.iter_mut() {
             if pool.rate.is_none() {
                 pool.stale = false;
             }
         }
-
         Ok(())
     }
 
     pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
         if self.rate.is_some() {
-            // sUSDS/USDS variable rate swap
-            // Use token0 (sUSDS) as the vault address
-            let sky = ISky::new(self.tokens[0], provider);
-            
-            // Query 1.0 sUSDS (1e18) to get its value in USDS
-            match sky.convertToAssets(U256::from(1_000_000_000_000_000_000u128)).call().await {
-                Ok(resp) => {
-                    // convertToAssets returns uint256 directly
-                    self.rate = Some(resp * U256::from(1_000_000_000u128));
+            match self.call_rate_view(provider, U256::from(ONE_E18)).await {
+                Ok(raw) => {
+                    self.rate = Some(raw * U256::from(1_000_000_000u128));
                     self.stale = false;
                 }
                 Err(e) => {
@@ -141,13 +184,19 @@ impl SkyPool {
 impl SkyPool {
     pub async fn eth_call_quote<P: Provider>(&self, provider: &P, token_in: Address, _token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
         let fee = U256::ZERO;
-        if let Some(_) = self.rate {
-            let sky = ISky::new(self.tokens[0], provider);
-            let resp = sky.convertToAssets(amount_in).call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+        if let Some(rate) = self.rate {
+            let (_, has_arg) = self.rate_kind.selector_and_arg();
             let amount_out = if token_in == self.tokens[0] {
-                resp
+                // shares -> assets. Arg-taking views (4626/OneArg) give an exact
+                // per-amount quote; NoArg views fall back to the cached rate.
+                if has_arg {
+                    self.call_rate_view(provider, amount_in).await?
+                } else {
+                    (amount_in * rate) / U256::from(RAY)
+                }
             } else {
-                (amount_in * U256::from(1_000_000_000_000_000_000_000_000_000u128)) / self.rate.unwrap_or(U256::from(1_000_000_000_000_000_000_000_000_000u128))
+                // assets -> shares: inverse of the cached rate (no exact view).
+                (amount_in * U256::from(RAY)) / rate
             };
             return Ok(QuoteResponse { amount_out, fee, price_impact_bps: 0 });
         }

@@ -76,6 +76,45 @@ impl PoolDiscovery for SkyDiscovery {
             }
             // sDAI (18) ↔ DAI (18), ERC-4626 variable rate (sDAI as token0).
             pools.push(AnyPool::Sky(SkyPool::susds_usds_pair(chain, SDAI_ADDRESS, DAI_ADDRESS, 18, 18, U256::from(RAY))));
+
+            // 4. Tier-1 mint/redeem legs. ERC-4626 savings vaults (rate via
+            //    convertToAssets) — each connects a savings token to its heavily
+            //    DEX-traded underlying, so peg/NAV dislocations become arbitrable.
+            use crate::constants::{
+                SFRXETH_ADDRESS, FRXETH_ADDRESS, SCRVUSD_ADDRESS, CRVUSD_ADDRESS,
+                SFRAX_ADDRESS, FRAX_ADDRESS, SFRXUSD_ADDRESS, FRXUSD_ADDRESS,
+                SDOLA_ADDRESS, DOLA_ADDRESS, STUSD_ADDRESS, USDA_ADDRESS,
+                WUSDM_ADDRESS, USDM_ADDRESS, WOUSD_ADDRESS, OUSD_ADDRESS,
+                STEAKUSDC_ADDRESS, WSTETH_ADDRESS, STETH_ADDRESS, WEETH_ADDRESS, EETH_ADDRESS,
+            };
+            let ray = U256::from(RAY);
+            // (vault, underlying, vault_dec, underlying_dec) — all 18/18 unless noted.
+            let vaults_4626: [(Address, Address, u8, u8); 9] = [
+                (SFRXETH_ADDRESS, FRXETH_ADDRESS, 18, 18),
+                (SCRVUSD_ADDRESS, CRVUSD_ADDRESS, 18, 18),
+                (SFRAX_ADDRESS,   FRAX_ADDRESS,   18, 18),
+                (SFRXUSD_ADDRESS, FRXUSD_ADDRESS, 18, 18),
+                (SDOLA_ADDRESS,   DOLA_ADDRESS,   18, 18),
+                (STUSD_ADDRESS,   USDA_ADDRESS,   18, 18),
+                (WUSDM_ADDRESS,   USDM_ADDRESS,   18, 18),
+                (WOUSD_ADDRESS,   OUSD_ADDRESS,   18, 18),
+                (STEAKUSDC_ADDRESS, crate::constants::USDC_ADDRESS, 18, 6), // 6-dec underlying
+            ];
+            for (vault, asset, dv, da) in vaults_4626 {
+                pools.push(AnyPool::Sky(SkyPool::susds_usds_pair(chain, vault, asset, dv, da, ray)));
+            }
+
+            // LST wrappers with non-4626 rate views (rate-kind override):
+            //   wstETH: getStETHByWstETH(uint256) (sel 0x035faf82) — exact per-amount.
+            //   weETH:  getRate() (sel 0x679aefce) — 0-arg, cached rate.
+            pools.push(AnyPool::Sky(
+                SkyPool::susds_usds_pair(chain, WSTETH_ADDRESS, STETH_ADDRESS, 18, 18, ray)
+                    .with_rate_kind(crate::pools::sky::RateKind::OneArg([0x03, 0x5f, 0xaf, 0x82])),
+            ));
+            pools.push(AnyPool::Sky(
+                SkyPool::susds_usds_pair(chain, WEETH_ADDRESS, EETH_ADDRESS, 18, 18, ray)
+                    .with_rate_kind(crate::pools::sky::RateKind::NoArg([0x67, 0x9a, 0xef, 0xce])),
+            ));
         }
 
         Ok(pools)
