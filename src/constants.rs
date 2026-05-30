@@ -431,6 +431,35 @@ pub const DAI_ADDRESS: Address = address!("6B175474E89094C44Da98b954EedeAC495271
 /// Spark sDAI (Savings DAI) — ERC-4626 vault over DAI; rate via `convertToAssets`.
 pub const SDAI_ADDRESS: Address = address!("83F20F44975D03b1b09e64809B757c47f942BEeA");
 
+// --- Tier-1 mint/redeem venues (Ethereum) — SkyPool synthetic legs ---
+// All on-chain-verified. token0 = vault/wrapper, token1 = underlying. ERC-4626
+// `convertToAssets` unless a custom rate-view is noted in SkyDiscovery.
+// LST wrappers (custom rate views):
+pub const WSTETH_ADDRESS: Address = address!("7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0");
+pub const STETH_ADDRESS:  Address = address!("ae7ab96520DE3A18E5e111B5EaAb095312D7fE84");
+pub const WEETH_ADDRESS:  Address = address!("Cd5fE23C85820F7B72D0926FC9b05b43E359b7ee");
+pub const EETH_ADDRESS:   Address = address!("35fA164735182d8395aB8f76Dd25Ce1bA6b6f9E0");
+// ERC-4626 savings vaults:
+pub const SFRXETH_ADDRESS: Address = address!("ac3E018457B222d93114458476f3E3416Abbe38F");
+pub const FRXETH_ADDRESS:  Address = address!("5E8422345238F34275888049021821E8E08CAa1f");
+pub const SCRVUSD_ADDRESS: Address = address!("0655977FEb2f289A4aB78af67BAB0d17aAb84367");
+pub const CRVUSD_ADDRESS:  Address = address!("f939E0A03FB07F59A73314E73794Be0E57ac1b4E");
+pub const SFRAX_ADDRESS:   Address = address!("A663B02CF0a4b149d2aD41910CB81e23e1c41c32");
+pub const FRAX_ADDRESS:    Address = address!("853d955aCEf822Db058eb8505911ED77F175b99e");
+pub const SFRXUSD_ADDRESS: Address = address!("cf62F905562626CfcDD2261162a51fd02Fc9c5b6");
+/// sfrxUSD's underlying is frxUSD (NOT FRAX) — verified via sfrxUSD.asset().
+pub const FRXUSD_ADDRESS:  Address = address!("Cacd6fd266aF91b8AeD52aCCC382b4e165586E29");
+pub const SDOLA_ADDRESS:   Address = address!("b45ad160634c528Cc3D2926d9807104FA3157305");
+pub const DOLA_ADDRESS:    Address = address!("865377367054516e17014CcdED1e7d814EDC9ce4");
+pub const STUSD_ADDRESS:   Address = address!("0022228a2cc5E7eF0274A7Baa600d44da5aB5776");
+pub const USDA_ADDRESS:    Address = address!("0000206329b97DB379d5E1Bf586BbDB969C63274");
+pub const WUSDM_ADDRESS:   Address = address!("57F5E098CaD7A3D1Eed53991D4d66C45C9AF7812");
+pub const USDM_ADDRESS:    Address = address!("59D9356E565Ab3A36dD77763Fc0d87fEaf85508C");
+pub const WOUSD_ADDRESS:   Address = address!("D2af830E8CBdFed6CC11Bab697bB25496ed6FA62");
+pub const OUSD_ADDRESS:    Address = address!("2A8e1E676Ec238d8A992307B495b45B3fEAa5e86");
+/// MetaMorpho steakhouse USDC vault (6-dec underlying).
+pub const STEAKUSDC_ADDRESS: Address = address!("BEEF01735c132Ada46AA9aA4c54623cAA92A64CB");
+
 /// Uniswap V4 singleton PoolManager (mainnet).
 pub const UNISWAP_V4_POOL_MANAGER: Address = address!("000000000004444c5dc75cB358380D2e3dE08A90");
 
