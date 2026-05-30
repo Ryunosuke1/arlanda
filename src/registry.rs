@@ -353,7 +353,7 @@ mod tests {
     #[test]
     fn ethereum_config_yields_full_venue_set() {
         let disc = build_discoveries(crate::constants::ETHEREUM_CONFIG.dexes, "k", Chain::Ethereum);
-        assert_eq!(disc.len(), 8);
+        assert_eq!(disc.len(), 11);
         assert!(matches!(disc[0], AnyDiscovery::UniswapV2(_)));
         assert!(matches!(disc[1], AnyDiscovery::UniswapV3(_)));
         assert!(matches!(disc[2], AnyDiscovery::UniswapV4(_)));
@@ -362,6 +362,9 @@ mod tests {
         assert!(matches!(disc[5], AnyDiscovery::Sky(_)));
         assert!(matches!(disc[6], AnyDiscovery::Balancer(_)));
         assert!(matches!(disc[7], AnyDiscovery::CurveFactory(_)));
+        assert!(matches!(disc[8], AnyDiscovery::UniswapV3Factory(_)));  // pancake v3
+        assert!(matches!(disc[9], AnyDiscovery::UniswapV2Factory(_)));  // shibaswap
+        assert!(matches!(disc[10], AnyDiscovery::UniswapV2Factory(_))); // fraxswap
     }
 
     // Base's velodrome entries are env-only (empty subgraph id) — inactive

@@ -50,6 +50,11 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
         DexEntry::balancer("balancer_v2", BALANCER_V2_VAULT),
         // Curve StableSwap-NG — on-chain factory enumeration (crvUSD/USDe/GHO/…).
         DexEntry::curve_onchain("curve_stableswap_ng", CURVE_STABLE_NG_FACTORY),
+        // PancakeSwap V3 (on-chain PoolCreated scan; quoter is Uniswap-compatible)
+        // + thin UniswapV2 forks (ShibaSwap, Fraxswap), each with its swap router.
+        DexEntry::onchain_v3("pancakeswap_v3", PANCAKESWAP_V3_FACTORY, PANCAKESWAP_V3_QUOTER_V2, PANCAKESWAP_V3_FROM_BLOCK).with_router(PANCAKESWAP_V3_ROUTER),
+        DexEntry::onchain_v2("shibaswap", SHIBASWAP_FACTORY).with_router(SHIBASWAP_ROUTER),
+        DexEntry::onchain_v2("fraxswap_v2", FRAXSWAP_V2_FACTORY).with_router(FRAXSWAP_V2_ROUTER),
     ],
 };
 
@@ -429,6 +434,23 @@ pub const BALANCER_V2_VAULT: Address = address!("BA12222222228d8Ba445958a75a0704
 /// Curve StableSwap-NG factory (Ethereum) — `pool_count`/`pool_list`/`get_coins`
 /// enumeration. NG pools reuse `CurvePool` (same `get_dy(int128,int128,uint256)`).
 pub const CURVE_STABLE_NG_FACTORY: Address = address!("6A8cbed756804B16E05E741eDaBd5cB544AE21bf");
+
+// --- PancakeSwap V3 + UniswapV2 forks (Ethereum) ---
+/// PancakeSwap V3 factory. Verified: its QuoterV2 `factory()` returns this; the
+/// QuoterV2 ABI matches Uniswap's, so the existing UniswapV3 model works.
+pub const PANCAKESWAP_V3_FACTORY: Address = address!("0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865");
+pub const PANCAKESWAP_V3_QUOTER_V2: Address = address!("B048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997");
+/// PancakeSwap V3 SmartRouter. NOTE: its `exactInputSingle` KEEPS the deadline
+/// param, so execution needs a deadline-carrying V3 leg (detection works now).
+pub const PANCAKESWAP_V3_ROUTER: Address = address!("1b81D678ffb9C0263b24A97847620C99d213eB14");
+/// PancakeSwap V3 factory first-code block (binary-searched) — PoolCreated scan.
+pub const PANCAKESWAP_V3_FROM_BLOCK: u64 = 16_950_686;
+/// ShibaSwap (UniswapV2 fork, 0.3%) — ~1040 pairs.
+pub const SHIBASWAP_FACTORY: Address = address!("115934131916C8b277DD010Ee02de363c09d037c");
+pub const SHIBASWAP_ROUTER:  Address = address!("03f7724180AA6b939894B5Ca4314783B0b36b329");
+/// Fraxswap V2 (UniswapV2 fork + TWAMM, 0.3%) — instantaneous quote is plain V2.
+pub const FRAXSWAP_V2_FACTORY: Address = address!("43eC799eAdd63848443E2347C49f5f52e8Fe0F6f");
+pub const FRAXSWAP_V2_ROUTER:  Address = address!("C14d550632db8592D1243Edc8B95b0Ad06703867");
 
 // --- Spark / Sky extra instruments (Ethereum) ---
 /// DAI — the legacy Maker stablecoin, bridged to the stable graph via the Maker
