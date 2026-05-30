@@ -36,6 +36,12 @@ contract ArbitrageRouterExecLegsForkTest is Test {
     address constant DAI  = 0x6B175474E89094C44Da98b954EedeAC495271d0F;
     address constant USDC = 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48;
     address constant USDS = 0xdC035D45d973E3EC169d2276DDab16f1e407384F;
+    // Balancer V3 (Router + a V3 STABLE pool: rETH / token0).
+    address constant SWAP_BALANCER_V3 = address(uint160(13));
+    address constant V3_ROUTER = 0xAE563E3f8219521950555F5962419C8919758Ea2;
+    address constant V3_POOL = 0x1ea5870f7C037930CE1d5d8d9317c670e89e13E3;
+    address constant V3_RETH = 0xae78736Cd615f374D3085123A210448E74Fc6393;
+    address constant V3_TOK0 = 0x0bfc9d54Fc184518A81162F8fB99c2eACa081202;
 
     ArbitrageRouter router;
 
@@ -131,6 +137,44 @@ contract ArbitrageRouterExecLegsForkTest is Test {
         uint256 profit = router.multicall(calls, DAI, 0);
         // 1:1 converter; round trip returns exactly the seed.
         assertGe(profit, seed * 9999 / 10000, "DAI round-tripped through DaiUsds");
+        assertLe(profit, seed, "no value created");
+    }
+
+    function test_balancer_v3_round_trip() public {
+        uint256 seed = 5e18;
+        deal(V3_RETH, address(router), seed);
+        uint256 dl = block.timestamp + 3600;
+
+        Call3[] memory calls = new Call3[](2);
+        // rETH -> tok0 then tok0 -> rETH via the V3 Router (Permit2-funded), dynamic.
+        calls[0] = Call3({target: SWAP_BALANCER_V3, data: abi.encode(V3_ROUTER, V3_POOL, V3_RETH, V3_TOK0, uint256(0), dl)});
+        calls[1] = Call3({target: SWAP_BALANCER_V3, data: abi.encode(V3_ROUTER, V3_POOL, V3_TOK0, V3_RETH, uint256(0), dl)});
+
+        uint256 profit = router.multicall(calls, V3_RETH, 0);
+
+        assertEq(IERC20(V3_TOK0).balanceOf(address(router)), 0, "tok0 fully swapped back");
+        // Stable pool, low fee; round trip returns most of the rETH.
+        assertGt(profit, seed * 99 / 100, "rETH round-tripped through Balancer V3");
+        assertLe(profit, seed, "no value created");
+    }
+
+    function test_curve_crypto_exchange_round_trip() public {
+        // Curve TricryptoUSDC: coins [USDC(0), WBTC(1), WETH(2)].
+        address pool = 0x7F86Bf177Dd4F3494b841a37e810A34dD56c829B;
+        address swapCrypto = address(uint160(14));
+        uint256 seed = 3e18;
+        deal(WETH, address(router), seed);
+
+        Call3[] memory calls = new Call3[](2);
+        // WETH(2) -> USDC(0), then USDC(0) -> WETH(2), dynamic.
+        calls[0] = Call3({target: swapCrypto, data: abi.encode(pool, WETH, uint256(2), uint256(0), uint256(0))});
+        calls[1] = Call3({target: swapCrypto, data: abi.encode(pool, USDC, uint256(0), uint256(2), uint256(0))});
+
+        uint256 profit = router.multicall(calls, WETH, 0);
+
+        assertEq(IERC20(USDC).balanceOf(address(router)), 0, "USDC fully swapped back");
+        // 2x crypto fee + impact; allow ~1.5% band.
+        assertGt(profit, seed * 985 / 1000, "WETH round-tripped through Curve crypto exchange");
         assertLe(profit, seed, "no value created");
     }
 }
