@@ -62,17 +62,25 @@ impl PoolDiscovery for UniswapV3FactoryDiscovery {
             .map_err(|e| ArlandaError::RpcError(format!("get_block_number: {}", e)))?;
 
         // Build the list of [from,to] windows (each <= block_page), then fetch
-        // them with bounded concurrency — a 70M-block range at 10k/page is ~7k
-        // requests, far too slow sequentially. Dedup defensively by pool addr.
+        // them with bounded concurrency. `V3_FROM_BLOCK` env overrides the start
+        // (e.g. the factory deploy block, or `latest - N` for a fast partial scan
+        // on a chain with a huge block height). Dedup defensively by pool addr.
+        let start = std::env::var("V3_FROM_BLOCK").ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(self.from_block);
         let mut windows: Vec<(u64, u64)> = Vec::new();
-        let mut from = self.from_block;
+        let mut from = start;
         while from <= latest {
             let to = (from + self.block_page - 1).min(latest);
             windows.push((from, to));
             from = to + 1;
         }
-        const CONCURRENCY: usize = 12;
+        // Modest concurrency + per-window retry with backoff: public RPCs rate-
+        // limit a 12-wide burst (HTTP 429), and a single failed window must not
+        // abort the whole scan — we skip it (partial discovery) and warn.
+        const CONCURRENCY: usize = 6;
         let mut seen: HashMap<Address, (Address, Address, u32)> = HashMap::new();
+        let mut failed = 0usize;
         for batch in windows.chunks(CONCURRENCY) {
             let results = join_all(batch.iter().map(|&(f, t)| {
                 let provider = provider.clone();
@@ -83,19 +91,39 @@ impl PoolDiscovery for UniswapV3FactoryDiscovery {
                         .event_signature(PoolCreated::SIGNATURE_HASH)
                         .from_block(f)
                         .to_block(t);
-                    provider.get_logs(&filter).await.map_err(|e| (f, t, e))
+                    let mut last = None;
+                    for attempt in 0u64..5 {
+                        match provider.get_logs(&filter).await {
+                            Ok(logs) => return Ok(logs),
+                            Err(e) => {
+                                last = Some(e);
+                                tokio::time::sleep(std::time::Duration::from_millis(40 * (attempt + 1))).await;
+                            }
+                        }
+                    }
+                    Err((f, t, last))
                 }
             }))
             .await;
             for r in results {
-                let logs = r.map_err(|(f, t, e)| ArlandaError::RpcError(format!("get_logs PoolCreated [{},{}]: {}", f, t, e)))?;
-                for log in &logs {
-                    if let Ok(ev) = PoolCreated::decode_log_data(log.data()) {
-                        let fee: u32 = ev.fee.try_into().unwrap_or(0);
-                        seen.insert(ev.pool, (ev.token0, ev.token1, fee));
+                match r {
+                    Ok(logs) => {
+                        for log in &logs {
+                            if let Ok(ev) = PoolCreated::decode_log_data(log.data()) {
+                                let fee: u32 = ev.fee.try_into().unwrap_or(0);
+                                seen.insert(ev.pool, (ev.token0, ev.token1, fee));
+                            }
+                        }
+                    }
+                    Err((f, t, _)) => {
+                        failed += 1;
+                        tracing::debug!("onchain_v3: window [{},{}] failed after retries (skipped)", f, t);
                     }
                 }
             }
+        }
+        if failed > 0 {
+            tracing::warn!("onchain_v3: {} window(s) failed after retries — V3 discovery may be partial", failed);
         }
         if seen.is_empty() {
             // Most likely `from_block` is past the factory deploy (so the scan
