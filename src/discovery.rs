@@ -69,6 +69,8 @@ pub enum AnyDiscovery {
     MessariV3(messari_v3::MessariV3Discovery),
     /// On-chain Curve StableSwap-NG factory enumeration.
     CurveFactory(curve_factory::CurveStableNgFactoryDiscovery),
+    /// On-chain Curve Tricrypto-NG (CryptoSwap) factory enumeration.
+    CurveTricryptoFactory(curve_factory::CurveTricryptoNgFactoryDiscovery),
 }
 
 impl AnyDiscovery {
@@ -95,6 +97,7 @@ impl AnyDiscovery {
             Self::Balancer(d) => d.discover(provider, chain).await,
             Self::MessariV3(d) => d.discover(provider, chain).await,
             Self::CurveFactory(d) => d.discover(provider, chain).await,
+            Self::CurveTricryptoFactory(d) => d.discover(provider, chain).await,
         }?;
 
         if let Some(allowed) = &config.allowed_tokens {

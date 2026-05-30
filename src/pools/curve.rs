@@ -11,6 +11,11 @@ sol! {
         function balances(uint256 i) external view returns (uint256);
         function get_dy(int128 i, int128 j, uint256 dx) external view returns (uint256);
     }
+    /// Curve CryptoSwap / Tricrypto-NG use uint256 coin indices for `get_dy`.
+    #[sol(rpc)]
+    interface ICurveCryptoPool {
+        function get_dy(uint256 i, uint256 j, uint256 dx) external view returns (uint256);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -25,11 +30,25 @@ pub struct CurvePool {
     pub amp: u64,
     pub fee_ppm: u32,
     pub stale: bool,
+    /// This pair's coin indices in the (possibly 3+-coin) pool. `[0,1]` for the
+    /// common 2-coin StableSwap; Tricrypto pairs use the real indices (e.g. [2,0]).
+    pub coin_index: [u8; 2],
+    /// CryptoSwap pool (volatile assets): `get_dy` takes uint256 indices and the
+    /// in-memory quote uses constant-product (reserves are value-balanced) rather
+    /// than the StableSwap invariant.
+    pub is_crypto: bool,
 }
 
 impl CurvePool {
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, amp: u64, fee_ppm: u32) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, amp, fee_ppm, stale: false }
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, amp, fee_ppm, stale: false, coin_index: [0, 1], is_crypto: false }
+    }
+
+    /// Mark this as a CryptoSwap pair with explicit coin indices.
+    pub fn with_crypto(mut self, coin_index: [u8; 2]) -> Self {
+        self.coin_index = coin_index;
+        self.is_crypto = true;
+        self
     }
 
     pub async fn refresh_many<P: Provider + Clone>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
@@ -42,13 +61,17 @@ impl CurvePool {
         let mut start = 0;
         while start < n {
             let end = (start + BATCH_SIZE).min(n);
-            let ids: Vec<Address> = pools[start..end].iter().map(|p| p.id).collect();
+            // (id, coin index for reserve0, coin index for reserve1) — Tricrypto
+            // pairs read non-[0,1] indices.
+            let infos: Vec<(Address, u8, u8)> = pools[start..end].iter()
+                .map(|p| (p.id, p.coin_index[0], p.coin_index[1]))
+                .collect();
 
             let mut multicall = provider.multicall().dynamic();
-            for &id in &ids {
+            for &(id, i0, i1) in &infos {
                 multicall = multicall
-                    .add_dynamic(ICurvePool::new(id, provider).balances(U256::from(0)))
-                    .add_dynamic(ICurvePool::new(id, provider).balances(U256::from(1)));
+                    .add_dynamic(ICurvePool::new(id, provider).balances(U256::from(i0)))
+                    .add_dynamic(ICurvePool::new(id, provider).balances(U256::from(i1)));
             }
 
             match multicall.aggregate().await {
@@ -64,13 +87,13 @@ impl CurvePool {
                     // aggregate; fall back to per-pool reads so only the bad pool
                     // goes stale instead of aborting the entire refresh.
                     use futures::stream::{self, StreamExt};
-                    let reads = stream::iter(ids.iter().cloned().enumerate())
-                        .map(|(k, id)| {
+                    let reads = stream::iter(infos.iter().cloned().enumerate())
+                        .map(|(k, (id, i0, i1))| {
                             let provider = provider.clone();
                             async move {
                                 let r = provider.multicall()
-                                    .add(ICurvePool::new(id, &provider).balances(U256::from(0)))
-                                    .add(ICurvePool::new(id, &provider).balances(U256::from(1)))
+                                    .add(ICurvePool::new(id, &provider).balances(U256::from(i0)))
+                                    .add(ICurvePool::new(id, &provider).balances(U256::from(i1)))
                                     .aggregate().await;
                                 (k, r)
                             }
@@ -96,8 +119,8 @@ impl CurvePool {
     pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
         let (r0, r1) = provider
             .multicall()
-            .add(ICurvePool::new(self.id, provider).balances(U256::from(0)))
-            .add(ICurvePool::new(self.id, provider).balances(U256::from(1)))
+            .add(ICurvePool::new(self.id, provider).balances(U256::from(self.coin_index[0])))
+            .add(ICurvePool::new(self.id, provider).balances(U256::from(self.coin_index[1])))
             .aggregate()
             .await
             .map_err(|e| ArlandaError::RpcError(e.to_string()))?;
@@ -189,9 +212,21 @@ impl CurvePool {
 
 impl CurvePool {
     pub async fn eth_call_quote<P: Provider>(&self, provider: &P, token_in: Address, _token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
-        let (i, j) = if token_in == self.tokens[0] { (0i128, 1i128) } else { (1i128, 0i128) };
-        let pool = ICurvePool::new(self.id, provider);
-        let amount_out = pool.get_dy(i.into(), j.into(), amount_in).call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+        // Map the swap direction to the pool's real coin indices.
+        let (i, j) = if token_in == self.tokens[0] {
+            (self.coin_index[0], self.coin_index[1])
+        } else {
+            (self.coin_index[1], self.coin_index[0])
+        };
+        let amount_out = if self.is_crypto {
+            ICurveCryptoPool::new(self.id, provider)
+                .get_dy(U256::from(i), U256::from(j), amount_in)
+                .call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?
+        } else {
+            ICurvePool::new(self.id, provider)
+                .get_dy((i as i128).into(), (j as i128).into(), amount_in)
+                .call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?
+        };
         Ok(QuoteResponse { amount_out, fee: U256::ZERO, price_impact_bps: 0 })
     }
 }
@@ -205,9 +240,23 @@ impl Pool for CurvePool {
 
         let (r_in, r_out, decimals_in, decimals_out) = if token_in == self.tokens[0] {
             (self.reserve0, self.reserve1, self.token0_decimals, self.token1_decimals)
-        } else { 
+        } else {
             (self.reserve1, self.reserve0, self.token1_decimals, self.token0_decimals)
         };
+
+        // CryptoSwap pools keep reserves value-balanced, so a constant-product
+        // approximation on the raw reserves gives a reasonable in-memory quote
+        // (the StableSwap invariant would be wrong for volatile assets). The exact
+        // value is gated on-chain via get_dy.
+        if self.is_crypto {
+            let ri = crate::pool::u256_to_f64(r_in);
+            let ro = crate::pool::u256_to_f64(r_out);
+            if ri <= 0.0 || ro <= 0.0 { return Err(ArlandaError::InsufficientLiquidity); }
+            let ain = crate::pool::u256_to_f64(amount_in) * (1.0 - self.fee_ppm as f64 / 1_000_000.0);
+            let out = (ro * ain) / (ri + ain);
+            if !out.is_finite() || out <= 0.0 { return Err(ArlandaError::InsufficientLiquidity); }
+            return Ok(QuoteResponse { amount_out: U256::from(out as u128), fee: U256::ZERO, price_impact_bps: 0 });
+        }
 
         // Normalize to 18 decimals for invariant calculation
         let r_in_f = crate::pool::u256_to_f64(r_in) * 10.0f64.powi(18 - decimals_in as i32);
@@ -268,6 +317,31 @@ impl Pool for CurvePool {
 
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
         if !p0.is_finite() || !p1.is_finite() || p1 <= 0.0 { return (0.0, 0.0); }
+
+        // CryptoSwap: size the move with the constant-product delta on raw
+        // reserves (same as UniswapV2), consistent with the in-memory quote.
+        if self.is_crypto {
+            let r0 = crate::pool::u256_to_f64(self.reserve0);
+            let r1 = crate::pool::u256_to_f64(self.reserve1);
+            if r0 == 0.0 || r1 == 0.0 { return (0.0, 0.0); }
+            let target = (p0 / p1) * 10.0f64.powi(self.token1_decimals as i32 - self.token0_decimals as i32);
+            if !target.is_finite() || target <= 0.0 { return (0.0, 0.0); }
+            let current = r1 / r0;
+            let gamma = 1.0 - self.fee_ppm as f64 / 1_000_000.0;
+            if target < gamma * current {
+                let next_r0 = (gamma * r0 * r1 / target).sqrt();
+                let d0 = (next_r0 - r0) / gamma;
+                let d1 = (r0 * r1 / (r0 + gamma * d0)) - r1;
+                return (d0, d1);
+            } else if target > current / gamma {
+                let next_r1 = (target * gamma * r0 * r1).sqrt();
+                let d1 = (next_r1 - r1) / gamma;
+                let d0 = (r0 * r1 / (r1 + gamma * d1)) - r0;
+                return (d0, d1);
+            }
+            return (0.0, 0.0);
+        }
+
         // Normalize reserves to 18 decimals
         let r0 = crate::pool::u256_to_f64(self.reserve0) * 10.0f64.powi(18 - self.token0_decimals as i32);
         let r1 = crate::pool::u256_to_f64(self.reserve1) * 10.0f64.powi(18 - self.token1_decimals as i32);
@@ -353,6 +427,26 @@ mod tests {
 
         // Stableswap should have very low slippage near 1:1
         assert!(res.amount_out > U256::from(990) * U256::from(10u128.pow(15)));
+    }
+
+    #[test]
+    fn test_curve_crypto_constant_product() {
+        let t0 = crate::constants::WETH_ADDRESS;
+        let t1 = address!("2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"); // WBTC
+        // Crypto pair with explicit pool coin indices [2,1] (WETH=2, WBTC=1).
+        let pool = CurvePool::new(
+            Chain::Ethereum, Address::ZERO, t0, t1, 18, 8,
+            U256::from(1000u64) * U256::from(10u128.pow(18)),
+            U256::from(1000u64) * U256::from(10u128.pow(8)),
+            0, 300,
+        ).with_crypto([2, 1]);
+        assert!(pool.is_crypto);
+        assert_eq!(pool.coin_index, [2, 1]);
+        // Constant-product on equal raw reserves: ~0.997 out for 1 in (0.3% fee).
+        let amount_in = U256::from(10u128.pow(18));
+        let res = pool.quote_swap(t0, t1, amount_in).unwrap();
+        assert!(res.amount_out > U256::from(99u64) * U256::from(10u128.pow(6)));
+        assert!(res.amount_out < U256::from(10u128.pow(8)));
     }
 
     #[test]

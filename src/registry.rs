@@ -28,7 +28,7 @@ use crate::discovery::onchain_solidly::SolidlySwapFactoryDiscovery;
 use crate::discovery::sky::SkyDiscovery;
 use crate::discovery::balancer::BalancerDiscovery;
 use crate::discovery::messari_v3::MessariV3Discovery;
-use crate::discovery::curve_factory::CurveStableNgFactoryDiscovery;
+use crate::discovery::curve_factory::{CurveStableNgFactoryDiscovery, CurveTricryptoNgFactoryDiscovery};
 
 /// The swap-math family a DEX belongs to. This is the only thing that needs a
 /// Rust implementation; every fork of a family is expressed purely as a
@@ -51,6 +51,8 @@ pub enum DexFamily {
     Slipstream,
     /// Curve StableSwap pools.
     Curve,
+    /// Curve Tricrypto-NG (CryptoSwap) pools — on-chain factory enumeration.
+    CurveCrypto,
     /// KLAYswap (Ozys) — custom constant-product AMM on Kaia, factory-enumerated.
     KlaySwap,
     /// Sky Protocol + Spark fixed-rate legs (PSM 1:1, ERC-4626 savings vaults).
@@ -175,6 +177,14 @@ impl DexEntry {
         }
     }
 
+    /// On-chain Curve Tricrypto-NG (CryptoSwap) factory enumeration.
+    pub const fn curve_crypto_onchain(name: &'static str, factory: Address) -> Self {
+        Self {
+            name, family: DexFamily::CurveCrypto, subgraph_id: "", quoter: None,
+            router: None, env_override: None, factory: Some(factory), from_block: 0,
+        }
+    }
+
     /// Attach the execution-leg swap router for a V2/V3 fork (SushiSwap etc.).
     /// The router is carried on every discovered pool and into the executor's
     /// swap calldata, so the arb leg hits this fork's pool, not Uniswap's.
@@ -245,6 +255,9 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                 DexFamily::Curve => {
                     Some(AnyDiscovery::CurveFactory(CurveStableNgFactoryDiscovery::new(factory)))
                 }
+                DexFamily::CurveCrypto => {
+                    Some(AnyDiscovery::CurveTricryptoFactory(CurveTricryptoNgFactoryDiscovery::new(factory)))
+                }
                 other => {
                     tracing::warn!("registry: {} skipped — on-chain enumeration not supported for {:?}", dex.name, other);
                     None
@@ -287,6 +300,10 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                 AnyDiscovery::VelodromeSlipstream(VelodromeSlipstreamDiscovery::new(&url))
             }
             DexFamily::Curve => AnyDiscovery::Curve(CurveDiscovery::new(&url)),
+            DexFamily::CurveCrypto => {
+                tracing::warn!("registry: {} (CurveCrypto) needs a factory, not a subgraph — skipped", dex.name);
+                continue;
+            }
             DexFamily::KlaySwap => {
                 tracing::warn!("registry: {} (KlaySwap) needs a factory, not a subgraph — skipped", dex.name);
                 continue;
@@ -353,7 +370,7 @@ mod tests {
     #[test]
     fn ethereum_config_yields_full_venue_set() {
         let disc = build_discoveries(crate::constants::ETHEREUM_CONFIG.dexes, "k", Chain::Ethereum);
-        assert_eq!(disc.len(), 11);
+        assert_eq!(disc.len(), 12);
         assert!(matches!(disc[0], AnyDiscovery::UniswapV2(_)));
         assert!(matches!(disc[1], AnyDiscovery::UniswapV3(_)));
         assert!(matches!(disc[2], AnyDiscovery::UniswapV4(_)));
@@ -362,9 +379,10 @@ mod tests {
         assert!(matches!(disc[5], AnyDiscovery::Sky(_)));
         assert!(matches!(disc[6], AnyDiscovery::Balancer(_)));
         assert!(matches!(disc[7], AnyDiscovery::CurveFactory(_)));
-        assert!(matches!(disc[8], AnyDiscovery::UniswapV3Factory(_)));  // pancake v3
-        assert!(matches!(disc[9], AnyDiscovery::UniswapV2Factory(_)));  // shibaswap
-        assert!(matches!(disc[10], AnyDiscovery::UniswapV2Factory(_))); // fraxswap
+        assert!(matches!(disc[8], AnyDiscovery::CurveTricryptoFactory(_)));
+        assert!(matches!(disc[9], AnyDiscovery::UniswapV3Factory(_)));   // pancake v3
+        assert!(matches!(disc[10], AnyDiscovery::UniswapV2Factory(_)));  // shibaswap
+        assert!(matches!(disc[11], AnyDiscovery::UniswapV2Factory(_)));  // fraxswap
     }
 
     // Base's velodrome entries are env-only (empty subgraph id) — inactive

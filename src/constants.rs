@@ -50,6 +50,8 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
         DexEntry::balancer("balancer_v2", BALANCER_V2_VAULT),
         // Curve StableSwap-NG — on-chain factory enumeration (crvUSD/USDe/GHO/…).
         DexEntry::curve_onchain("curve_stableswap_ng", CURVE_STABLE_NG_FACTORY),
+        // Curve Tricrypto-NG (CryptoSwap) — WETH/WBTC/USDT/crvUSD volatile pools.
+        DexEntry::curve_crypto_onchain("curve_tricrypto_ng", CURVE_TRICRYPTO_NG_FACTORY),
         // PancakeSwap V3 (on-chain PoolCreated scan; quoter is Uniswap-compatible)
         // + thin UniswapV2 forks (ShibaSwap, Fraxswap), each with its swap router.
         DexEntry::onchain_v3("pancakeswap_v3", PANCAKESWAP_V3_FACTORY, PANCAKESWAP_V3_QUOTER_V2, PANCAKESWAP_V3_FROM_BLOCK).with_router(PANCAKESWAP_V3_ROUTER),
@@ -434,6 +436,9 @@ pub const BALANCER_V2_VAULT: Address = address!("BA12222222228d8Ba445958a75a0704
 /// Curve StableSwap-NG factory (Ethereum) — `pool_count`/`pool_list`/`get_coins`
 /// enumeration. NG pools reuse `CurvePool` (same `get_dy(int128,int128,uint256)`).
 pub const CURVE_STABLE_NG_FACTORY: Address = address!("6A8cbed756804B16E05E741eDaBd5cB544AE21bf");
+/// Curve Tricrypto-NG (CryptoSwap) factory — 3-coin pools; `get_dy` takes uint256
+/// indices and `get_coins` returns a fixed `address[3]`.
+pub const CURVE_TRICRYPTO_NG_FACTORY: Address = address!("0c0e5f2fF0ff18a3be9b835635039256dC4B4963");
 
 // --- PancakeSwap V3 + UniswapV2 forks (Ethereum) ---
 /// PancakeSwap V3 factory. Verified: its QuoterV2 `factory()` returns this; the
