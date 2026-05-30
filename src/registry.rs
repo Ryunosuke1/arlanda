@@ -165,6 +165,14 @@ impl DexEntry {
         }
     }
 
+    /// Attach the execution-leg swap router for a V2/V3 fork (SushiSwap etc.).
+    /// The router is carried on every discovered pool and into the executor's
+    /// swap calldata, so the arb leg hits this fork's pool, not Uniswap's.
+    pub const fn with_router(mut self, router: Address) -> Self {
+        self.router = Some(router);
+        self
+    }
+
     /// Resolve the subgraph URL: env override (if set & non-empty) wins,
     /// otherwise build from `subgraph_id`. `None` means the entry is inactive
     /// (no env override and no default subgraph id).
@@ -202,7 +210,9 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
         if let Some(factory) = dex.factory {
             let disc = match dex.family {
                 DexFamily::UniswapV2 => {
-                    Some(AnyDiscovery::UniswapV2Factory(UniswapV2FactoryDiscovery::new(factory)))
+                    let mut d = UniswapV2FactoryDiscovery::new(factory);
+                    if let Some(r) = dex.router { d = d.with_router(r); }
+                    Some(AnyDiscovery::UniswapV2Factory(d))
                 }
                 DexFamily::UniswapV3 => match dex.quoter {
                     Some(q) => Some(AnyDiscovery::UniswapV3Factory(
@@ -250,6 +260,9 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                 let mut d = MessariV3Discovery::new(&url);
                 if let Some(q) = dex.quoter {
                     d = d.with_quoter(q);
+                }
+                if let Some(r) = dex.router {
+                    d = d.with_router(r);
                 }
                 AnyDiscovery::MessariV3(d)
             }

@@ -35,6 +35,32 @@ interface IUniswapV2Router {
     ) external returns (uint256[] memory amounts);
 }
 
+/// Balancer V2 Vault — single-pool swap entry point. `assetIn`/`assetOut` are
+/// `IAsset` (an address wrapper) in Balancer's ABI; `address` is wire-compatible.
+interface IBalancerVault {
+    enum SwapKind { GIVEN_IN, GIVEN_OUT }
+    struct SingleSwap {
+        bytes32 poolId;
+        SwapKind kind;
+        address assetIn;
+        address assetOut;
+        uint256 amount;
+        bytes userData;
+    }
+    struct FundManagement {
+        address sender;
+        bool fromInternalBalance;
+        address payable recipient;
+        bool toInternalBalance;
+    }
+    function swap(
+        SingleSwap calldata singleSwap,
+        FundManagement calldata funds,
+        uint256 limit,
+        uint256 deadline
+    ) external payable returns (uint256 amountCalculated);
+}
+
 /// @title  ArbitrageRouter
 /// @notice Multicall3-style arbitrage executor using Uniswap V4 flash accounting.
 ///
@@ -83,6 +109,10 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
     address constant SWAP_V3 = address(0x0000000000000000000000000000000000000003);
     address constant SWAP_V2_FIXED = address(0x0000000000000000000000000000000000000004);
     address constant SWAP_V3_FIXED = address(0x0000000000000000000000000000000000000005);
+    /// Sentinel: Balancer V2 swap via the Vault. `data` carries
+    /// (vault, poolId, tokenIn, tokenOut, amountIn, deadline) — amountIn == 0
+    /// swaps the full current balance of tokenIn (dynamic), else the fixed amount.
+    address constant SWAP_BALANCER = address(0x0000000000000000000000000000000000000006);
 
     // ABI-compatible struct for decoding — matches Call3 layout.
     struct Call3Data {
@@ -171,6 +201,8 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
                 _execV2Swap(calls[i].data, false);
             } else if (calls[i].target == SWAP_V2_FIXED) {
                 _execV2Swap(calls[i].data, true);
+            } else if (calls[i].target == SWAP_BALANCER) {
+                _execBalancerSwap(calls[i].data);
             } else {
                 _execExternal(calls[i], i);
             }
@@ -344,6 +376,43 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
         path[0] = tokenIn;
         path[1] = tokenOut;
         IUniswapV2Router(router).swapExactTokensForTokens(amountIn, 0, path, address(this), deadline);
+    }
+
+    /// Execute a Balancer V2 single-pool swap via the Vault.
+    /// data: (vault, poolId, tokenIn, tokenOut, amountIn, deadline)
+    ///   amountIn == 0 → swap the full current balanceOf(tokenIn) (dynamic).
+    function _execBalancerSwap(bytes memory data) internal {
+        (
+            address vault,
+            bytes32 poolId,
+            address tokenIn,
+            address tokenOut,
+            uint256 amountIn,
+            uint256 deadline
+        ) = abi.decode(data, (address, bytes32, address, address, uint256, uint256));
+        if (amountIn == 0) {
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IERC20(tokenIn).forceApprove(vault, amountIn);
+        IBalancerVault(vault).swap(
+            IBalancerVault.SingleSwap({
+                poolId: poolId,
+                kind: IBalancerVault.SwapKind.GIVEN_IN,
+                assetIn: tokenIn,
+                assetOut: tokenOut,
+                amount: amountIn,
+                userData: ""
+            }),
+            IBalancerVault.FundManagement({
+                sender: address(this),
+                fromInternalBalance: false,
+                recipient: payable(address(this)),
+                toInternalBalance: false
+            }),
+            0,        // limit (min out for GIVEN_IN); profit gated at unlock end
+            deadline
+        );
     }
 
     function _recordSettle(Currency currency, uint256 amount) internal {

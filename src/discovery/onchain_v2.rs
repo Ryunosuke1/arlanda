@@ -40,11 +40,18 @@ pub struct UniswapV2FactoryDiscovery {
     pub factory: Address,
     /// Skip pairs whose enumeration index is below this (rarely needed). 0 = all.
     pub start_index: u64,
+    /// Swap router attached to every discovered pool (for the execution leg).
+    /// `None` = use the chain default; forks (SushiSwap V2) set their own.
+    pub router: Option<Address>,
 }
 
 impl UniswapV2FactoryDiscovery {
     pub fn new(factory: Address) -> Self {
-        Self { factory, start_index: 0 }
+        Self { factory, start_index: 0, router: None }
+    }
+    pub fn with_router(mut self, router: Address) -> Self {
+        self.router = Some(router);
+        self
     }
 }
 
@@ -119,9 +126,9 @@ impl PoolDiscovery for UniswapV2FactoryDiscovery {
                 dropped += 1;
                 continue;
             };
-            pools.push(AnyPool::UniswapV2(UniswapV2Pool::new(
-                chain, pair, t0, t1, d0, d1, U256::ZERO, U256::ZERO,
-            )));
+            let mut pool = UniswapV2Pool::new(chain, pair, t0, t1, d0, d1, U256::ZERO, U256::ZERO);
+            if let Some(r) = self.router { pool = pool.with_router(r); }
+            pools.push(AnyPool::UniswapV2(pool));
         }
         if dropped > 0 {
             tracing::warn!("onchain_v2: dropped {} pair(s) whose token decimals() failed", dropped);

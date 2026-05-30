@@ -24,13 +24,23 @@ pub struct UniswapV2Pool {
     pub reserve0: U256,
     pub reserve1: U256,
     pub stale: bool,
+    /// Swap router for the execution leg. `None` = the chain's default UniswapV2
+    /// router; V2 forks (SushiSwap V2 etc.) set their own via
+    /// [`with_router`](Self::with_router) so the arb leg hits the right pool.
+    pub router: Option<Address>,
 }
 
 const MULTICALL_BATCH_SIZE: usize = 128;
 
 impl UniswapV2Pool {
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, stale: false }
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, stale: false, router: None }
+    }
+
+    /// Override the swap router (for V2 forks like SushiSwap V2).
+    pub fn with_router(mut self, router: Address) -> Self {
+        self.router = Some(router);
+        self
     }
 
     pub async fn refresh_many<P: Provider + Clone>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
@@ -230,6 +240,7 @@ mod tests {
             token1_decimals: 18,
             chain: crate::engine::Chain::Ethereum,
             stale: false,
+            router: None,
         };
         assert_eq!(pool.metadata().fee_ppm, 3000, "UniswapV2 fee should be 3000 ppm (0.3%)");
     }

@@ -49,16 +49,26 @@ pub struct UniswapV3Pool {
     /// override it via [`with_quoter`](Self::with_quoter), since the quoter
     /// address differs per deployment and a wrong one silently reverts.
     pub quoter: Address,
+    /// SwapRouter for the execution leg. `None` = use the chain's default Uniswap
+    /// SwapRouter02; V3 forks (SushiSwap V3 etc.) set their own via
+    /// [`with_router`](Self::with_router) so the arb leg hits the right pool.
+    pub router: Option<Address>,
 }
 
 impl UniswapV3Pool {
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, sqrt_price_x96: U256, liquidity: u128, tick: i32, fee_ppm: u32) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_ppm, stale: false, quoter: crate::constants::UNISWAP_V3_QUOTER_V2 }
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_ppm, stale: false, quoter: crate::constants::UNISWAP_V3_QUOTER_V2, router: None }
     }
 
     /// Override the QuoterV2 address (for non-mainnet chains and V3 forks).
     pub fn with_quoter(mut self, quoter: Address) -> Self {
         self.quoter = quoter;
+        self
+    }
+
+    /// Override the SwapRouter (for V3 forks like SushiSwap V3).
+    pub fn with_router(mut self, router: Address) -> Self {
+        self.router = Some(router);
         self
     }
 

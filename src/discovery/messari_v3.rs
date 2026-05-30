@@ -25,14 +25,19 @@ const MAX_POOLS: usize = 5000;
 pub struct MessariV3Discovery {
     pub subgraph_url: String,
     pub quoter: Option<Address>,
+    pub router: Option<Address>,
 }
 
 impl MessariV3Discovery {
     pub fn new(subgraph_url: &str) -> Self {
-        Self { subgraph_url: subgraph_url.to_string(), quoter: None }
+        Self { subgraph_url: subgraph_url.to_string(), quoter: None, router: None }
     }
     pub fn with_quoter(mut self, quoter: Address) -> Self {
         self.quoter = Some(quoter);
+        self
+    }
+    pub fn with_router(mut self, router: Address) -> Self {
+        self.router = Some(router);
         self
     }
 }
@@ -122,6 +127,9 @@ impl PoolDiscovery for MessariV3Discovery {
                 );
                 if let Some(q) = self.quoter {
                     pool = pool.with_quoter(q);
+                }
+                if let Some(r) = self.router {
+                    pool = pool.with_router(r);
                 }
                 pools.push(AnyPool::UniswapV3(pool));
             }
