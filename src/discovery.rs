@@ -22,6 +22,7 @@ pub mod onchain_solidly;
 pub mod klayswap;
 pub mod balancer;
 pub mod messari_v3;
+pub mod curve_factory;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveryConfig {
@@ -66,6 +67,8 @@ pub enum AnyDiscovery {
     Balancer(balancer::BalancerDiscovery),
     /// Uniswap-V3-fork discovery via a Messari-schema subgraph (e.g. SushiSwap V3).
     MessariV3(messari_v3::MessariV3Discovery),
+    /// On-chain Curve StableSwap-NG factory enumeration.
+    CurveFactory(curve_factory::CurveStableNgFactoryDiscovery),
 }
 
 impl AnyDiscovery {
@@ -91,6 +94,7 @@ impl AnyDiscovery {
             Self::SolidlySwapFactory(d) => d.discover(provider, chain).await,
             Self::Balancer(d) => d.discover(provider, chain).await,
             Self::MessariV3(d) => d.discover(provider, chain).await,
+            Self::CurveFactory(d) => d.discover(provider, chain).await,
         }?;
 
         if let Some(allowed) = &config.allowed_tokens {
