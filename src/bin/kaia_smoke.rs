@@ -20,6 +20,15 @@ async fn main() {
     let head = provider.get_block_number().await.unwrap();
     println!("Kaia head block: {}", head);
 
+    // --- Generic V2 factory probe (any chain) — set V2_FACTORY ---
+    if let Ok(fac) = std::env::var("V2_FACTORY") {
+        let f: alloy::primitives::Address = fac.parse().unwrap();
+        let ps = UniswapV2FactoryDiscovery::new(f).discover(&provider, Chain::Kaia).await.expect("v2 discover");
+        println!("V2 factory {:?}: discovered {} pools", f, ps.len());
+        for p in ps.iter().take(4) { let m = p.metadata(); println!("  {:?} {:?}/{:?} dec {}/{}", m.id, m.tokens[0], m.tokens[1], m.token0_decimals, m.token1_decimals); }
+        return;
+    }
+
     // --- Equilibre (Solidly) probe (Kava) — runs first; DragonSwap probes below
     //     assume Kaia addresses and would fail on other chains. ---
     if let Ok(fac) = std::env::var("EQUILIBRE_FACTORY") {

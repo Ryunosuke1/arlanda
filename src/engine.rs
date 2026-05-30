@@ -74,6 +74,10 @@ pub enum Chain {
     Kava,
     /// Kava EVM testnet (chain id 2221).
     KavaTestnet,
+    /// Tempo mainnet (Stripe/Paradigm payments L1; chain id 4217).
+    Tempo,
+    /// Tempo Moderato testnet (chain id 42431).
+    TempoTestnet,
 }
 
 /// Results of a successful route optimization.
