@@ -32,27 +32,62 @@ impl CurvePool {
         Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, amp, fee_ppm, stale: false }
     }
 
-    pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
+    pub async fn refresh_many<P: Provider + Clone>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
         if pools.is_empty() {
             return Ok(());
         }
 
         const BATCH_SIZE: usize = 100;
-        for chunk in pools.chunks_mut(BATCH_SIZE) {
+        let n = pools.len();
+        let mut start = 0;
+        while start < n {
+            let end = (start + BATCH_SIZE).min(n);
+            let ids: Vec<Address> = pools[start..end].iter().map(|p| p.id).collect();
+
             let mut multicall = provider.multicall().dynamic();
-            for pool in chunk.iter() {
+            for &id in &ids {
                 multicall = multicall
-                    .add_dynamic(ICurvePool::new(pool.id, provider).balances(U256::from(0)))
-                    .add_dynamic(ICurvePool::new(pool.id, provider).balances(U256::from(1)));
+                    .add_dynamic(ICurvePool::new(id, provider).balances(U256::from(0)))
+                    .add_dynamic(ICurvePool::new(id, provider).balances(U256::from(1)));
             }
 
-            let results = multicall.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-
-            for (i, pool) in chunk.iter_mut().enumerate() {
-                pool.reserve0 = results[i * 2];
-                pool.reserve1 = results[i * 2 + 1];
-                pool.stale = false;
+            match multicall.aggregate().await {
+                Ok(results) => {
+                    for (k, pool) in pools[start..end].iter_mut().enumerate() {
+                        pool.reserve0 = results[k * 2];
+                        pool.reserve1 = results[k * 2 + 1];
+                        pool.stale = false;
+                    }
+                }
+                Err(_) => {
+                    // One bad pool (reverting `balances`) fails the whole
+                    // aggregate; fall back to per-pool reads so only the bad pool
+                    // goes stale instead of aborting the entire refresh.
+                    use futures::stream::{self, StreamExt};
+                    let reads = stream::iter(ids.iter().cloned().enumerate())
+                        .map(|(k, id)| {
+                            let provider = provider.clone();
+                            async move {
+                                let r = provider.multicall()
+                                    .add(ICurvePool::new(id, &provider).balances(U256::from(0)))
+                                    .add(ICurvePool::new(id, &provider).balances(U256::from(1)))
+                                    .aggregate().await;
+                                (k, r)
+                            }
+                        })
+                        .buffer_unordered(8)
+                        .collect::<Vec<_>>()
+                        .await;
+                    for (k, r) in reads {
+                        let pool = &mut *pools[start + k];
+                        match r {
+                            Ok((b0, b1)) => { pool.reserve0 = b0; pool.reserve1 = b1; pool.stale = false; }
+                            Err(_) => { pool.stale = true; }
+                        }
+                    }
+                }
             }
+            start = end;
         }
 
         Ok(())

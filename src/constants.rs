@@ -48,6 +48,8 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
         DexEntry::sky("sky_spark"),
         // Balancer V2 weighted pools — listed via the Balancer GraphQL API.
         DexEntry::balancer("balancer_v2", BALANCER_V2_VAULT),
+        // Curve StableSwap-NG — on-chain factory enumeration (crvUSD/USDe/GHO/…).
+        DexEntry::curve_onchain("curve_stableswap_ng", CURVE_STABLE_NG_FACTORY),
     ],
 };
 
@@ -423,6 +425,10 @@ pub const SUSHISWAP_V3_ROUTER: Address = address!("2214A42d8e2A1d20635c2cb066442
 /// quotes use `Vault.queryBatchSwap` via eth_call, and live balances via
 /// `Vault.getPoolTokens`.
 pub const BALANCER_V2_VAULT: Address = address!("BA12222222228d8Ba445958a75a0704d566BF2C8");
+
+/// Curve StableSwap-NG factory (Ethereum) — `pool_count`/`pool_list`/`get_coins`
+/// enumeration. NG pools reuse `CurvePool` (same `get_dy(int128,int128,uint256)`).
+pub const CURVE_STABLE_NG_FACTORY: Address = address!("6A8cbed756804B16E05E741eDaBd5cB544AE21bf");
 
 // --- Spark / Sky extra instruments (Ethereum) ---
 /// DAI — the legacy Maker stablecoin, bridged to the stable graph via the Maker
