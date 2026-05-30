@@ -28,6 +28,7 @@ pub enum DexType {
     VelodromeV2Stable,
     VelodromeSlipstream,
     KlaySwap,
+    Balancer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,7 +69,7 @@ pub trait Pool: Send + Sync {
 use crate::pools::{UniswapV2Pool, UniswapV3Pool, UniswapV4Pool, CurvePool, IdentityPool, AavePool, SkyPool,
     VelodromeV1VolatilePool, VelodromeV1StablePool,
     VelodromeV2VolatilePool, VelodromeV2StablePool,
-    VelodromeSlipstreamPool, KlaySwapPool
+    VelodromeSlipstreamPool, KlaySwapPool, BalancerPool
 };
 
 #[derive(Debug, Clone)]
@@ -86,6 +87,7 @@ pub enum AnyPool {
     VelodromeV2Stable(VelodromeV2StablePool),
     VelodromeSlipstream(VelodromeSlipstreamPool),
     KlaySwap(KlaySwapPool),
+    Balancer(BalancerPool),
 }
 
 impl AnyPool {
@@ -104,6 +106,7 @@ impl AnyPool {
             Self::VelodromeV2Stable(p) => p.quote_swap(token_in, token_out, amount_in),
             Self::VelodromeSlipstream(p) => p.quote_swap(token_in, token_out, amount_in),
             Self::KlaySwap(p) => p.quote_swap(token_in, token_out, amount_in),
+            Self::Balancer(p) => p.quote_swap(token_in, token_out, amount_in),
         }
     }
     pub fn supports_pair(&self, token_in: Address, token_out: Address) -> bool {
@@ -121,6 +124,7 @@ impl AnyPool {
             Self::VelodromeV2Stable(p) => p.supports_pair(token_in, token_out),
             Self::VelodromeSlipstream(p) => p.supports_pair(token_in, token_out),
             Self::KlaySwap(p) => p.supports_pair(token_in, token_out),
+            Self::Balancer(p) => p.supports_pair(token_in, token_out),
         }
     }
     pub fn metadata(&self) -> PoolMetadata {
@@ -138,6 +142,7 @@ impl AnyPool {
             Self::VelodromeV2Stable(p) => p.metadata(),
             Self::VelodromeSlipstream(p) => p.metadata(),
             Self::KlaySwap(p) => p.metadata(),
+            Self::Balancer(p) => p.metadata(),
         }
     }
     pub fn pool_type(&self) -> PoolType {
@@ -155,6 +160,7 @@ impl AnyPool {
             Self::VelodromeV2Stable(p) => p.pool_type(),
             Self::VelodromeSlipstream(p) => p.pool_type(),
             Self::KlaySwap(p) => p.pool_type(),
+            Self::Balancer(p) => p.pool_type(),
         }
     }
     pub fn is_stale(&self) -> bool {
@@ -172,6 +178,7 @@ impl AnyPool {
             Self::VelodromeV2Stable(p) => p.is_stale(),
             Self::VelodromeSlipstream(p) => p.is_stale(),
             Self::KlaySwap(p) => p.is_stale(),
+            Self::Balancer(p) => p.is_stale(),
         }
     }
     pub fn reserves(&self) -> (U256, U256) {
@@ -189,6 +196,7 @@ impl AnyPool {
             Self::VelodromeV2Stable(p) => p.reserves(),
             Self::VelodromeSlipstream(p) => p.reserves(),
             Self::KlaySwap(p) => p.reserves(),
+            Self::Balancer(p) => p.reserves(),
         }
     }
     pub fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
@@ -206,6 +214,7 @@ impl AnyPool {
             Self::VelodromeV2Stable(p) => p.compute_delta(p0, p1),
             Self::VelodromeSlipstream(p) => p.compute_delta(p0, p1),
             Self::KlaySwap(p) => p.compute_delta(p0, p1),
+            Self::Balancer(p) => p.compute_delta(p0, p1),
         }
     }
 
@@ -224,6 +233,7 @@ impl AnyPool {
             Self::VelodromeV2Stable(p) => p.tokens(),
             Self::VelodromeSlipstream(p) => p.tokens(),
             Self::KlaySwap(p) => p.tokens(),
+            Self::Balancer(p) => p.tokens(),
         }
     }
 
@@ -242,6 +252,7 @@ impl AnyPool {
             Self::VelodromeV2Stable(p) => p.refresh(provider).await,
             Self::VelodromeSlipstream(p) => p.refresh(provider).await,
             Self::KlaySwap(p) => p.refresh(provider).await,
+            Self::Balancer(p) => p.refresh(provider).await,
         }
     }
 
@@ -260,6 +271,7 @@ impl AnyPool {
             Self::VelodromeV2Stable(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
             Self::VelodromeSlipstream(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
             Self::KlaySwap(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
+            Self::Balancer(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
         }
     }
 
@@ -278,6 +290,7 @@ impl AnyPool {
             Self::VelodromeV2Stable(p) => p.balance_of(provider, token).await,
             Self::VelodromeSlipstream(p) => p.balance_of(provider, token).await,
             Self::KlaySwap(p) => p.balance_of(provider, token).await,
+            Self::Balancer(p) => p.balance_of(provider, token).await,
         }
     }
 }

@@ -20,6 +20,8 @@ pub mod onchain_v2;
 pub mod onchain_v3;
 pub mod onchain_solidly;
 pub mod klayswap;
+pub mod balancer;
+pub mod messari_v3;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveryConfig {
@@ -60,6 +62,10 @@ pub enum AnyDiscovery {
     KlaySwap(klayswap::KlaySwapDiscovery),
     /// On-chain Solidly/Velodrome-fork factory enumeration (Equilibre on Kava).
     SolidlySwapFactory(onchain_solidly::SolidlySwapFactoryDiscovery),
+    /// Balancer V2 weighted-pool discovery via the Balancer GraphQL API.
+    Balancer(balancer::BalancerDiscovery),
+    /// Uniswap-V3-fork discovery via a Messari-schema subgraph (e.g. SushiSwap V3).
+    MessariV3(messari_v3::MessariV3Discovery),
 }
 
 impl AnyDiscovery {
@@ -83,6 +89,8 @@ impl AnyDiscovery {
             Self::UniswapV3Factory(d) => d.discover(provider, chain).await,
             Self::KlaySwap(d) => d.discover(provider, chain).await,
             Self::SolidlySwapFactory(d) => d.discover(provider, chain).await,
+            Self::Balancer(d) => d.discover(provider, chain).await,
+            Self::MessariV3(d) => d.discover(provider, chain).await,
         }?;
 
         if let Some(allowed) = &config.allowed_tokens {

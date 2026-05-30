@@ -32,6 +32,7 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
         let mut velo_slip = Vec::new();
         let mut uniswap_v4 = Vec::new();
         let mut klayswap = Vec::new();
+        let mut balancer = Vec::new();
 
         for pool in pools.iter_mut() {
             match pool {
@@ -48,6 +49,7 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
                 AnyPool::VelodromeV2Stable(p) => velo_v2_s.push(p),
                 AnyPool::VelodromeSlipstream(p) => velo_slip.push(p),
                 AnyPool::KlaySwap(p) => klayswap.push(p),
+                AnyPool::Balancer(p) => balancer.push(p),
             }
         }
 
@@ -81,9 +83,22 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
                 })
                 .await;
         }
+        if !balancer.is_empty() {
+            use futures::stream::{self, StreamExt};
+            let provider = self.provider.clone();
+            stream::iter(balancer.iter_mut())
+                .for_each_concurrent(16, |p| {
+                    let provider = provider.clone();
+                    async move {
+                        // refresh() already flags the pool stale on failure.
+                        let _ = p.refresh(&provider).await;
+                    }
+                })
+                .await;
+        }
 
         if !uniswap_v2.is_empty() {
-            timeout(Duration::from_secs(30), UniswapV2Pool::refresh_many(&self.provider, uniswap_v2.as_mut_slice()))
+            timeout(Duration::from_secs(45), UniswapV2Pool::refresh_many(&self.provider, uniswap_v2.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during UniswapV2 pool refresh".to_string()))??;
         }

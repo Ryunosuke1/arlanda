@@ -39,6 +39,14 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
         DexEntry::with_env("uniswap_v2", DexFamily::UniswapV2, "A3Np3RQbaBA6oKJgiwDJeo5T3zrYfGHPWFYayMwtNDum", None, "SUBGRAPH_URL"),
         DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV", None, "V3_SUBGRAPH_URL"),
         DexEntry::with_env("uniswap_v4", DexFamily::UniswapV4, "DiYPVdygkfjDWhbxGSqAQxwBKmfKnkWQojqeM2rkLb3G", None, "V4_SUBGRAPH_URL"),
+        // SushiSwap — V2 enumerated on-chain (fast); V3 via Messari subgraph.
+        DexEntry::onchain_v2("sushiswap_v2", SUSHISWAP_V2_FACTORY),
+        DexEntry::with_env("sushiswap_v3", DexFamily::UniswapV3Messari, SUSHISWAP_V3_SUBGRAPH_ID, Some(SUSHISWAP_V3_QUOTER_V2), "SUSHI_V3_SUBGRAPH_URL"),
+        // Sky + Spark: fixed-rate PSM (USDS/DAI ↔ USDC 1:1) and ERC-4626 savings
+        // vault legs (sUSDS↔USDS, sDAI↔DAI). Synthetic — no subgraph/factory.
+        DexEntry::sky("sky_spark"),
+        // Balancer V2 weighted pools — listed via the Balancer GraphQL API.
+        DexEntry::balancer("balancer_v2", BALANCER_V2_VAULT),
     ],
 };
 
@@ -387,6 +395,33 @@ pub const UNISWAP_V3_SUBGRAPH_URL: &str = "https://gateway.thegraph.com/api/1002
 /// Uniswap V3 QuoterV2 — accurate on-chain swap quotes including tick crossing.
 /// Use this instead of the in-memory constant-product approximation when accuracy matters.
 pub const UNISWAP_V3_QUOTER_V2: Address = address!("61fFE014bA17989E743c5F6cB21bF9697530B21e");
+
+// --- SushiSwap (Ethereum) ---
+// V2 is enumerated on-chain via `allPairs` (~4.6k pairs, fast multicall). V3 is
+// listed from a Messari-schema subgraph (Sushi has no Uniswap-schema gateway
+// subgraph), with its on-chain QuoterV2 attached for exact quotes.
+/// SushiSwap V2 factory (UniswapV2 fork, 0.3% fee). ~4.6k pairs via `allPairs`.
+pub const SUSHISWAP_V2_FACTORY: Address = address!("C0AEe478e3658e2610c5F7A4A2E1777cE9e4f2Ac");
+/// SushiSwap V3 QuoterV2. Verified on-chain: `factory()` -> Sushi V3 factory,
+/// `WETH9()` -> WETH. Same QuoterV2 interface as Uniswap V3.
+pub const SUSHISWAP_V3_QUOTER_V2: Address = address!("64e8802FE490fa7cc61d3463958199161Bb608A7");
+/// SushiSwap V3 Ethereum subgraph (Messari `liquidityPools` schema), verified
+/// queryable on the decentralized gateway.
+pub const SUSHISWAP_V3_SUBGRAPH_ID: &str = "2tGWMrDha4164KkFAfkU3rDCtuxGb4q1emXmFdLLzJ8x";
+
+// --- Balancer V2 (Ethereum) ---
+/// Balancer V2 Vault — the singleton entry point for every Balancer pool (same
+/// address on all chains). Pools are listed via the Balancer GraphQL API; exact
+/// quotes use `Vault.queryBatchSwap` via eth_call, and live balances via
+/// `Vault.getPoolTokens`.
+pub const BALANCER_V2_VAULT: Address = address!("BA12222222228d8Ba445958a75a0704d566BF2C8");
+
+// --- Spark / Sky extra instruments (Ethereum) ---
+/// DAI — the legacy Maker stablecoin, bridged to the stable graph via the Maker
+/// litePSM (DAI↔USDC 1:1) and the DaiUsds converter (DAI↔USDS 1:1).
+pub const DAI_ADDRESS: Address = address!("6B175474E89094C44Da98b954EedeAC495271d0F");
+/// Spark sDAI (Savings DAI) — ERC-4626 vault over DAI; rate via `convertToAssets`.
+pub const SDAI_ADDRESS: Address = address!("83F20F44975D03b1b09e64809B757c47f942BEeA");
 
 /// Uniswap V4 singleton PoolManager (mainnet).
 pub const UNISWAP_V4_POOL_MANAGER: Address = address!("000000000004444c5dc75cB358380D2e3dE08A90");

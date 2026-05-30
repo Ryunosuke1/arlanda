@@ -13,6 +13,7 @@
 
 use alloy::primitives::Address;
 
+use crate::engine::Chain;
 use crate::discovery::AnyDiscovery;
 use crate::discovery::uniswap_v2::UniswapV2Discovery;
 use crate::discovery::uniswap_v3::UniswapV3Discovery;
@@ -24,6 +25,9 @@ use crate::discovery::onchain_v2::UniswapV2FactoryDiscovery;
 use crate::discovery::onchain_v3::UniswapV3FactoryDiscovery;
 use crate::discovery::klayswap::KlaySwapDiscovery;
 use crate::discovery::onchain_solidly::SolidlySwapFactoryDiscovery;
+use crate::discovery::sky::SkyDiscovery;
+use crate::discovery::balancer::BalancerDiscovery;
+use crate::discovery::messari_v3::MessariV3Discovery;
 
 /// The swap-math family a DEX belongs to. This is the only thing that needs a
 /// Rust implementation; every fork of a family is expressed purely as a
@@ -34,6 +38,9 @@ pub enum DexFamily {
     UniswapV2,
     /// Concentrated liquidity (Uniswap V3 and forks, e.g. PancakeSwap V3).
     UniswapV3,
+    /// Uniswap-V3-fork served by a Messari-schema subgraph (e.g. SushiSwap V3)
+    /// instead of a Uniswap-schema one. Same on-chain pool/quoter as UniswapV3.
+    UniswapV3Messari,
     /// Uniswap V4 singleton PoolManager + hooks.
     UniswapV4,
     /// Solidly/Velodrome V2 stable+volatile pools (Messari-standardized schema).
@@ -45,6 +52,13 @@ pub enum DexFamily {
     Curve,
     /// KLAYswap (Ozys) — custom constant-product AMM on Kaia, factory-enumerated.
     KlaySwap,
+    /// Sky Protocol + Spark fixed-rate legs (PSM 1:1, ERC-4626 savings vaults).
+    /// Synthetic — discovered from the chain config's token addresses, no
+    /// subgraph or factory.
+    Sky,
+    /// Balancer V2 weighted pools, discovered via the Vault's `PoolRegistered`
+    /// event scan; `factory` carries the Vault address, `from_block` its deploy.
+    Balancer,
 }
 
 /// One DEX deployment on a chain. `const`-constructible so it can live in a
@@ -133,6 +147,24 @@ impl DexEntry {
         }
     }
 
+    /// Sky + Spark synthetic legs (PSM 1:1 + ERC-4626 savings vaults). Built from
+    /// the chain config's token addresses; needs neither subgraph nor factory.
+    pub const fn sky(name: &'static str) -> Self {
+        Self {
+            name, family: DexFamily::Sky, subgraph_id: "", quoter: None,
+            router: None, env_override: None, factory: None, from_block: 0,
+        }
+    }
+
+    /// Balancer V2 — `vault` is the singleton Vault address (the swap/quote
+    /// target). Pools are listed via the Balancer GraphQL API, not a scan.
+    pub const fn balancer(name: &'static str, vault: Address) -> Self {
+        Self {
+            name, family: DexFamily::Balancer, subgraph_id: "", quoter: None,
+            router: None, env_override: None, factory: Some(vault), from_block: 0,
+        }
+    }
+
     /// Resolve the subgraph URL: env override (if set & non-empty) wins,
     /// otherwise build from `subgraph_id`. `None` means the entry is inactive
     /// (no env override and no default subgraph id).
@@ -156,9 +188,16 @@ impl DexEntry {
 /// to the existing `AnyDiscovery` variant for its family, with its subgraph URL
 /// resolved (env override > subgraph id) and the quoter override for V3 forks.
 /// Inactive entries (no URL available) are logged and skipped.
-pub fn build_discoveries(dexes: &[DexEntry], api_key: &str) -> Vec<AnyDiscovery> {
+pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec<AnyDiscovery> {
     let mut out = Vec::new();
     for dex in dexes {
+        // Synthetic families need neither a subgraph nor a factory — they build
+        // their pools from the chain config's token addresses.
+        if dex.family == DexFamily::Sky {
+            tracing::info!("registry: {} (Sky) synthetic discovery enabled", dex.name);
+            out.push(AnyDiscovery::Sky(SkyDiscovery::new(chain)));
+            continue;
+        }
         // On-chain factory enumeration takes precedence (no subgraph needed).
         if let Some(factory) = dex.factory {
             let disc = match dex.family {
@@ -179,6 +218,9 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str) -> Vec<AnyDiscovery>
                 }
                 DexFamily::SolidlyV2 => {
                     Some(AnyDiscovery::SolidlySwapFactory(SolidlySwapFactoryDiscovery::new(factory)))
+                }
+                DexFamily::Balancer => {
+                    Some(AnyDiscovery::Balancer(BalancerDiscovery::new(factory)))
                 }
                 other => {
                     tracing::warn!("registry: {} skipped — on-chain enumeration not supported for {:?}", dex.name, other);
@@ -204,6 +246,13 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str) -> Vec<AnyDiscovery>
                 }
                 AnyDiscovery::UniswapV3(d)
             }
+            DexFamily::UniswapV3Messari => {
+                let mut d = MessariV3Discovery::new(&url);
+                if let Some(q) = dex.quoter {
+                    d = d.with_quoter(q);
+                }
+                AnyDiscovery::MessariV3(d)
+            }
             DexFamily::UniswapV4 => AnyDiscovery::UniswapV4(UniswapV4Discovery::new(&url)),
             DexFamily::SolidlyV2 => {
                 AnyDiscovery::VelodromeV2Messari(VelodromeV2MessariDiscovery::new(&url))
@@ -216,6 +265,11 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str) -> Vec<AnyDiscovery>
                 tracing::warn!("registry: {} (KlaySwap) needs a factory, not a subgraph — skipped", dex.name);
                 continue;
             }
+            DexFamily::Balancer => {
+                tracing::warn!("registry: {} (Balancer) needs a Vault address, not a subgraph — skipped", dex.name);
+                continue;
+            }
+            DexFamily::Sky => unreachable!("Sky handled before the factory/subgraph split"),
         };
         tracing::info!("registry: {} ({:?}) discovery enabled", dex.name, dex.family);
         out.push(disc);
@@ -240,7 +294,7 @@ mod tests {
 
     #[test]
     fn builds_discoveries_per_family() {
-        let disc = build_discoveries(SAMPLE, "test_key");
+        let disc = build_discoveries(SAMPLE, "test_key", Chain::Ethereum);
         assert_eq!(disc.len(), 2);
         assert!(matches!(disc[0], AnyDiscovery::UniswapV3(_)));
         assert!(matches!(disc[1], AnyDiscovery::VelodromeSlipstream(_)));
@@ -255,26 +309,32 @@ mod tests {
 
     #[test]
     fn empty_registry_yields_no_discoveries() {
-        assert!(build_discoveries(&[], "k").is_empty());
+        assert!(build_discoveries(&[], "k", Chain::Ethereum).is_empty());
     }
 
     // Parity guards: the real chain configs must produce the same discovery set
     // the old hardcoded wiring did (env vars unset → defaults from subgraph ids).
     #[test]
     fn sepolia_config_yields_v3_and_v4() {
-        let disc = build_discoveries(crate::constants::SEPOLIA_CONFIG.dexes, "k");
+        let disc = build_discoveries(crate::constants::SEPOLIA_CONFIG.dexes, "k", Chain::Sepolia);
         assert_eq!(disc.len(), 2);
         assert!(matches!(disc[0], AnyDiscovery::UniswapV3(_)));
         assert!(matches!(disc[1], AnyDiscovery::UniswapV4(_)));
     }
 
+    // Ethereum now wires Uniswap V2/V3/V4 (subgraph) + SushiSwap V2/V3 (on-chain)
+    // + Sky/Spark (synthetic) + Balancer V2 (on-chain Vault), in array order.
     #[test]
-    fn ethereum_config_yields_v2_v3_v4() {
-        let disc = build_discoveries(crate::constants::ETHEREUM_CONFIG.dexes, "k");
-        assert_eq!(disc.len(), 3);
+    fn ethereum_config_yields_full_venue_set() {
+        let disc = build_discoveries(crate::constants::ETHEREUM_CONFIG.dexes, "k", Chain::Ethereum);
+        assert_eq!(disc.len(), 7);
         assert!(matches!(disc[0], AnyDiscovery::UniswapV2(_)));
         assert!(matches!(disc[1], AnyDiscovery::UniswapV3(_)));
         assert!(matches!(disc[2], AnyDiscovery::UniswapV4(_)));
+        assert!(matches!(disc[3], AnyDiscovery::UniswapV2Factory(_)));
+        assert!(matches!(disc[4], AnyDiscovery::MessariV3(_)));
+        assert!(matches!(disc[5], AnyDiscovery::Sky(_)));
+        assert!(matches!(disc[6], AnyDiscovery::Balancer(_)));
     }
 
     // Base's velodrome entries are env-only (empty subgraph id) — inactive
@@ -284,7 +344,7 @@ mod tests {
     // flake this.)
     #[test]
     fn base_config_default_has_v3_no_v2_v4() {
-        let disc = build_discoveries(crate::constants::BASE_CONFIG.dexes, "k");
+        let disc = build_discoveries(crate::constants::BASE_CONFIG.dexes, "k", Chain::Base);
         let v3 = disc.iter().filter(|d| matches!(d, AnyDiscovery::UniswapV3(_))).count();
         assert_eq!(v3, 1);
         assert!(!disc.iter().any(|d| matches!(d, AnyDiscovery::UniswapV2(_) | AnyDiscovery::UniswapV4(_))));

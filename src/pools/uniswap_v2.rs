@@ -33,24 +33,64 @@ impl UniswapV2Pool {
         Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, stale: false }
     }
 
-    pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
+    pub async fn refresh_many<P: Provider + Clone>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
         if pools.is_empty() {
             return Ok(());
         }
 
-        for batch in pools.chunks_mut(MULTICALL_BATCH_SIZE) {
-            let multicall = batch.iter().fold(provider.multicall().dynamic(), |multicall, pool| {
-                multicall.add_dynamic(IUniswapV2Pair::new(pool.id, provider).getReserves())
-            });
+        // Run the per-batch `getReserves` multicalls concurrently (bounded) rather
+        // than one wave at a time: with thousands of V2 pools (e.g. SushiSwap's
+        // ~4.6k on Ethereum) a sequential pass blows the refresh timeout. We read
+        // concurrently, then assign back by index. A batch that fails (transient
+        // RPC/429) marks just its pools stale instead of aborting the whole refresh.
+        use futures::stream::{self, StreamExt};
+        const CONCURRENCY: usize = 8;
 
-            let reserves = multicall.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+        let ids: Vec<Address> = pools.iter().map(|p| p.id).collect();
+        let mut batches: Vec<(usize, Vec<Address>)> = Vec::new();
+        let mut start = 0;
+        while start < ids.len() {
+            let end = (start + MULTICALL_BATCH_SIZE).min(ids.len());
+            batches.push((start, ids[start..end].to_vec()));
+            start = end;
+        }
 
-            for (pool, res) in batch.iter_mut().zip(reserves) {
-                let pool = &mut **pool;
-                pool.reserve0 = U256::from(res.reserve0);
-                pool.reserve1 = U256::from(res.reserve1);
-                pool.stale = false;
+        let results = stream::iter(batches)
+            .map(|(start, batch_ids)| {
+                let provider = provider.clone();
+                async move {
+                    let n = batch_ids.len();
+                    let mut mc = provider.multicall().dynamic();
+                    for id in &batch_ids {
+                        mc = mc.add_dynamic(IUniswapV2Pair::new(*id, &provider).getReserves());
+                    }
+                    let res = mc.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()));
+                    (start, n, res)
+                }
+            })
+            .buffer_unordered(CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+
+        let mut failed = 0usize;
+        for (start, n, res) in results {
+            match res {
+                Ok(reserves) => {
+                    for (k, r) in reserves.into_iter().enumerate() {
+                        let pool = &mut *pools[start + k];
+                        pool.reserve0 = U256::from(r.reserve0);
+                        pool.reserve1 = U256::from(r.reserve1);
+                        pool.stale = false;
+                    }
+                }
+                Err(_) => {
+                    failed += n;
+                    for k in 0..n { pools[start + k].stale = true; }
+                }
             }
+        }
+        if failed > 0 {
+            tracing::warn!("UniswapV2 refresh: {} pool(s) marked stale after batch RPC failure", failed);
         }
 
         Ok(())
