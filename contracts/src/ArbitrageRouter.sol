@@ -78,6 +78,22 @@ interface IWrapToken {
     function unwrap(uint256 amount) external returns (uint256);
 }
 
+/// Uniswap-V3-fork SwapRouter whose `exactInputSingle` KEEPS a deadline
+/// (PancakeSwap V3 / DragonSwap), unlike Uniswap's SwapRouter02.
+interface IV3SwapRouterDeadline {
+    struct ExactInputSingleParams {
+        address tokenIn;
+        address tokenOut;
+        uint24 fee;
+        address recipient;
+        uint256 deadline;
+        uint256 amountIn;
+        uint256 amountOutMinimum;
+        uint160 sqrtPriceLimitX96;
+    }
+    function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
+}
+
 /// @title  ArbitrageRouter
 /// @notice Multicall3-style arbitrage executor using Uniswap V4 flash accounting.
 ///
@@ -139,6 +155,10 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
     /// Sentinel: wstETH/weETH-style wrap/unwrap. `data` =
     /// (wrapper, underlying, tokenIn, amountIn). tokenIn == underlying → wrap.
     address constant SWAP_WRAP = address(0x0000000000000000000000000000000000000009);
+    /// Sentinel: Uniswap-V3-fork swap whose `exactInputSingle` KEEPS a deadline
+    /// param (PancakeSwap V3 / DragonSwap). `data` =
+    /// (router, tokenIn, tokenOut, fee, amountIn, deadline); amountIn == 0 → dynamic.
+    address constant SWAP_V3_DEADLINE = address(0x000000000000000000000000000000000000000A);
 
     // ABI-compatible struct for decoding — matches Call3 layout.
     struct Call3Data {
@@ -235,6 +255,8 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
                 _execErc4626(calls[i].data);
             } else if (calls[i].target == SWAP_WRAP) {
                 _execWrap(calls[i].data);
+            } else if (calls[i].target == SWAP_V3_DEADLINE) {
+                _execV3SwapDeadline(calls[i].data);
             } else {
                 _execExternal(calls[i], i);
             }
@@ -493,6 +515,30 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
         } else {
             IWrapToken(wrapper).unwrap(amountIn);
         }
+    }
+
+    /// V3-fork swap whose router keeps a deadline (PancakeSwap V3).
+    /// data: (router, tokenIn, tokenOut, fee, amountIn, deadline). 0 → dynamic.
+    function _execV3SwapDeadline(bytes memory data) internal {
+        (address router, address tokenIn, address tokenOut, uint24 fee, uint256 amountIn, uint256 deadline) =
+            abi.decode(data, (address, address, address, uint24, uint256, uint256));
+        if (amountIn == 0) {
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IERC20(tokenIn).forceApprove(router, amountIn);
+        IV3SwapRouterDeadline(router).exactInputSingle(
+            IV3SwapRouterDeadline.ExactInputSingleParams({
+                tokenIn: tokenIn,
+                tokenOut: tokenOut,
+                fee: fee,
+                recipient: address(this),
+                deadline: deadline,
+                amountIn: amountIn,
+                amountOutMinimum: 0,
+                sqrtPriceLimitX96: 0
+            })
+        );
     }
 
     function _recordSettle(Currency currency, uint256 amount) internal {

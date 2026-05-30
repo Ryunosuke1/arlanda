@@ -23,6 +23,11 @@ contract ArbitrageRouterExecLegsForkTest is Test {
 
     address constant SWAP_ERC4626 = address(0x0000000000000000000000000000000000000008);
     address constant SWAP_WRAP    = address(0x0000000000000000000000000000000000000009);
+    address constant SWAP_V3_DEADLINE = address(0x000000000000000000000000000000000000000A);
+    // PancakeSwap V3 (deadline-keeping exactInputSingle).
+    address constant PANCAKE_V3_ROUTER = 0x1b81D678ffb9C0263b24A97847620C99d213eB14;
+    address constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
+    address constant USDT = 0xdAC17F958D2ee523a2206206994597C13D831ec7;
 
     ArbitrageRouter router;
 
@@ -67,6 +72,25 @@ contract ArbitrageRouterExecLegsForkTest is Test {
 
         // stETH is rebasing (1-2 wei rounding on transfer/wrap); allow a small band.
         assertGt(profit, seed * 999 / 1000, "wstETH round-tripped through wrap/unwrap");
+        assertLe(profit, seed, "no value created");
+    }
+
+    function test_pancake_v3_deadline_round_trip() public {
+        uint256 seed = 3e18;
+        deal(WETH, address(router), seed);
+        uint256 dl = block.timestamp + 3600;
+
+        Call3[] memory calls = new Call3[](2);
+        // WETH -> USDT (0.05% tier), dynamic.
+        calls[0] = Call3({target: SWAP_V3_DEADLINE, data: abi.encode(PANCAKE_V3_ROUTER, WETH, USDT, uint24(500), uint256(0), dl)});
+        // USDT -> WETH (0.05% tier), dynamic.
+        calls[1] = Call3({target: SWAP_V3_DEADLINE, data: abi.encode(PANCAKE_V3_ROUTER, USDT, WETH, uint24(500), uint256(0), dl)});
+
+        uint256 profit = router.multicall(calls, WETH, 0);
+
+        assertEq(IERC20(USDT).balanceOf(address(router)), 0, "USDT fully swapped back");
+        // 2x 0.05% fee + impact; allow ~1% band.
+        assertGt(profit, seed * 99 / 100, "WETH round-tripped through Pancake V3 (deadline)");
         assertLe(profit, seed, "no value created");
     }
 }

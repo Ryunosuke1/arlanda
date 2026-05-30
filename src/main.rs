@@ -214,6 +214,7 @@ fn encode_balancer_swap_call(
     })
 }
 
+fn swap_v3_deadline_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 10; Address::new(b) }
 fn swap_curve_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 7; Address::new(b) }
 fn swap_erc4626_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 8; Address::new(b) }
 fn swap_wrap_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 9; Address::new(b) }
@@ -540,35 +541,28 @@ fn encode_cycle_calldata(
                 });
             }
 
-            DexType::UniswapV3 if has_v4 => {
-                let fee = alloy::primitives::Uint::<24, 1>::from(fee_bps);
-                let data: Vec<u8> = (
-                    v3_swap_router,
-                    leg.token_in,
-                    leg.token_out,
-                    fee,
-                    leg.amount_in,
-                    U256::from(block_deadline),
-                ).abi_encode_params();
-                calls.push(IArbitrageRouter::Call3 {
-                    target: swap_v3_fixed_sentinel(),
-                    data: data.into(),
-                });
-            }
-
             DexType::UniswapV3 => {
                 let fee = alloy::primitives::Uint::<24, 1>::from(fee_bps);
-                let data: Vec<u8> = (
-                    v3_swap_router,
-                    leg.token_in,
-                    leg.token_out,
-                    fee,
-                    U256::from(block_deadline),
-                ).abi_encode_params();
-                calls.push(IArbitrageRouter::Call3 {
-                    target: swap_v3_sentinel(),
-                    data: data.into(),
-                });
+                if exec.router == Some(constants::PANCAKESWAP_V3_ROUTER) {
+                    // PancakeV3 fork: exactInputSingle keeps a deadline. Unified
+                    // (router, tokenIn, tokenOut, fee, amountIn, deadline) where
+                    // amountIn == 0 means dynamic (balanceOf at exec time).
+                    let amt = if has_v4 { leg.amount_in } else { U256::ZERO };
+                    let data: Vec<u8> = (
+                        v3_swap_router, leg.token_in, leg.token_out, fee, amt, U256::from(block_deadline),
+                    ).abi_encode_params();
+                    calls.push(IArbitrageRouter::Call3 { target: swap_v3_deadline_sentinel(), data: data.into() });
+                } else if has_v4 {
+                    let data: Vec<u8> = (
+                        v3_swap_router, leg.token_in, leg.token_out, fee, leg.amount_in, U256::from(block_deadline),
+                    ).abi_encode_params();
+                    calls.push(IArbitrageRouter::Call3 { target: swap_v3_fixed_sentinel(), data: data.into() });
+                } else {
+                    let data: Vec<u8> = (
+                        v3_swap_router, leg.token_in, leg.token_out, fee, U256::from(block_deadline),
+                    ).abi_encode_params();
+                    calls.push(IArbitrageRouter::Call3 { target: swap_v3_sentinel(), data: data.into() });
+                }
             }
 
             DexType::Balancer => {
