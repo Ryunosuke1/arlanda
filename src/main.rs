@@ -1731,6 +1731,8 @@ fn parse_chain() -> Chain {
             "kairos" | "baobab" => Chain::KaiaKairos,
             "kava" => Chain::Kava,
             "kava-testnet" | "kavatestnet" => Chain::KavaTestnet,
+            "tempo" => Chain::Tempo,
+            "tempo-testnet" | "moderato" => Chain::TempoTestnet,
             _ => Chain::Ethereum,
         })
         .unwrap_or(Chain::Ethereum)

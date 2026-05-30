@@ -223,6 +223,37 @@ pub const KAVA_TESTNET_CONFIG: ChainConfig = ChainConfig {
     dexes: &[],
 };
 
+// --- Tempo mainnet (Stripe/Paradigm payments L1; chain id 4217) ---
+// Uniswap V2/V3 (deployed at launch) via on-chain factory enumeration — reuses
+// the existing infra. Tempo has NO native gas token (gas paid in TIP-20
+// stablecoins, tx type 0x54), so the loop anchors at pathUSD, and EXECUTION
+// needs a fee-token adaptation (the standard EIP-1559 broadcast won't work).
+// Addresses verified on-chain (V2 factory = 25 pairs, V3 factory/QuoterV2/router,
+// Multicall3, pathUSD/WETH9 all present).
+pub const TEMPO_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Tempo,
+    weth: address!("20C0000000000000000000000000000000000000"), // pathUSD (quote token; arb anchor — Tempo has no ETH)
+    usdc: address!("20C0000000000000000000000000000000000000"), // pathUSD
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://rpc.tempo.xyz"],
+    dexes: &[
+        DexEntry::onchain_v2("uniswap_v2", TEMPO_UNIV2_FACTORY),
+        DexEntry::onchain_v3("uniswap_v3", TEMPO_UNIV3_FACTORY, TEMPO_UNIV3_QUOTER_V2, 0),
+    ],
+};
+
+// --- Tempo Moderato testnet (chain id 42431) ---
+pub const TEMPO_TESTNET_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::TempoTestnet,
+    weth: address!("20C0000000000000000000000000000000000000"),
+    usdc: address!("20C0000000000000000000000000000000000000"),
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://rpc.moderato.tempo.xyz"],
+    dexes: &[], // verify testnet DEX deployments on-chain before wiring
+};
+
 /// Get the configuration for a specific chain.
 pub fn get_config(chain: Chain) -> &'static ChainConfig {
     match chain {
@@ -236,6 +267,8 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::KaiaKairos => &KAIA_KAIROS_CONFIG,
         Chain::Kava => &KAVA_CONFIG,
         Chain::KavaTestnet => &KAVA_TESTNET_CONFIG,
+        Chain::Tempo => &TEMPO_CONFIG,
+        Chain::TempoTestnet => &TEMPO_TESTNET_CONFIG,
     }
 }
 
@@ -258,6 +291,8 @@ pub fn uniswap_v3_router(chain: Chain) -> Address {
         Chain::Kaia | Chain::KaiaKairos => address!("A324880f884036E3d21a09B90269E1aC57c7EC8a"),
         // Kinetix V3 SwapRouter02 on Kava.
         Chain::Kava | Chain::KavaTestnet => KINETIX_V3_ROUTER,
+        // Uniswap SwapRouter02 on Tempo.
+        Chain::Tempo | Chain::TempoTestnet => TEMPO_SWAP_ROUTER02,
         _ => address!("68b3465833fb72a70ecdf485e0e4c7bd8665fc45"),
     }
 }
@@ -268,6 +303,8 @@ pub fn uniswap_v2_router(chain: Chain) -> Address {
     match chain {
         Chain::Kaia | Chain::KaiaKairos => DRAGONSWAP_V2_ROUTER,
         Chain::Kava | Chain::KavaTestnet => KINETIX_V2_ROUTER,
+        // Tempo's SwapRouter02 handles V2 too (execution not yet supported).
+        Chain::Tempo | Chain::TempoTestnet => TEMPO_SWAP_ROUTER02,
         _ => UNISWAP_V2_ROUTER,
     }
 }
@@ -298,6 +335,16 @@ pub fn solidly_router(chain: Chain) -> Option<Address> {
         _ => None,
     }
 }
+
+// --- Tempo (Uniswap V2/V3 on chain 4217) — verified on-chain.
+/// pathUSD predeploy (the canonical USD quote token; 6 decimals).
+pub const TEMPO_PATHUSD: Address = address!("20C0000000000000000000000000000000000000");
+pub const TEMPO_UNIV2_FACTORY: Address = address!("f9EC577a4E45B5278BB7Cf60FCBc20c3acAef68f");
+pub const TEMPO_UNIV3_FACTORY: Address = address!("24a3d4757E330890A8b8978028c9e58E04611fd6");
+pub const TEMPO_UNIV3_QUOTER_V2: Address = address!("53ab5d7a69db158f621b43ee70423da1e1403c2a");
+/// Uniswap SwapRouter02 on Tempo (handles V2 + V3). NOTE: execution on Tempo is
+/// not yet supported — no native gas token (TIP-20 fee tokens, tx type 0x54).
+pub const TEMPO_SWAP_ROUTER02: Address = address!("7e9d53081e961201837336bcd81f52ae92691a8f");
 
 /// DragonSwap V2 Router (PancakeV2 fork) — same address on Kaia & Kairos. Target
 /// for V2 swap legs in [`crate::registry::DexFamily::UniswapV2`] execution.
