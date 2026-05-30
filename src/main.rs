@@ -214,6 +214,46 @@ fn encode_balancer_swap_call(
     })
 }
 
+fn swap_curve_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 7; Address::new(b) }
+fn swap_erc4626_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 8; Address::new(b) }
+fn swap_wrap_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 9; Address::new(b) }
+
+/// How a Sky-family synthetic leg is executed (all Sky pools share id 0x0, so the
+/// encoder resolves the leg by token pair, not pool id).
+#[derive(Clone, Copy)]
+enum SkyExec {
+    /// ERC-4626 deposit (asset→shares) / redeem (shares→asset).
+    Erc4626 { vault: Address, asset: Address },
+    /// wstETH/weETH-style wrap (underlying→wrapper) / unwrap.
+    Wrap { wrapper: Address, underlying: Address },
+    /// 1:1 PSM (USDS/USDC, DAI converters) — execution not wired yet.
+    Psm,
+}
+
+/// Encode a Curve 2-coin exchange leg. `coin0` is the pool's `coins[0]` (to
+/// derive the int128 i/j). `amount_in = None` → dynamic (balanceOf).
+fn encode_curve_swap_call(pool: Address, coin0: Address, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
+    // i/j are 0 or 1 (2-coin pools); uint256(0|1) is byte-identical to int128(0|1)
+    // in the ABI slot, so we encode them as U256 (the contract decodes int128).
+    let (i, j): (u64, u64) = if token_in == coin0 { (0, 1) } else { (1, 0) };
+    let amount = amount_in.unwrap_or(U256::ZERO);
+    let data: Vec<u8> = (pool, token_in, U256::from(i), U256::from(j), amount).abi_encode_params();
+    IArbitrageRouter::Call3 { target: swap_curve_sentinel(), data: data.into() }
+}
+
+/// Encode an ERC-4626 deposit/redeem leg (direction inferred by the contract
+/// from `token_in`). `amount_in = None` → dynamic.
+fn encode_erc4626_call(vault: Address, asset: Address, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
+    let data: Vec<u8> = (vault, asset, token_in, amount_in.unwrap_or(U256::ZERO)).abi_encode_params();
+    IArbitrageRouter::Call3 { target: swap_erc4626_sentinel(), data: data.into() }
+}
+
+/// Encode a wrap/unwrap leg (direction inferred from `token_in`). None → dynamic.
+fn encode_wrap_call(wrapper: Address, underlying: Address, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
+    let data: Vec<u8> = (wrapper, underlying, token_in, amount_in.unwrap_or(U256::ZERO)).abi_encode_params();
+    IArbitrageRouter::Call3 { target: swap_wrap_sentinel(), data: data.into() }
+}
+
 // ---------------------------------------------------------------------------
 // Uniswap V4 swap encoding
 // ---------------------------------------------------------------------------
@@ -284,6 +324,8 @@ fn build_v4_keys(pools: &[arlanda::pool::AnyPool]) -> HashMap<Address, V4Key> {
 struct PoolExec {
     router: Option<Address>,
     balancer: Option<(Address, alloy::primitives::B256)>,
+    /// Curve pool's `coins[0]` — to derive the int128 i/j for `exchange`.
+    curve_coin0: Option<Address>,
 }
 
 /// Build a `pool_id → PoolExec` lookup from the route's pool snapshots.
@@ -292,9 +334,10 @@ fn build_pool_exec(pools: &[arlanda::pool::AnyPool]) -> HashMap<Address, PoolExe
     let mut m = HashMap::new();
     for p in pools {
         match p {
-            AnyPool::UniswapV2(u) => { m.insert(u.id, PoolExec { router: u.router, balancer: None }); }
-            AnyPool::UniswapV3(u) => { m.insert(u.id, PoolExec { router: u.router, balancer: None }); }
-            AnyPool::Balancer(b) => { m.insert(b.id, PoolExec { router: None, balancer: Some((b.vault, b.pool_id)) }); }
+            AnyPool::UniswapV2(u) => { m.insert(u.id, PoolExec { router: u.router, ..Default::default() }); }
+            AnyPool::UniswapV3(u) => { m.insert(u.id, PoolExec { router: u.router, ..Default::default() }); }
+            AnyPool::Balancer(b) => { m.insert(b.id, PoolExec { balancer: Some((b.vault, b.pool_id)), ..Default::default() }); }
+            AnyPool::Curve(c) => { m.insert(c.id, PoolExec { curve_coin0: Some(c.tokens[0]), ..Default::default() }); }
             _ => {}
         }
     }
@@ -308,6 +351,38 @@ static POOL_EXEC: std::sync::OnceLock<HashMap<Address, PoolExec>> = std::sync::O
 
 fn pool_exec_lookup(pool_id: Address) -> PoolExec {
     POOL_EXEC.get().and_then(|m| m.get(&pool_id).copied()).unwrap_or_default()
+}
+
+/// Sky-family legs all carry id 0x0, so they're keyed by their (sorted) token
+/// pair instead. Populated in `main()` alongside `POOL_EXEC`.
+static SKY_EXEC: std::sync::OnceLock<HashMap<(Address, Address), SkyExec>> = std::sync::OnceLock::new();
+
+fn sky_pair_key(a: Address, b: Address) -> (Address, Address) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+fn sky_exec_lookup(token_in: Address, token_out: Address) -> Option<SkyExec> {
+    SKY_EXEC.get().and_then(|m| m.get(&sky_pair_key(token_in, token_out)).copied())
+}
+
+fn build_sky_exec(pools: &[arlanda::pool::AnyPool]) -> HashMap<(Address, Address), SkyExec> {
+    use arlanda::pool::AnyPool;
+    use arlanda::pools::sky::RateKind;
+    let mut m = HashMap::new();
+    for p in pools {
+        if let AnyPool::Sky(s) = p {
+            let ex = if s.rate.is_none() {
+                SkyExec::Psm
+            } else {
+                match s.rate_kind {
+                    RateKind::ConvertToAssets => SkyExec::Erc4626 { vault: s.tokens[0], asset: s.tokens[1] },
+                    RateKind::OneArg(_) | RateKind::NoArg(_) => SkyExec::Wrap { wrapper: s.tokens[0], underlying: s.tokens[1] },
+                }
+            };
+            m.insert(sky_pair_key(s.tokens[0], s.tokens[1]), ex);
+        }
+    }
+    m
 }
 
 /// Encode a single V4 swap as a poolManager-target `Call3`. Exact-input is
@@ -503,6 +578,23 @@ fn encode_cycle_calldata(
                 match encode_balancer_swap_call(exec.balancer, leg.token_in, leg.token_out, amt, block_deadline) {
                     Some(call) => calls.push(call),
                     None => eprintln!("WARN: Balancer pool {:?} missing vault/poolId — skipping leg", leg.pool_id),
+                }
+            }
+
+            DexType::Curve => {
+                let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                match exec.curve_coin0 {
+                    Some(coin0) => calls.push(encode_curve_swap_call(leg.pool_id, coin0, leg.token_in, amt)),
+                    None => eprintln!("WARN: Curve pool {:?} missing coin0 — skipping leg", leg.pool_id),
+                }
+            }
+
+            DexType::Sky => {
+                let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                match sky_exec_lookup(leg.token_in, leg.token_out) {
+                    Some(SkyExec::Erc4626 { vault, asset }) => calls.push(encode_erc4626_call(vault, asset, leg.token_in, amt)),
+                    Some(SkyExec::Wrap { wrapper, underlying }) => calls.push(encode_wrap_call(wrapper, underlying, leg.token_in, amt)),
+                    Some(SkyExec::Psm) | None => eprintln!("WARN: Sky leg {:?}→{:?} not executable (PSM/unknown) — skipping", leg.token_in, leg.token_out),
                 }
             }
 
@@ -922,6 +1014,16 @@ fn encode_merged_cycles(
                         tracing::debug!("encode_merged_cycles: Balancer pool {:?} missing vault/poolId", leg.pool_id);
                     }
                 }
+                DexType::Curve => {
+                    if let Some(coin0) = exec.curve_coin0 {
+                        calls.push(encode_curve_swap_call(leg.pool_id, coin0, leg.token_in, Some(leg.amount_in)));
+                    }
+                }
+                DexType::Sky => match sky_exec_lookup(leg.token_in, leg.token_out) {
+                    Some(SkyExec::Erc4626 { vault, asset }) => calls.push(encode_erc4626_call(vault, asset, leg.token_in, Some(leg.amount_in))),
+                    Some(SkyExec::Wrap { wrapper, underlying }) => calls.push(encode_wrap_call(wrapper, underlying, leg.token_in, Some(leg.amount_in))),
+                    _ => tracing::debug!("encode_merged_cycles: Sky leg not executable"),
+                },
                 _ => {
                     tracing::debug!("encode_merged_cycles: skipping unsupported dex_type for pool {:?}", leg.pool_id);
                 }
@@ -2253,9 +2355,11 @@ async fn main() {
     match engine.find_best_route(chain, profit_token).await {
         Ok(report) => {
             println!("Engine route found. cycles={} estimated_profit={}", report.instructions.len(), report.estimated_net_profit);
-            // Per-pool execution overrides (Sushi router, Balancer vault/poolId)
-            // for the encoders, set before any calldata is built.
+            // Per-pool execution overrides (Sushi router, Balancer vault/poolId,
+            // Curve coin0) + Sky-family token-pair exec map, set before any
+            // calldata is built.
             let _ = POOL_EXEC.set(build_pool_exec(&report.pools));
+            let _ = SKY_EXEC.set(build_sky_exec(&report.pools));
             for (i, cycle) in report.instructions.iter().enumerate() {
                 println!("Cycle {}: steps={}", i, cycle.len());
                 for step in cycle {
@@ -2382,6 +2486,38 @@ mod tests {
 
         // No (vault, poolId) → None (leg skipped, not a panic).
         assert!(encode_balancer_swap_call(None, tin, tout, None, 99).is_none());
+    }
+
+    /// Curve / ERC-4626 / wrap legs encode their sentinel + the exact tuple the
+    /// contract decodes. Curve i/j are derived from coin0 and encoded as U256
+    /// (byte-identical to int128 for 0/1).
+    #[test]
+    fn exec_legs_encode_sentinels_and_payloads() {
+        let pool: Address = "0x00000000000000000000000000000000000000aa".parse().unwrap();
+        let coin0: Address = "0x1111111111111111111111111111111111111111".parse().unwrap();
+        let coin1: Address = "0x2222222222222222222222222222222222222222".parse().unwrap();
+
+        // Curve: token_in == coin0 -> i=0, j=1.
+        let c = encode_curve_swap_call(pool, coin0, coin0, Some(U256::from(7u64)));
+        assert_eq!(c.target, swap_curve_sentinel());
+        let exp_c: Vec<u8> = (pool, coin0, U256::ZERO, U256::from(1u64), U256::from(7u64)).abi_encode_params();
+        assert_eq!(c.data.as_ref(), exp_c.as_slice());
+        // token_in == coin1 -> i=1, j=0.
+        let c2 = encode_curve_swap_call(pool, coin0, coin1, None);
+        let exp_c2: Vec<u8> = (pool, coin1, U256::from(1u64), U256::ZERO, U256::ZERO).abi_encode_params();
+        assert_eq!(c2.data.as_ref(), exp_c2.as_slice());
+
+        // ERC-4626: (vault, asset, tokenIn, amount).
+        let e = encode_erc4626_call(coin0, coin1, coin1, Some(U256::from(5u64)));
+        assert_eq!(e.target, swap_erc4626_sentinel());
+        let exp_e: Vec<u8> = (coin0, coin1, coin1, U256::from(5u64)).abi_encode_params();
+        assert_eq!(e.data.as_ref(), exp_e.as_slice());
+
+        // Wrap: (wrapper, underlying, tokenIn, amount); None -> dynamic 0.
+        let w = encode_wrap_call(coin0, coin1, coin0, None);
+        assert_eq!(w.target, swap_wrap_sentinel());
+        let exp_w: Vec<u8> = (coin0, coin1, coin0, U256::ZERO).abi_encode_params();
+        assert_eq!(w.data.as_ref(), exp_w.as_slice());
     }
 
     /// The contract decodes `_execV4Swap` data as
