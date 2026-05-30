@@ -61,6 +61,23 @@ interface IBalancerVault {
     ) external payable returns (uint256 amountCalculated);
 }
 
+/// Curve StableSwap 2-coin exchange (NG and classic share this `int128` ABI).
+interface ICurveExchange {
+    function exchange(int128 i, int128 j, uint256 dx, uint256 min_dy) external returns (uint256);
+}
+
+/// ERC-4626 tokenized vault (savings tokens: sfrxETH, scrvUSD, sUSDe, …).
+interface IERC4626Vault {
+    function deposit(uint256 assets, address receiver) external returns (uint256 shares);
+    function redeem(uint256 shares, address receiver, address owner) external returns (uint256 assets);
+}
+
+/// Lido-style wrapper (wstETH `wrap`/`unwrap`; ether.fi weETH same selectors).
+interface IWrapToken {
+    function wrap(uint256 amount) external returns (uint256);
+    function unwrap(uint256 amount) external returns (uint256);
+}
+
 /// @title  ArbitrageRouter
 /// @notice Multicall3-style arbitrage executor using Uniswap V4 flash accounting.
 ///
@@ -113,6 +130,15 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
     /// (vault, poolId, tokenIn, tokenOut, amountIn, deadline) — amountIn == 0
     /// swaps the full current balance of tokenIn (dynamic), else the fixed amount.
     address constant SWAP_BALANCER = address(0x0000000000000000000000000000000000000006);
+    /// Sentinel: Curve StableSwap exchange. `data` =
+    /// (pool, tokenIn, int128 i, int128 j, amountIn) — amountIn == 0 → dynamic.
+    address constant SWAP_CURVE = address(0x0000000000000000000000000000000000000007);
+    /// Sentinel: ERC-4626 deposit/redeem. `data` = (vault, asset, tokenIn, amountIn).
+    /// tokenIn == asset → deposit (asset→shares); tokenIn == vault → redeem.
+    address constant SWAP_ERC4626 = address(0x0000000000000000000000000000000000000008);
+    /// Sentinel: wstETH/weETH-style wrap/unwrap. `data` =
+    /// (wrapper, underlying, tokenIn, amountIn). tokenIn == underlying → wrap.
+    address constant SWAP_WRAP = address(0x0000000000000000000000000000000000000009);
 
     // ABI-compatible struct for decoding — matches Call3 layout.
     struct Call3Data {
@@ -203,6 +229,12 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
                 _execV2Swap(calls[i].data, true);
             } else if (calls[i].target == SWAP_BALANCER) {
                 _execBalancerSwap(calls[i].data);
+            } else if (calls[i].target == SWAP_CURVE) {
+                _execCurveSwap(calls[i].data);
+            } else if (calls[i].target == SWAP_ERC4626) {
+                _execErc4626(calls[i].data);
+            } else if (calls[i].target == SWAP_WRAP) {
+                _execWrap(calls[i].data);
             } else {
                 _execExternal(calls[i], i);
             }
@@ -413,6 +445,54 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
             0,        // limit (min out for GIVEN_IN); profit gated at unlock end
             deadline
         );
+    }
+
+    /// Curve 2-coin exchange. data: (pool, tokenIn, int128 i, int128 j, amountIn)
+    ///   amountIn == 0 → swap the full current balanceOf(tokenIn) (dynamic).
+    function _execCurveSwap(bytes memory data) internal {
+        (address pool, address tokenIn, int128 i, int128 j, uint256 amountIn) =
+            abi.decode(data, (address, address, int128, int128, uint256));
+        if (amountIn == 0) {
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IERC20(tokenIn).forceApprove(pool, amountIn);
+        ICurveExchange(pool).exchange(i, j, amountIn, 0);
+    }
+
+    /// ERC-4626 deposit (asset→shares) or redeem (shares→asset), keyed by tokenIn.
+    /// data: (vault, asset, tokenIn, amountIn). amountIn == 0 → full balance.
+    function _execErc4626(bytes memory data) internal {
+        (address vault, address asset, address tokenIn, uint256 amountIn) =
+            abi.decode(data, (address, address, address, uint256));
+        if (amountIn == 0) {
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        if (tokenIn == asset) {
+            IERC20(asset).forceApprove(vault, amountIn);
+            IERC4626Vault(vault).deposit(amountIn, address(this));
+        } else {
+            // tokenIn == vault shares: redeem to the underlying (burns our shares).
+            IERC4626Vault(vault).redeem(amountIn, address(this), address(this));
+        }
+    }
+
+    /// wstETH/weETH-style wrap (underlying→wrapper) or unwrap, keyed by tokenIn.
+    /// data: (wrapper, underlying, tokenIn, amountIn). amountIn == 0 → full balance.
+    function _execWrap(bytes memory data) internal {
+        (address wrapper, address underlying, address tokenIn, uint256 amountIn) =
+            abi.decode(data, (address, address, address, uint256));
+        if (amountIn == 0) {
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        if (tokenIn == underlying) {
+            IERC20(underlying).forceApprove(wrapper, amountIn);
+            IWrapToken(wrapper).wrap(amountIn);
+        } else {
+            IWrapToken(wrapper).unwrap(amountIn);
+        }
     }
 
     function _recordSettle(Currency currency, uint256 amount) internal {
