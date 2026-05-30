@@ -1133,13 +1133,19 @@ async fn broadcast_cycles_parallel(
     // realistic gas limit) ourselves: the RPC admits a tx only if
     // balance >= gas_limit * max_fee_per_gas + value, and alloy's default filler
     // pairs an aggressive max_fee with our 12M ceiling, which overshoots a
-    // modestly-funded testnet wallet. ~2M gas covers a 2-hop V4 arb with room.
+    // modestly-funded testnet wallet. Default 8M gas: a thin-liquidity V4 arb can
+    // cross many ticks per hop — a 2-hop Sepolia cycle measured ~4.6M gas (221
+    // swap logs) and reverted at a 5M cap (the inner settle `transfer` was gas-
+    // starved by the 63/64 rule, surfacing as a WrappedError, not a clean OOG).
+    // Leave headroom; override with GAS_LIMIT for tighter pools or low balances.
     let base_fee = latest.as_ref()
         .and_then(|b| b.header.base_fee_per_gas)
         .unwrap_or(2_000_000_000) as u128;
     let prio: u128 = 1_500_000_000;
     let max_fee = base_fee * 2 + prio;
-    const GAS_LIMIT: u64 = 2_000_000;
+    let gas_limit: u64 = std::env::var("GAS_LIMIT").ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8_000_000);
 
     let pool_info = &report.pool_info;
     let v4_keys = build_v4_keys(&report.pools);
@@ -1161,7 +1167,7 @@ async fn broadcast_cycles_parallel(
                 from: Some(from),
                 to: Some(TxKind::Call(router)),
                 input: TransactionInput::new(data.into()),
-                gas: Some(GAS_LIMIT),
+                gas: Some(gas_limit),
                 nonce: Some(nonce),
                 max_fee_per_gas: Some(max_fee),
                 max_priority_fee_per_gas: Some(prio),
@@ -1744,7 +1750,7 @@ fn wire_discovery<P: Provider + Clone + 'static>(
     config: &constants::ChainConfig,
     chain: Chain,
 ) {
-    let discoveries = arlanda::registry::build_discoveries(config.dexes, "REDACTED");
+    let discoveries = arlanda::registry::build_discoveries(config.dexes, "REDACTED", chain);
     let n_disc = discoveries.len();
     for disc in discoveries {
         engine.add_discovery(disc);

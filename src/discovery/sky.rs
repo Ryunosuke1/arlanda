@@ -61,6 +61,23 @@ impl PoolDiscovery for SkyDiscovery {
             pools.push(AnyPool::Sky(SkyPool::susds_usds_pair(chain, susds, usds, susds_dec, usds_dec, U256::from(RAY))));
         }
 
+        // 3. Spark + Maker (Ethereum only): DAI bridges into the stable graph via
+        //    the litePSM (DAI↔USDC 1:1) and DaiUsds converter (USDS↔DAI 1:1), and
+        //    sDAI is an ERC-4626 savings vault over DAI (variable rate, like sUSDS).
+        if chain == Chain::Ethereum {
+            use crate::constants::{DAI_ADDRESS, SDAI_ADDRESS};
+            if let Some(usdc) = self.usdc_address {
+                // litePSM: DAI (18) ↔ USDC (6), 1:1, fee 0.
+                pools.push(AnyPool::Sky(SkyPool::usds_usdc_pair(chain, DAI_ADDRESS, usdc, 18, usdc_dec)));
+            }
+            if let Some(usds) = self.usds_address {
+                // DaiUsds converter: USDS (18) ↔ DAI (18), 1:1.
+                pools.push(AnyPool::Sky(SkyPool::usds_usdc_pair(chain, usds, DAI_ADDRESS, 18, 18)));
+            }
+            // sDAI (18) ↔ DAI (18), ERC-4626 variable rate (sDAI as token0).
+            pools.push(AnyPool::Sky(SkyPool::susds_usds_pair(chain, SDAI_ADDRESS, DAI_ADDRESS, 18, 18, U256::from(RAY))));
+        }
+
         Ok(pools)
     }
 }
