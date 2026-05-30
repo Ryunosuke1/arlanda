@@ -179,6 +179,41 @@ fn swap_v3_fixed_sentinel() -> Address {
     Address::new(b)
 }
 
+/// Sentinel for a Balancer V2 swap via the Vault. One sentinel covers both
+/// variants: data = (vault, poolId, tokenIn, tokenOut, amountIn, deadline) where
+/// amountIn == 0 means dynamic (swap the full current balanceOf(tokenIn)).
+fn swap_balancer_sentinel() -> Address {
+    let mut b = [0u8; 20];
+    b[19] = 6;
+    Address::new(b)
+}
+
+/// Encode a Balancer V2 swap leg as a SWAP_BALANCER `Call3`. `amount_in = None`
+/// → dynamic (contract reads balanceOf at exec time); `Some(a)` → fixed `a`.
+/// Returns None if the pool carries no (vault, poolId).
+fn encode_balancer_swap_call(
+    balancer: Option<(Address, alloy::primitives::B256)>,
+    token_in: Address,
+    token_out: Address,
+    amount_in: Option<U256>,
+    block_deadline: u64,
+) -> Option<IArbitrageRouter::Call3> {
+    let (vault, pool_id) = balancer?;
+    let amount = amount_in.unwrap_or(U256::ZERO);
+    let data: Vec<u8> = (
+        vault,
+        pool_id,
+        token_in,
+        token_out,
+        amount,
+        U256::from(block_deadline),
+    ).abi_encode_params();
+    Some(IArbitrageRouter::Call3 {
+        target: swap_balancer_sentinel(),
+        data: data.into(),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Uniswap V4 swap encoding
 // ---------------------------------------------------------------------------
@@ -240,6 +275,39 @@ fn build_v4_keys(pools: &[arlanda::pool::AnyPool]) -> HashMap<Address, V4Key> {
         }
     }
     m
+}
+
+/// Per-pool execution metadata not captured by `pool_info`/`v4_keys`: the V2/V3
+/// fork swap router (SushiSwap etc. — `None` = the chain's default Uniswap
+/// router) and, for Balancer pools, the (Vault, poolId) the swap leg targets.
+#[derive(Clone, Copy, Default)]
+struct PoolExec {
+    router: Option<Address>,
+    balancer: Option<(Address, alloy::primitives::B256)>,
+}
+
+/// Build a `pool_id → PoolExec` lookup from the route's pool snapshots.
+fn build_pool_exec(pools: &[arlanda::pool::AnyPool]) -> HashMap<Address, PoolExec> {
+    use arlanda::pool::AnyPool;
+    let mut m = HashMap::new();
+    for p in pools {
+        match p {
+            AnyPool::UniswapV2(u) => { m.insert(u.id, PoolExec { router: u.router, balancer: None }); }
+            AnyPool::UniswapV3(u) => { m.insert(u.id, PoolExec { router: u.router, balancer: None }); }
+            AnyPool::Balancer(b) => { m.insert(b.id, PoolExec { router: None, balancer: Some((b.vault, b.pool_id)) }); }
+            _ => {}
+        }
+    }
+    m
+}
+
+/// Per-pool execution overrides for the current route, populated once in `main()`
+/// after the route is solved (and before any calldata is encoded). The encoders
+/// read it by pool id rather than threading it through every signature.
+static POOL_EXEC: std::sync::OnceLock<HashMap<Address, PoolExec>> = std::sync::OnceLock::new();
+
+fn pool_exec_lookup(pool_id: Address) -> PoolExec {
+    POOL_EXEC.get().and_then(|m| m.get(&pool_id).copied()).unwrap_or_default()
 }
 
 /// Encode a single V4 swap as a poolManager-target `Call3`. Exact-input is
@@ -351,6 +419,10 @@ fn encode_cycle_calldata(
                 (DexType::UniswapV2, 0)
             }
         };
+        // Per-pool execution overrides: fork swap router (Sushi) / Balancer ids.
+        let exec = pool_exec_lookup(leg.pool_id);
+        let v2_router = exec.router.unwrap_or(constants::UNISWAP_V2_ROUTER);
+        let v3_swap_router = exec.router.unwrap_or_else(v3_router);
 
         match dex_type {
             DexType::UniswapV4 => {
@@ -364,7 +436,7 @@ fn encode_cycle_calldata(
                 // Fixed-amount: consume exactly leg.amount_in so the V4 settle
                 // reserve is preserved (see has_v4 note above).
                 let data: Vec<u8> = (
-                    constants::UNISWAP_V2_ROUTER,
+                    v2_router,
                     leg.token_in,
                     leg.token_out,
                     leg.amount_in,
@@ -382,7 +454,7 @@ fn encode_cycle_calldata(
                 // mismatch between pre-encoded amount_in and the actual amount
                 // available from the previous hop's swap output.
                 let data: Vec<u8> = (
-                    constants::UNISWAP_V2_ROUTER,
+                    v2_router,
                     leg.token_in,
                     leg.token_out,
                     U256::from(block_deadline),
@@ -396,7 +468,7 @@ fn encode_cycle_calldata(
             DexType::UniswapV3 if has_v4 => {
                 let fee = alloy::primitives::Uint::<24, 1>::from(fee_bps);
                 let data: Vec<u8> = (
-                    v3_router(),
+                    v3_swap_router,
                     leg.token_in,
                     leg.token_out,
                     fee,
@@ -412,7 +484,7 @@ fn encode_cycle_calldata(
             DexType::UniswapV3 => {
                 let fee = alloy::primitives::Uint::<24, 1>::from(fee_bps);
                 let data: Vec<u8> = (
-                    v3_router(),
+                    v3_swap_router,
                     leg.token_in,
                     leg.token_out,
                     fee,
@@ -422,6 +494,16 @@ fn encode_cycle_calldata(
                     target: swap_v3_sentinel(),
                     data: data.into(),
                 });
+            }
+
+            DexType::Balancer => {
+                // Fixed amount when the cycle has a V4 leg (preserve the V4 settle
+                // reserve, like the V2/V3 arms); dynamic balanceOf otherwise.
+                let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                match encode_balancer_swap_call(exec.balancer, leg.token_in, leg.token_out, amt, block_deadline) {
+                    Some(call) => calls.push(call),
+                    None => eprintln!("WARN: Balancer pool {:?} missing vault/poolId — skipping leg", leg.pool_id),
+                }
             }
 
             _ => {
@@ -797,6 +879,7 @@ fn encode_merged_cycles(
                 .get(&leg.pool_id)
                 .copied()
                 .unwrap_or((DexType::UniswapV2, 0));
+            let exec = pool_exec_lookup(leg.pool_id);
             match dex_type {
                 DexType::UniswapV4 => {
                     match v4_keys.get(&leg.pool_id) {
@@ -806,7 +889,7 @@ fn encode_merged_cycles(
                 }
                 DexType::UniswapV2 => {
                     let data: Vec<u8> = (
-                        constants::UNISWAP_V2_ROUTER,
+                        exec.router.unwrap_or(constants::UNISWAP_V2_ROUTER),
                         leg.token_in,
                         leg.token_out,
                         leg.amount_in,
@@ -820,7 +903,7 @@ fn encode_merged_cycles(
                 DexType::UniswapV3 => {
                     let fee = alloy::primitives::Uint::<24, 1>::from(fee_bps);
                     let data: Vec<u8> = (
-                        v3_router(),
+                        exec.router.unwrap_or_else(v3_router),
                         leg.token_in,
                         leg.token_out,
                         fee,
@@ -831,6 +914,13 @@ fn encode_merged_cycles(
                         target: swap_v3_fixed_sentinel(),
                         data: data.into(),
                     });
+                }
+                DexType::Balancer => {
+                    if let Some(call) = encode_balancer_swap_call(exec.balancer, leg.token_in, leg.token_out, Some(leg.amount_in), block_deadline) {
+                        calls.push(call);
+                    } else {
+                        tracing::debug!("encode_merged_cycles: Balancer pool {:?} missing vault/poolId", leg.pool_id);
+                    }
                 }
                 _ => {
                     tracing::debug!("encode_merged_cycles: skipping unsupported dex_type for pool {:?}", leg.pool_id);
@@ -2163,6 +2253,9 @@ async fn main() {
     match engine.find_best_route(chain, profit_token).await {
         Ok(report) => {
             println!("Engine route found. cycles={} estimated_profit={}", report.instructions.len(), report.estimated_net_profit);
+            // Per-pool execution overrides (Sushi router, Balancer vault/poolId)
+            // for the encoders, set before any calldata is built.
+            let _ = POOL_EXEC.set(build_pool_exec(&report.pools));
             for (i, cycle) in report.instructions.iter().enumerate() {
                 println!("Cycle {}: steps={}", i, cycle.len());
                 for step in cycle {
@@ -2234,6 +2327,61 @@ mod tests {
             tick_spacing: 60,
             hooks: Address::ZERO,
         }
+    }
+
+    /// SushiSwap pools carry their own swap router (V2/V3 forks share Uniswap's
+    /// DexType); Balancer pools carry the (Vault, poolId) the leg targets.
+    #[test]
+    fn build_pool_exec_tags_sushi_router_and_balancer_ids() {
+        use arlanda::pool::AnyPool;
+        use arlanda::engine::Chain;
+        use alloy::primitives::B256;
+        let pid_v3: Address = "0x00000000000000000000000000000000000000aa".parse().unwrap();
+        let pid_v2: Address = "0x00000000000000000000000000000000000000cc".parse().unwrap();
+        let pid_bal: Address = "0x00000000000000000000000000000000000000bb".parse().unwrap();
+        let t0: Address = "0x1111111111111111111111111111111111111111".parse().unwrap();
+        let t1: Address = "0x2222222222222222222222222222222222222222".parse().unwrap();
+        let bal_pool_id = B256::repeat_byte(0x11);
+
+        let v3 = arlanda::pools::UniswapV3Pool::new(Chain::Ethereum, pid_v3, t0, t1, 18, 18, U256::ZERO, 0, 0, 3000)
+            .with_router(constants::SUSHISWAP_V3_ROUTER);
+        let v2 = arlanda::pools::UniswapV2Pool::new(Chain::Ethereum, pid_v2, t0, t1, 18, 18, U256::ZERO, U256::ZERO)
+            .with_router(constants::SUSHISWAP_V2_ROUTER);
+        let uni = arlanda::pools::UniswapV2Pool::new(Chain::Ethereum, "0x00000000000000000000000000000000000000dd".parse().unwrap(), t0, t1, 18, 18, U256::ZERO, U256::ZERO);
+        let bal = arlanda::pools::BalancerPool::new(Chain::Ethereum, constants::BALANCER_V2_VAULT, bal_pool_id, pid_bal, t0, t1, 18, 18, U256::from(1u64), U256::from(1u64), U256::from(5u64), U256::from(5u64), U256::from(3_000_000_000_000_000u128));
+
+        let m = build_pool_exec(&[AnyPool::UniswapV3(v3), AnyPool::UniswapV2(v2), AnyPool::UniswapV2(uni.clone()), AnyPool::Balancer(bal)]);
+        assert_eq!(m.get(&pid_v3).unwrap().router, Some(constants::SUSHISWAP_V3_ROUTER));
+        assert_eq!(m.get(&pid_v2).unwrap().router, Some(constants::SUSHISWAP_V2_ROUTER));
+        assert_eq!(m.get(&uni.id).unwrap().router, None, "plain Uniswap pool has no router override");
+        let (vault, pid) = m.get(&pid_bal).unwrap().balancer.unwrap();
+        assert_eq!(vault, constants::BALANCER_V2_VAULT);
+        assert_eq!(pid, bal_pool_id);
+    }
+
+    /// A Balancer leg encodes the SWAP_BALANCER sentinel and the exact
+    /// (vault, poolId, tokenIn, tokenOut, amountIn, deadline) tuple the contract
+    /// decodes. `None` amount → dynamic (0); `Some(a)` → fixed.
+    #[test]
+    fn balancer_swap_call_encodes_sentinel_and_payload() {
+        use alloy::primitives::B256;
+        let vault = constants::BALANCER_V2_VAULT;
+        let pool_id = B256::repeat_byte(0x22);
+        let tin: Address = "0x1111111111111111111111111111111111111111".parse().unwrap();
+        let tout: Address = "0x2222222222222222222222222222222222222222".parse().unwrap();
+
+        let call = encode_balancer_swap_call(Some((vault, pool_id)), tin, tout, Some(U256::from(1234u64)), 99).unwrap();
+        assert_eq!(call.target, swap_balancer_sentinel());
+        let expected: Vec<u8> = (vault, pool_id, tin, tout, U256::from(1234u64), U256::from(99u64)).abi_encode_params();
+        assert_eq!(call.data.as_ref(), expected.as_slice());
+
+        // None => dynamic: amountIn encoded as 0.
+        let dyn_call = encode_balancer_swap_call(Some((vault, pool_id)), tin, tout, None, 99).unwrap();
+        let dyn_expected: Vec<u8> = (vault, pool_id, tin, tout, U256::ZERO, U256::from(99u64)).abi_encode_params();
+        assert_eq!(dyn_call.data.as_ref(), dyn_expected.as_slice());
+
+        // No (vault, poolId) → None (leg skipped, not a panic).
+        assert!(encode_balancer_swap_call(None, tin, tout, None, 99).is_none());
     }
 
     /// The contract decodes `_execV4Swap` data as

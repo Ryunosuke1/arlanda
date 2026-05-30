@@ -40,8 +40,9 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
         DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV", None, "V3_SUBGRAPH_URL"),
         DexEntry::with_env("uniswap_v4", DexFamily::UniswapV4, "DiYPVdygkfjDWhbxGSqAQxwBKmfKnkWQojqeM2rkLb3G", None, "V4_SUBGRAPH_URL"),
         // SushiSwap — V2 enumerated on-chain (fast); V3 via Messari subgraph.
-        DexEntry::onchain_v2("sushiswap_v2", SUSHISWAP_V2_FACTORY),
-        DexEntry::with_env("sushiswap_v3", DexFamily::UniswapV3Messari, SUSHISWAP_V3_SUBGRAPH_ID, Some(SUSHISWAP_V3_QUOTER_V2), "SUSHI_V3_SUBGRAPH_URL"),
+        // Each carries its own swap router so the execution leg hits Sushi's pool.
+        DexEntry::onchain_v2("sushiswap_v2", SUSHISWAP_V2_FACTORY).with_router(SUSHISWAP_V2_ROUTER),
+        DexEntry::with_env("sushiswap_v3", DexFamily::UniswapV3Messari, SUSHISWAP_V3_SUBGRAPH_ID, Some(SUSHISWAP_V3_QUOTER_V2), "SUSHI_V3_SUBGRAPH_URL").with_router(SUSHISWAP_V3_ROUTER),
         // Sky + Spark: fixed-rate PSM (USDS/DAI ↔ USDC 1:1) and ERC-4626 savings
         // vault legs (sUSDS↔USDS, sDAI↔DAI). Synthetic — no subgraph/factory.
         DexEntry::sky("sky_spark"),
@@ -408,6 +409,13 @@ pub const SUSHISWAP_V3_QUOTER_V2: Address = address!("64e8802FE490fa7cc61d346395
 /// SushiSwap V3 Ethereum subgraph (Messari `liquidityPools` schema), verified
 /// queryable on the decentralized gateway.
 pub const SUSHISWAP_V3_SUBGRAPH_ID: &str = "2tGWMrDha4164KkFAfkU3rDCtuxGb4q1emXmFdLLzJ8x";
+/// SushiSwap V2 router (execution leg target). Verified: `factory()` -> Sushi V2
+/// factory. The ArbitrageRouter is router-agnostic — the V2 swap leg uses
+/// whatever router address the calldata carries.
+pub const SUSHISWAP_V2_ROUTER: Address = address!("d9e1cE17f2641f24aE83637ab66a2cca9C378B9F");
+/// SushiSwap V3 SwapRouter (execution leg target). Verified: `factory()` -> Sushi
+/// V3 factory. Same `exactInputSingle` (no-deadline) ABI as Uniswap SwapRouter02.
+pub const SUSHISWAP_V3_ROUTER: Address = address!("2214A42d8e2A1d20635c2cb0664422c528B6A432");
 
 // --- Balancer V2 (Ethereum) ---
 /// Balancer V2 Vault — the singleton entry point for every Balancer pool (same
