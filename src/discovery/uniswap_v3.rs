@@ -68,10 +68,14 @@ impl PoolDiscovery for UniswapV3Discovery {
         let mut pools: Vec<AnyPool> = Vec::new();
         let mut skip = 0;
         let limit = 1000;
+        // Min-TVL gate (USD). Default $1M; `V3_MIN_TVL` raises it to shrink the
+        // pool set for fork runs where each refresh is a slow lazy upstream fetch.
+        let min_tvl: u64 = std::env::var("V3_MIN_TVL").ok()
+            .and_then(|s| s.parse().ok()).unwrap_or(1_000_000);
 
         loop {
             let query = format!(r#"{{
-                pools(first: {}, skip: {}, orderBy: totalValueLockedUSD, orderDirection: desc, where: {{ totalValueLockedUSD_gt: 1000000 }}) {{
+                pools(first: {}, skip: {}, orderBy: totalValueLockedUSD, orderDirection: desc, where: {{ totalValueLockedUSD_gt: {min_tvl} }}) {{
                     id
                     token0 {{ id decimals }}
                     token1 {{ id decimals }}

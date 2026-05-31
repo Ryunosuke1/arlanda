@@ -8,6 +8,17 @@ use crate::errors::ArlandaError;
 use crate::pool::AnyPool;
 use crate::pools::{UniswapV2Pool, CurvePool, IdentityPool};
 
+/// Per-family refresh timeout. `REFRESH_TIMEOUT_SECS` raises the floor (never
+/// lowers it) — useful against a lazily-fetched fork where the first refresh of
+/// each pool is a slow upstream round trip.
+fn refresh_timeout(default_secs: u64) -> Duration {
+    let floor = std::env::var("REFRESH_TIMEOUT_SECS").ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|e| e.max(default_secs))
+        .unwrap_or(default_secs);
+    Duration::from_secs(floor)
+}
+
 /// PoolEnumerator manages pool state refresh with configurable RPC transport.
 pub struct PoolEnumerator<P: Provider> {
     pub provider: P,
@@ -98,32 +109,32 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
         }
 
         if !uniswap_v2.is_empty() {
-            timeout(Duration::from_secs(45), UniswapV2Pool::refresh_many(&self.provider, uniswap_v2.as_mut_slice()))
+            timeout(refresh_timeout(45), UniswapV2Pool::refresh_many(&self.provider, uniswap_v2.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during UniswapV2 pool refresh".to_string()))??;
         }
         if !uniswap_v3.is_empty() {
-            timeout(Duration::from_secs(120), crate::pools::UniswapV3Pool::refresh_many(&self.provider, uniswap_v3.as_mut_slice()))
+            timeout(refresh_timeout(120), crate::pools::UniswapV3Pool::refresh_many(&self.provider, uniswap_v3.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during UniswapV3 pool refresh".to_string()))??;
         }
         if !curve.is_empty() {
-            timeout(Duration::from_secs(60), CurvePool::refresh_many(&self.provider, curve.as_mut_slice()))
+            timeout(refresh_timeout(60), CurvePool::refresh_many(&self.provider, curve.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during Curve pool refresh".to_string()))??;
         }
         if !identity.is_empty() {
-            timeout(Duration::from_secs(10), IdentityPool::refresh_many(&self.provider, identity.as_mut_slice()))
+            timeout(refresh_timeout(10), IdentityPool::refresh_many(&self.provider, identity.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during Identity pool refresh".to_string()))??;
         }
         if !aave.is_empty() {
-            timeout(Duration::from_secs(10), crate::pools::AavePool::refresh_many(&self.provider, aave.as_mut_slice()))
+            timeout(refresh_timeout(10), crate::pools::AavePool::refresh_many(&self.provider, aave.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during Aave pool refresh".to_string()))??;
         }
         if !sky.is_empty() {
-            timeout(Duration::from_secs(10), crate::pools::SkyPool::refresh_many(&self.provider, sky.as_mut_slice()))
+            timeout(refresh_timeout(10), crate::pools::SkyPool::refresh_many(&self.provider, sky.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during Sky pool refresh".to_string()))??;
         }

@@ -148,8 +148,16 @@ pub const SEPOLIA_CONFIG: ChainConfig = ChainConfig {
     dexes: &[
         DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "2vXTcbEvA3TGTufatwRVUXQjJZDKCHmzZmZKYYXxaeeR", None, "V3_SUBGRAPH_URL"),
         DexEntry::with_env("uniswap_v4", DexFamily::UniswapV4, "7KUyzQckjY261mNAtcBp6yof6Vfxhsge7M4K3CDFopdQ", None, "V4_SUBGRAPH_URL"),
+        // Curve Twocrypto-NG is deployed on Sepolia at the same factory address;
+        // enumerated on-chain so the engine can route through the seeded
+        // USDC/WETH crypto pool (dislocation testing).
+        DexEntry::curve_twocrypto_onchain("curve_twocrypto_ng", CURVE_TWOCRYPTO_NG_FACTORY_SEPOLIA),
     ],
 };
+
+/// Curve Twocrypto-NG factory on Sepolia (same deterministic address pattern;
+/// verified on-chain to expose `pool_count`/`pool_list`/`get_coins -> address[2]`).
+pub const CURVE_TWOCRYPTO_NG_FACTORY_SEPOLIA: Address = address!("98EE851a00abeE0d95D08cF4Ca2BdCE32aeaAF7F");
 
 // --- Kaia mainnet (formerly Klaytn; chain id 8217) ---
 // DragonSwap (PancakeSwap V2/V3 fork) is the dominant DEX. Its subgraph has no

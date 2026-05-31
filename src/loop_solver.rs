@@ -29,11 +29,21 @@ pub struct LoopSolver<'a> {
     pools: &'a [AnyPool],
     profit_token: Address,
     cfg: LoopSolverConfig,
+    /// Exact spot rates (pool id → (rate_0→1, rate_1→0)) that override the
+    /// reserves-based approximation for specific pools (e.g. hooked V4 pools whose
+    /// real swap rate differs from the sqrtPrice spot). Empty = approximate all.
+    spot_overrides: std::collections::HashMap<Address, (f64, f64)>,
 }
 
 impl<'a> LoopSolver<'a> {
     pub fn new(pools: &'a [AnyPool], profit_token: Address, cfg: LoopSolverConfig) -> Self {
-        Self { pools, profit_token, cfg }
+        Self { pools, profit_token, cfg, spot_overrides: std::collections::HashMap::new() }
+    }
+
+    /// Supply exact per-pool spot rate overrides (see [`spot_overrides`]).
+    pub fn with_spot_overrides(mut self, overrides: std::collections::HashMap<Address, (f64, f64)>) -> Self {
+        self.spot_overrides = overrides;
+        self
     }
 
     pub fn solve(&self) -> LoopSolution {
@@ -43,7 +53,7 @@ impl<'a> LoopSolver<'a> {
             search_budget: self.cfg.search_budget,
             allowed_tokens: None,
         };
-        let graph = topology::build_graph(self.pools, &topo_cfg);
+        let graph = topology::build_graph(self.pools, &topo_cfg, &self.spot_overrides);
         tracing::info!(
             "loop_solver: graph {} nodes / {} edges (from {} pools)",
             graph.tokens.len(), graph.edges.len(), self.pools.len()

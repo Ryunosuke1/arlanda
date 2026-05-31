@@ -4,6 +4,10 @@ import {Script} from "forge-std/Script.sol";
 import {console} from "forge-std/console.sol";
 import {IERC20} from "@openzeppelin/contracts/interfaces/IERC20.sol";
 
+interface IWETHDeposit {
+    function deposit() external payable;
+}
+
 /// @notice Deploys test liquidity on anvil fork.
 ///         forge script script/DeployTestPool.s.sol --rpc-url ... --broadcast
 contract DeployTestPool is Script {
@@ -52,10 +56,10 @@ contract DeployTestPool is Script {
 
         // 3. Deposit ETH to get WETH if needed
         if (TOKEN0 == WETH) {
-            IERC20(WETH).deposit{value: AMOUNT0}();
+            IWETHDeposit(WETH).deposit{value: AMOUNT0}();
         }
         if (TOKEN1 == WETH) {
-            IERC20(WETH).deposit{value: AMOUNT1}();
+            IWETHDeposit(WETH).deposit{value: AMOUNT1}();
         }
 
         // 4. Transfer tokens to pair

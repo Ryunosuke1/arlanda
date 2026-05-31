@@ -5,8 +5,6 @@ use alloy::rpc::types::{TransactionRequest, TransactionInput, BlockId};
 use alloy::sol;
 use alloy::sol_types::{SolCall, SolValue};
 use alloy::providers::Provider;
-use alloy_transport_balancer::{LoadBalancedTransport, Weight};
-use alloy::rpc::client::RpcClient;
 use reqwest::Url;
 use std::collections::HashMap;
 
@@ -1141,7 +1139,7 @@ async fn broadcast_cycles_flashbots(
     relay_url: &str,
 ) {
     use alloy::signers::local::PrivateKeySigner;
-    use alloy::network::{EthereumWallet, TransactionBuilder};
+    use alloy::network::{EthereumWallet, NetworkTransactionBuilder};
     use alloy::providers::ProviderBuilder;
     use alloy::eips::eip2718::Encodable2718;
 
@@ -1266,7 +1264,7 @@ async fn broadcast_cycles_protect(
     protect_url: &str,
 ) {
     use alloy::signers::local::PrivateKeySigner;
-    use alloy::network::{EthereumWallet, TransactionBuilder};
+    use alloy::network::{EthereumWallet, NetworkTransactionBuilder};
     use alloy::providers::ProviderBuilder;
     use alloy::eips::eip2718::Encodable2718;
 
@@ -1998,7 +1996,20 @@ fn wire_discovery<P: Provider + Clone + 'static>(
     config: &constants::ChainConfig,
     chain: Chain,
 ) {
-    let discoveries = arlanda::registry::build_discoveries(config.dexes, "1002e50af6d7c36e73dd4025908b89b7", chain);
+    // Operator knob: `DEX_ONLY=name1,name2` restricts discovery to those DEX
+    // entries (by `DexEntry.name`). Useful for fork tests where refreshing the
+    // full venue set against a lazily-fetched fork is prohibitively slow.
+    let filtered: Vec<arlanda::registry::DexEntry>;
+    let dexes: &[arlanda::registry::DexEntry] = match std::env::var("DEX_ONLY") {
+        Ok(list) if !list.trim().is_empty() => {
+            let want: std::collections::HashSet<&str> = list.split(',').map(|s| s.trim()).collect();
+            filtered = config.dexes.iter().filter(|d| want.contains(d.name)).copied().collect();
+            tracing::info!("DEX_ONLY set: {} of {} entries active", filtered.len(), config.dexes.len());
+            &filtered
+        }
+        _ => config.dexes,
+    };
+    let discoveries = arlanda::registry::build_discoveries(dexes, "1002e50af6d7c36e73dd4025908b89b7", chain);
     let n_disc = discoveries.len();
     for disc in discoveries {
         engine.add_discovery(disc);
@@ -2374,16 +2385,14 @@ async fn main() {
     let _ = V4_PM.set(constants::uniswap_v4_pool_manager(chain));
     let config = constants::get_config(chain);
 
-    // RPC_URL forces a single endpoint (anvil/local); otherwise load-balance the
-    // chain's default endpoints.
-    let provider = if let Ok(rpc_url) = std::env::var("RPC_URL") {
+    // RPC_URL forces a single endpoint (anvil/local); otherwise the chain's first
+    // default endpoint. (The old alloy-0.x load-balanced transport was dropped in
+    // the alloy 2.0 migration; re-add multi-RPC via an alloy-2 fallback if needed.)
+    let provider = {
+        let rpc_url = std::env::var("RPC_URL")
+            .unwrap_or_else(|_| config.default_rpc_endpoints[0].to_string());
         let url = Url::parse(&rpc_url).expect("invalid RPC_URL");
         alloy::providers::ProviderBuilder::new().connect_http(url)
-    } else {
-        let transport = LoadBalancedTransport::builder(
-            config.default_rpc_endpoints.iter().map(|&url| (Url::parse(url).unwrap(), Weight(100))).collect(),
-        ).build();
-        alloy::providers::ProviderBuilder::new().connect_client(RpcClient::new(transport, true))
     };
     // Clone provider before moving it into Engine — needed for eth_call later.
     let provider_for_tx = provider.clone();
@@ -2395,6 +2404,35 @@ async fn main() {
 
     let mut engine = Engine::new(provider);
     wire_discovery(&mut engine, config, chain);
+    // Validate candidates via one whole-cycle eth_call to a real deployed router
+    // (fork/testnet). On mainnet there is no deployed router, so this is skipped
+    // and revm injection (below) handles validation.
+    if let Some(router) = resolve_arbitrage_router() {
+        engine.set_validation_router(router);
+    }
+    // REVM_SIM=1: validate entirely in-process via local revm. The router is
+    // DEPLOYED INSIDE revm from its artifact bytecode (no real on-chain router
+    // needed), so this works against a raw RPC (e.g. dRPC) with no anvil fork.
+    // Needs RPC_URL for the lazy forked-state backing.
+    if std::env::var("REVM_SIM").is_ok() {
+        match std::env::var("RPC_URL") {
+            Ok(rpc) => {
+                let artifact = std::env::var("ROUTER_ARTIFACT").unwrap_or_else(|_| {
+                    "contracts/out/ArbitrageRouter.sol/ArbitrageRouter.json".to_string()
+                });
+                match arlanda::executor::router_init_code_from_artifact(&artifact, chain) {
+                    Ok(init_code) => {
+                        engine.set_revm_validation(rpc, init_code);
+                        tracing::info!("REVM_SIM enabled: router injected in-revm from {artifact}");
+                    }
+                    Err(e) => tracing::warn!(
+                        "REVM_SIM: cannot build router init_code ({e}) — using RPC validation"
+                    ),
+                }
+            }
+            Err(_) => tracing::warn!("REVM_SIM set but RPC_URL missing — using RPC validation"),
+        }
+    }
 
     // --- WebSocket log-subscription mode (WS_SUB=1) ---
     if std::env::var("WS_SUB").is_ok() {

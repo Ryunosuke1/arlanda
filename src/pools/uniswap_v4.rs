@@ -205,6 +205,36 @@ impl UniswapV4Pool {
         else { Err(ArlandaError::UnsupportedPair(token, Address::ZERO)) }
     }
 
+    /// ABI calldata for the V4 Quoter's `quoteExactInputSingle` (exact swap of
+    /// `amount_in` of `token_in`). Used to run the quote locally via revm — the
+    /// only way to get a HOOKED pool's true spot (the sqrtPrice approximation
+    /// ignores the hook's effect on the swap).
+    pub fn quote_calldata(&self, token_in: Address, amount_in: U256) -> Vec<u8> {
+        use alloy::sol_types::SolCall;
+        let zero_for_one = token_in == self.tokens[0];
+        let exact_amount: u128 = amount_in.try_into().unwrap_or(u128::MAX);
+        let params = IV4Quoter::QuoteExactSingleParams {
+            poolKey: IV4Quoter::PoolKey {
+                currency0: self.tokens[0],
+                currency1: self.tokens[1],
+                fee: alloy::primitives::Uint::<24, 1>::from(self.pool_key_fee),
+                tickSpacing: alloy::primitives::Signed::<24, 1>::try_from(self.tick_spacing)
+                    .unwrap_or(alloy::primitives::Signed::<24, 1>::ZERO),
+                hooks: self.hooks,
+            },
+            zeroForOne: zero_for_one,
+            exactAmount: exact_amount,
+            hookData: alloy::primitives::Bytes::new(),
+        };
+        IV4Quoter::quoteExactInputSingleCall { params }.abi_encode()
+    }
+
+    /// Decode the `amountOut` from a `quoteExactInputSingle` return.
+    pub fn decode_quote_output(bytes: &[u8]) -> Option<U256> {
+        use alloy::sol_types::SolCall;
+        IV4Quoter::quoteExactInputSingleCall::abi_decode_returns(bytes).ok().map(|r| r.amountOut)
+    }
+
     /// Accurate quote via the V4 Quoter contract. Falls back to the in-memory
     /// approximation if the on-chain call fails.
     pub async fn eth_call_quote<P: Provider>(

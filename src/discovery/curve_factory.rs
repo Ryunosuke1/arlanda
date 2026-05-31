@@ -33,6 +33,13 @@ sol! {
         function pool_list(uint256 i) external view returns (address);
         function get_coins(address pool) external view returns (address[3]);
     }
+    /// Twocrypto-NG factory — `get_coins` returns a FIXED `address[2]`.
+    #[sol(rpc)]
+    interface ICurveTwocryptoFactory {
+        function pool_count() external view returns (uint256);
+        function pool_list(uint256 i) external view returns (address);
+        function get_coins(address pool) external view returns (address[2]);
+    }
     #[sol(rpc)]
     interface ICurveNgPool {
         function A() external view returns (uint256);
@@ -216,6 +223,90 @@ impl PoolDiscovery for CurveTricryptoNgFactoryDiscovery {
             }
         }
         tracing::info!("curve_tricrypto: built {} pool-pairs from factory {:?}", pools.len(), self.factory);
+        Ok(pools)
+    }
+}
+
+/// On-chain Curve Twocrypto-NG (2-coin CryptoSwap) discovery. Each pool has
+/// exactly two volatile coins, so it emits one crypto `CurvePool` for the single
+/// `[0,1]` pair carrying the uint256 `get_dy` gate; the in-memory quote is
+/// constant-product (reserves are value-balanced). Mirrors the Tricrypto driver
+/// but `get_coins` returns a fixed `address[2]`.
+pub struct CurveTwocryptoNgFactoryDiscovery {
+    pub factory: Address,
+}
+
+impl CurveTwocryptoNgFactoryDiscovery {
+    pub fn new(factory: Address) -> Self {
+        Self { factory }
+    }
+}
+
+impl PoolDiscovery for CurveTwocryptoNgFactoryDiscovery {
+    async fn discover<P: Provider + Clone + 'static>(&self, provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
+        let factory = ICurveTwocryptoFactory::new(self.factory, provider);
+        let count: u64 = factory.pool_count().call().await
+            .map_err(|e| ArlandaError::RpcError(format!("twocrypto pool_count: {}", e)))?
+            .try_into().unwrap_or(0);
+        if count == 0 { return Ok(vec![]); }
+        tracing::info!("curve_twocrypto: factory {:?} reports {} pools", self.factory, count);
+
+        // 1. pool_list(i) -> addresses.
+        let mut pool_addrs: Vec<Address> = Vec::with_capacity(count as usize);
+        let mut i = 0u64;
+        while i < count {
+            let end = (i + BATCH as u64).min(count);
+            let mut mc = provider.multicall().dynamic();
+            for j in i..end {
+                mc = mc.add_dynamic(ICurveTwocryptoFactory::new(self.factory, provider).pool_list(U256::from(j)));
+            }
+            let res = mc.aggregate().await.map_err(|e| ArlandaError::RpcError(format!("twocrypto pool_list batch: {}", e)))?;
+            pool_addrs.extend(res);
+            i = end;
+        }
+
+        // 2. get_coins(pool) -> [c0,c1] (concurrent, tolerant).
+        const CONC: usize = 8;
+        let mut found: Vec<(Address, [Address; 2])> = Vec::new();
+        for batch in pool_addrs.chunks(CONC) {
+            let results = join_all(batch.iter().map(|&pool| {
+                let provider = provider.clone();
+                let factory = self.factory;
+                async move {
+                    let coins = ICurveTwocryptoFactory::new(factory, &provider).get_coins(pool).call().await.ok()?;
+                    if coins.iter().any(|a| a.is_zero()) { return None; }
+                    Some((pool, coins))
+                }
+            })).await;
+            found.extend(results.into_iter().flatten());
+        }
+        tracing::info!("curve_twocrypto: {} pools with 2 coins", found.len());
+        if found.is_empty() { return Ok(vec![]); }
+
+        // 3. decimals per unique coin.
+        let mut unique: Vec<Address> = found.iter().flat_map(|(_, c)| c.iter().copied()).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        let dec_results = join_all(unique.iter().map(|&t| {
+            let provider = provider.clone();
+            async move { (t, IERC20DecCurve::new(t, &provider).decimals().call().await.ok()) }
+        })).await;
+        let decimals: HashMap<Address, Option<u8>> = dec_results.into_iter().collect();
+
+        // 4. Emit one crypto CurvePool per pool (the single [0,1] pair). fee_ppm is
+        //    an in-memory-ranking default (~0.3%); the on-chain get_dy gate is exact.
+        let mut pools = Vec::new();
+        for (pool, coins) in &found {
+            let (Some(d0), Some(d1)) = (
+                decimals.get(&coins[0]).copied().flatten(),
+                decimals.get(&coins[1]).copied().flatten(),
+            ) else { continue };
+            pools.push(AnyPool::Curve(
+                CurvePool::new(chain, *pool, coins[0], coins[1], d0, d1, U256::ZERO, U256::ZERO, 0, 300)
+                    .with_crypto([0, 1]),
+            ));
+        }
+        tracing::info!("curve_twocrypto: built {} pools from factory {:?}", pools.len(), self.factory);
         Ok(pools)
     }
 }

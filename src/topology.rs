@@ -81,7 +81,11 @@ pub fn marginal_weight(rate: f64, fee_ppm: u32) -> Option<(f64, f64)> {
     Some((w, effective_rate))
 }
 
-pub fn build_graph(pools: &[AnyPool], config: &TopologyConfig) -> PoolGraph {
+pub fn build_graph(
+    pools: &[AnyPool],
+    config: &TopologyConfig,
+    spot_overrides: &HashMap<Address, (f64, f64)>,
+) -> PoolGraph {
     let mut edges = Vec::new();
     let mut token_set = HashSet::new();
 
@@ -120,8 +124,19 @@ pub fn build_graph(pools: &[AnyPool], config: &TopologyConfig) -> PoolGraph {
         let dec0 = meta.token0_decimals as i32;
         let dec1 = meta.token1_decimals as i32;
 
-        let rate_0_to_1 = (r1f / r0f) * 10.0f64.powi(dec0 - dec1);
-        if let Some((weight, effective_rate)) = marginal_weight(rate_0_to_1, meta.fee_ppm) {
+        // Exact spot overrides the reserves approximation when present (e.g. hooked
+        // V4 pools whose real rate differs from the sqrtPrice spot). An override is
+        // a NET (after-fee) quoted rate, so `marginal_weight` must NOT re-apply the
+        // fee for it — we pass fee_ppm 0 in that case.
+        let (rate_0_to_1, rate_1_to_0, fee_for_weight) = match spot_overrides.get(&meta.id) {
+            Some(&(r01, r10)) => (r01, r10, 0u32),
+            None => (
+                (r1f / r0f) * 10.0f64.powi(dec0 - dec1),
+                (r0f / r1f) * 10.0f64.powi(dec1 - dec0),
+                meta.fee_ppm,
+            ),
+        };
+        if let Some((weight, effective_rate)) = marginal_weight(rate_0_to_1, fee_for_weight) {
             edges.push(GraphEdge {
                 from: meta.tokens[0],
                 to: meta.tokens[1],
@@ -133,8 +148,7 @@ pub fn build_graph(pools: &[AnyPool], config: &TopologyConfig) -> PoolGraph {
             });
         }
 
-        let rate_1_to_0 = (r0f / r1f) * 10.0f64.powi(dec1 - dec0);
-        if let Some((weight, effective_rate)) = marginal_weight(rate_1_to_0, meta.fee_ppm) {
+        if let Some((weight, effective_rate)) = marginal_weight(rate_1_to_0, fee_for_weight) {
             edges.push(GraphEdge {
                 from: meta.tokens[1],
                 to: meta.tokens[0],
@@ -364,7 +378,7 @@ mod tests {
             v2(3, 3, 1, r, 2 * r),
         ];
         let cfg = TopologyConfig::unfiltered();
-        let graph = build_graph(&pools, &cfg);
+        let graph = build_graph(&pools, &cfg, &std::collections::HashMap::new());
         let cycles = discover_candidates_from(&graph, &cfg, Address::repeat_byte(1));
         assert!(!cycles.is_empty(), "expected at least one negative cycle");
         assert!(cycles.iter().all(|c| c.total_weight < 0.0));

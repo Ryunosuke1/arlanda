@@ -28,7 +28,7 @@ use crate::discovery::onchain_solidly::SolidlySwapFactoryDiscovery;
 use crate::discovery::sky::SkyDiscovery;
 use crate::discovery::balancer::BalancerDiscovery;
 use crate::discovery::messari_v3::MessariV3Discovery;
-use crate::discovery::curve_factory::{CurveStableNgFactoryDiscovery, CurveTricryptoNgFactoryDiscovery};
+use crate::discovery::curve_factory::{CurveStableNgFactoryDiscovery, CurveTricryptoNgFactoryDiscovery, CurveTwocryptoNgFactoryDiscovery};
 
 /// The swap-math family a DEX belongs to. This is the only thing that needs a
 /// Rust implementation; every fork of a family is expressed purely as a
@@ -53,6 +53,8 @@ pub enum DexFamily {
     Curve,
     /// Curve Tricrypto-NG (CryptoSwap) pools — on-chain factory enumeration.
     CurveCrypto,
+    /// Curve Twocrypto-NG (2-coin CryptoSwap) pools — on-chain factory enumeration.
+    CurveTwocrypto,
     /// KLAYswap (Ozys) — custom constant-product AMM on Kaia, factory-enumerated.
     KlaySwap,
     /// Sky Protocol + Spark fixed-rate legs (PSM 1:1, ERC-4626 savings vaults).
@@ -185,6 +187,14 @@ impl DexEntry {
         }
     }
 
+    /// On-chain Curve Twocrypto-NG (2-coin CryptoSwap) factory enumeration.
+    pub const fn curve_twocrypto_onchain(name: &'static str, factory: Address) -> Self {
+        Self {
+            name, family: DexFamily::CurveTwocrypto, subgraph_id: "", quoter: None,
+            router: None, env_override: None, factory: Some(factory), from_block: 0,
+        }
+    }
+
     /// Attach the execution-leg swap router for a V2/V3 fork (SushiSwap etc.).
     /// The router is carried on every discovered pool and into the executor's
     /// swap calldata, so the arb leg hits this fork's pool, not Uniswap's.
@@ -258,6 +268,9 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                 DexFamily::CurveCrypto => {
                     Some(AnyDiscovery::CurveTricryptoFactory(CurveTricryptoNgFactoryDiscovery::new(factory)))
                 }
+                DexFamily::CurveTwocrypto => {
+                    Some(AnyDiscovery::CurveTwocryptoFactory(CurveTwocryptoNgFactoryDiscovery::new(factory)))
+                }
                 other => {
                     tracing::warn!("registry: {} skipped — on-chain enumeration not supported for {:?}", dex.name, other);
                     None
@@ -302,6 +315,10 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
             DexFamily::Curve => AnyDiscovery::Curve(CurveDiscovery::new(&url)),
             DexFamily::CurveCrypto => {
                 tracing::warn!("registry: {} (CurveCrypto) needs a factory, not a subgraph — skipped", dex.name);
+                continue;
+            }
+            DexFamily::CurveTwocrypto => {
+                tracing::warn!("registry: {} (CurveTwocrypto) needs a factory, not a subgraph — skipped", dex.name);
                 continue;
             }
             DexFamily::KlaySwap => {
@@ -358,11 +375,12 @@ mod tests {
     // Parity guards: the real chain configs must produce the same discovery set
     // the old hardcoded wiring did (env vars unset → defaults from subgraph ids).
     #[test]
-    fn sepolia_config_yields_v3_and_v4() {
+    fn sepolia_config_yields_v3_v4_and_curve_twocrypto() {
         let disc = build_discoveries(crate::constants::SEPOLIA_CONFIG.dexes, "k", Chain::Sepolia);
-        assert_eq!(disc.len(), 2);
+        assert_eq!(disc.len(), 3);
         assert!(matches!(disc[0], AnyDiscovery::UniswapV3(_)));
         assert!(matches!(disc[1], AnyDiscovery::UniswapV4(_)));
+        assert!(matches!(disc[2], AnyDiscovery::CurveTwocryptoFactory(_)));
     }
 
     // Ethereum now wires Uniswap V2/V3/V4 (subgraph) + SushiSwap V2/V3 (on-chain)
