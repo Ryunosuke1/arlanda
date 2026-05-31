@@ -71,6 +71,8 @@ pub enum AnyDiscovery {
     CurveFactory(curve_factory::CurveStableNgFactoryDiscovery),
     /// On-chain Curve Tricrypto-NG (CryptoSwap) factory enumeration.
     CurveTricryptoFactory(curve_factory::CurveTricryptoNgFactoryDiscovery),
+    /// On-chain Curve Twocrypto-NG (2-coin CryptoSwap) factory enumeration.
+    CurveTwocryptoFactory(curve_factory::CurveTwocryptoNgFactoryDiscovery),
 }
 
 impl AnyDiscovery {
@@ -98,6 +100,7 @@ impl AnyDiscovery {
             Self::MessariV3(d) => d.discover(provider, chain).await,
             Self::CurveFactory(d) => d.discover(provider, chain).await,
             Self::CurveTricryptoFactory(d) => d.discover(provider, chain).await,
+            Self::CurveTwocryptoFactory(d) => d.discover(provider, chain).await,
         }?;
 
         if let Some(allowed) = &config.allowed_tokens {

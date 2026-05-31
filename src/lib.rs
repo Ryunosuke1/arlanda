@@ -8,6 +8,8 @@ pub mod engine;
 pub mod topology;
 pub mod discovery;
 pub mod tx_decomposer;
+pub mod executor;
+pub mod revm_sim;
 pub mod accelerator;
 pub mod constants;
 pub mod registry;

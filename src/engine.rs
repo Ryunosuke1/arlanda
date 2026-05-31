@@ -147,6 +147,10 @@ struct IncrementalState {
     /// True when a WebSocket subscription is keeping `topology` fresh in real
     /// time — `find_best_route_async` then skips its own polling refresh.
     ws_active: bool,
+    /// Pools whose Sync/Swap logs the WS task applied since the last route call.
+    /// Drained each tick and handed to the revm validator as its eviction set, so
+    /// only the pools that actually traded are dropped from the warm cache.
+    changed_pools: HashSet<Address>,
 }
 
 /// How `route_from_topology` should obtain fresh pool reserves.
@@ -163,6 +167,15 @@ pub struct Engine<P: Provider + Clone + 'static> {
     pub enumerator: PoolEnumerator<P>,
     pub discovery_targets: Vec<AnyDiscovery>,
     incremental: tokio::sync::Mutex<IncrementalState>,
+    /// When set, candidate cycles are validated with ONE whole-cycle `eth_call`
+    /// to this router's `multicall` per probed size (via `executor`), instead of
+    /// per-leg quotes — far fewer round-trips and the real execution path.
+    validation_router: Option<Address>,
+    /// When set, candidates are validated entirely in-process via local revm
+    /// against a forked state — exact contract math, no per-call RPC. The
+    /// validator keeps its state cache warm across ticks (Mutex for `&self`).
+    /// Takes precedence over `validation_router`.
+    revm_validator: Option<tokio::sync::Mutex<crate::revm_sim::RevmValidator>>,
 }
 
 impl<P: Provider + Clone + 'static> Engine<P> {
@@ -172,12 +185,33 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             enumerator: PoolEnumerator::new(provider),
             discovery_targets: Vec::new(),
             incremental: tokio::sync::Mutex::new(IncrementalState::default()),
+            validation_router: None,
+            revm_validator: None,
         }
+    }
+
+    /// Validate candidates entirely in-process via local revm forked at the current
+    /// block (exact math, no per-call RPC), keeping the state cache warm across
+    /// ticks. `rpc_url` backs the lazy state fetch; `router_init_code` is the
+    /// router CREATE bytecode (creation code ++ constructor args) — the router is
+    /// deployed *inside revm*, so this works against a raw RPC with no fork and no
+    /// real on-chain deployment.
+    pub fn set_revm_validation(&mut self, rpc_url: String, router_init_code: Vec<u8>) {
+        self.revm_validator = Some(tokio::sync::Mutex::new(
+            crate::revm_sim::RevmValidator::new(rpc_url, router_init_code),
+        ));
     }
 
     /// Add a discovery target to the engine.
     pub fn add_discovery(&mut self, discovery: AnyDiscovery) {
         self.discovery_targets.push(discovery);
+    }
+
+    /// Validate candidates via a single whole-cycle `eth_call` to `router`'s
+    /// `multicall` (one round-trip per size) instead of per-leg quotes. The router
+    /// must have code on the read RPC (deployed chain or fork).
+    pub fn set_validation_router(&mut self, router: Address) {
+        self.validation_router = Some(router);
     }
 
     /// Orchestrates the end-to-end flow to find the best trade route.
@@ -194,7 +228,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         if topology.is_empty() {
             return Err(ArlandaError::NoArbitrageFound);
         }
-        self.route_from_topology(topology, profit_token, RefreshMode::Full).await
+        self.route_from_topology(topology, profit_token, RefreshMode::Full, chain, None).await
     }
 
     /// Stateful route finder. Reuses cached pool topology (discovery runs only
@@ -215,10 +249,16 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 self.incremental.lock().await.topology = Some(topo);
             }
         }
-        // 2. Snapshot cached topology + last block + WS flag out of the lock.
-        let (mut topology, last_block, ws_active) = {
-            let state = self.incremental.lock().await;
-            (state.topology.clone().unwrap_or_default(), state.last_block, state.ws_active)
+        // 2. Snapshot cached topology + last block + WS flag, and (when WS-active)
+        // atomically drain the set of pools the WS stream changed since last tick.
+        let (mut topology, last_block, ws_active, ws_changed) = {
+            let mut state = self.incremental.lock().await;
+            let ws_changed: Vec<Address> = if state.ws_active {
+                std::mem::take(&mut state.changed_pools).into_iter().collect()
+            } else {
+                Vec::new()
+            };
+            (state.topology.clone().unwrap_or_default(), state.last_block, state.ws_active, ws_changed)
         };
         if topology.is_empty() {
             return Err(ArlandaError::NoArbitrageFound);
@@ -229,6 +269,10 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         //      fresh, so the snapshot we took is current → no refresh here.
         //    - Else first call (no last_block): full per-pool refresh.
         //    - Else: incremental Sync/Swap log poll for the changed pools only.
+        // `changed` carries the exact pools that changed this tick (from the WS
+        // stream, or the incremental log poll), so the revm validator evicts ONLY
+        // those from its warm cache. `None` ⇒ full refresh ⇒ re-warm everything.
+        let mut changed: Option<Vec<Address>> = if ws_active { Some(ws_changed) } else { None };
         if !ws_active {
             let new_block = match last_block {
                 None => {
@@ -239,10 +283,22 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                         .await
                         .map_err(|e| ArlandaError::RpcError(format!("get_block_number: {}", e)))?
                 }
-                Some(b) => {
-                    let (nb, _updated) = self.refresh_via_logs(&mut topology, b).await?;
-                    nb
-                }
+                Some(b) => match self.refresh_via_logs(&mut topology, b).await {
+                    Ok((nb, set)) => {
+                        changed = Some(set.into_iter().collect());
+                        nb
+                    }
+                    // Some RPCs (publicnode free tier, etc.) block `eth_getLogs`.
+                    // Fall back to a full per-pool refresh so the bot keeps ticking
+                    // (slower, but robust). `changed = None` ⇒ full re-warm.
+                    Err(e) => {
+                        tracing::warn!("log refresh failed ({}); falling back to full refresh", e);
+                        self.enumerator.refresh_pools(&mut topology).await?;
+                        changed = None;
+                        self.enumerator.provider.get_block_number().await
+                            .map_err(|e| ArlandaError::RpcError(format!("get_block_number: {}", e)))?
+                    }
+                },
             };
             // Store the freshly-refreshed topology + block back into the cache.
             let mut state = self.incremental.lock().await;
@@ -251,7 +307,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         }
 
         // Pools are already refreshed → RefreshMode::Skip.
-        self.route_from_topology(topology, profit_token, RefreshMode::Skip).await
+        self.route_from_topology(topology, profit_token, RefreshMode::Skip, chain, changed.as_deref()).await
     }
 
     /// Discovery + dedup + BFS reachability filter. Returns the unrefreshed
@@ -331,14 +387,14 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         &self,
         pools: &mut [AnyPool],
         from_block: u64,
-    ) -> Result<(u64, usize), ArlandaError> {
+    ) -> Result<(u64, std::collections::HashSet<Address>), ArlandaError> {
         let provider = &self.enumerator.provider;
         let latest = provider
             .get_block_number()
             .await
             .map_err(|e| ArlandaError::RpcError(format!("get_block_number: {}", e)))?;
         if latest <= from_block {
-            return Ok((latest, 0));
+            return Ok((latest, std::collections::HashSet::new()));
         }
 
         // pool_id → index for O(1) application.
@@ -350,9 +406,14 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         let sync_sig: B256 = Sync::SIGNATURE_HASH;
         let swap_sig: B256 = Swap::SIGNATURE_HASH;
 
+        // Restrict the filter to our tracked pool addresses. Public RPCs reject an
+        // address-less event-signature-only `eth_getLogs` (`-32701`), and scoping
+        // to our pools is also far cheaper. Skip Sky's 0x0 synthetic id.
+        let addrs: Vec<Address> = idx.keys().copied().filter(|a| !a.is_zero()).collect();
         let filter = Filter::new()
             .from_block(from_block + 1)
             .to_block(latest)
+            .address(addrs)
             .event_signature(vec![sync_sig, swap_sig]);
 
         let logs = provider
@@ -360,18 +421,18 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             .await
             .map_err(|e| ArlandaError::RpcError(format!("get_logs: {}", e)))?;
 
-        let mut updated = 0usize;
+        let mut changed: std::collections::HashSet<Address> = std::collections::HashSet::new();
         for log in &logs {
             if apply_log_to_pools(pools, &idx, log) {
-                updated += 1;
+                changed.insert(log.address()); // the emitting pool changed
             }
         }
 
         tracing::info!(
             "refresh_via_logs: blocks ({}, {}] → {} logs, {} pools updated",
-            from_block, latest, logs.len(), updated
+            from_block, latest, logs.len(), changed.len()
         );
-        Ok((latest, updated))
+        Ok((latest, changed))
     }
 
     /// Spawn a **WebSocket** log subscription that keeps the cached topology
@@ -438,7 +499,9 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                         if let Some(bn) = log.block_number {
                             state.last_block = Some(bn);
                         }
-                        tracing::debug!("WS: applied log for pool {:?}", log.address());
+                        let pool = log.address();
+                        state.changed_pools.insert(pool); // feeds revm cache eviction
+                        tracing::debug!("WS: applied log for pool {:?}", pool);
                     }
                 }
             }
@@ -455,6 +518,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         mut pools: Vec<AnyPool>,
         profit_token: Address,
         refresh: RefreshMode,
+        chain: Chain,
+        changed: Option<&[Address]>,
     ) -> Result<RouteReport, ArlandaError> {
         let provider = &self.enumerator.provider;
 
@@ -469,14 +534,130 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         });
         tracing::info!("pools after liquidity filter: {}", pools.len());
 
+        // Exact spot for HOOKED V4 pools via local revm — the reserves/sqrtPrice
+        // approximation ignores the hook's effect on the swap. Computed BEFORE the
+        // solver so candidate generation ranks these pools off the real rate.
+        let mut spot_overrides: HashMap<Address, (f64, f64)> = HashMap::new();
+        let mut evict_done = false;
+        if let Some(validator) = &self.revm_validator {
+            if let Some(quoter) = crate::constants::uniswap_v4_quoter(chain) {
+                let mut meta_list: Vec<(Address, i32, i32, U256, U256)> = Vec::new();
+                let mut calldatas: Vec<Vec<u8>> = Vec::new();
+                for p in &pools {
+                    if let AnyPool::UniswapV4(v4) = p {
+                        if v4.hooks == Address::ZERO { continue; } // only hooked pools
+                        let (r0, r1) = p.reserves();
+                        let a0 = r0 / U256::from(10_000u64);
+                        let a1 = r1 / U256::from(10_000u64);
+                        if a0.is_zero() || a1.is_zero() { continue; }
+                        let m = p.metadata();
+                        calldatas.push(v4.quote_calldata(v4.tokens[0], a0)); // 0→1
+                        calldatas.push(v4.quote_calldata(v4.tokens[1], a1)); // 1→0
+                        meta_list.push((v4.id, m.token0_decimals as i32, m.token1_decimals as i32, a0, a1));
+                    }
+                }
+                if !calldatas.is_empty() {
+                    let block = provider.get_block_number().await.unwrap_or(0);
+                    let outs = validator.lock().await
+                        .call_outputs(block, changed, quoter, &calldatas).await.unwrap_or_default();
+                    evict_done = true;
+                    for (i, (id, dec0, dec1, a0, a1)) in meta_list.iter().enumerate() {
+                        let dec = |o: Option<&Option<(Vec<u8>, u64)>>| o.and_then(|x| x.as_ref())
+                            .and_then(|(b, _)| crate::pools::UniswapV4Pool::decode_quote_output(b));
+                        let (Some(o01), Some(o10)) = (dec(outs.get(i * 2)), dec(outs.get(i * 2 + 1))) else { continue };
+                        let r01 = crate::pool::u256_to_f64(o01) / crate::pool::u256_to_f64(*a0) * 10.0f64.powi(dec0 - dec1);
+                        let r10 = crate::pool::u256_to_f64(o10) / crate::pool::u256_to_f64(*a1) * 10.0f64.powi(dec1 - dec0);
+                        if r01.is_finite() && r01 > 0.0 && r10.is_finite() && r10 > 0.0 {
+                            spot_overrides.insert(*id, (r01, r10));
+                        }
+                    }
+                    tracing::info!("revm V4-hook spot overrides applied: {}", spot_overrides.len());
+                }
+            }
+        }
+
         let sol = crate::loop_solver::LoopSolver::new(
             &pools, profit_token, crate::loop_solver::LoopSolverConfig::default(),
-        ).solve();
+        ).with_spot_overrides(spot_overrides).solve();
         tracing::info!("loop solver produced {} candidate cycles", sol.cycles.len());
 
-        // Validate every candidate cycle on-chain concurrently — we don't know
-        // which will still be profitable on-chain, so simulate them all in
-        // parallel and keep the ones that come back profitable.
+        // pool_info (DexType + fee per pool) — needed by the router-validation
+        // encoder and reused in the RouteReport below.
+        let pool_info: HashMap<Address, (DexType, u32)> = pools.iter().map(|p| {
+            let meta = p.metadata();
+            let fee = if let AnyPool::UniswapV3(v3) = p { v3.fee_ppm } else { 0 };
+            (meta.id, (meta.dex_type, fee))
+        }).collect();
+
+        // Fastest path: validate ALL candidates in-process via local revm (exact
+        // contract math, one local execution per cycle, zero per-call RPC).
+        if let Some(validator) = &self.revm_validator {
+            let ctx = crate::executor::ExecContext::from_pools(&pools, chain);
+            let block = provider.get_block_number().await.unwrap_or(0);
+            let calldatas: Vec<Vec<u8>> = sol.cycles.iter()
+                .map(|c| ctx.encode_cycle_calldata(c, &pool_info, 4_000_000_000, profit_token, U256::ZERO))
+                .collect();
+            // `changed` (from the log poll/WS) is the exact set to evict; `None` ⇒
+            // full re-warm. If the V4-spot pass above already evicted this tick,
+            // pass an empty set so we don't drop freshly-warmed pools again.
+            let evict: Option<&[Address]> = if evict_done { Some(&[]) } else { changed };
+            let results = validator.lock().await.validate(block, evict, &calldatas)
+                .await.unwrap_or_default();
+            // NET-of-gas gate: keep a cycle only if its gross profit (in the profit
+            // token) exceeds the tx's gas cost (revm gas_used × current gas price).
+            // Assumes the profit token ≈ the gas token (WETH); set MIN_PROFIT_WEI to
+            // require a margin above break-even.
+            let gas_price = provider.get_gas_price().await.unwrap_or(1_000_000_000);
+            let min_net = std::env::var("MIN_PROFIT_WEI").ok()
+                .and_then(|s| s.parse::<u128>().ok()).map(U256::from).unwrap_or(U256::ZERO);
+            let mut final_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
+            let mut estimated_net_profit = U256::ZERO;
+            let mut gross_only = 0usize;
+            // Diagnostics: distinguish "market is efficient" (calls execute, gross ≤
+            // 0) from a broken validation (every call reverts → also looks like 0).
+            let mut executed = 0usize; // call returned data (did not revert)
+            let mut gross_positive = 0usize; // gross profit strictly > 0
+            for (cycle, res) in sol.cycles.iter().zip(results) {
+                if let Some((bytes, gas)) = res {
+                    executed += 1;
+                    let gross = U256::from_be_slice(&bytes);
+                    if gross > U256::ZERO { gross_positive += 1; }
+                    let gas_cost = U256::from(gas).saturating_mul(U256::from(gas_price));
+                    if gross <= gas_cost { continue; }
+                    let net = gross - gas_cost;
+                    if net > min_net {
+                        estimated_net_profit = estimated_net_profit.saturating_add(net);
+                        final_cycles.push(cycle.clone());
+                    } else {
+                        gross_only += 1;
+                    }
+                }
+            }
+            tracing::info!(
+                "on-chain validated {} net-profitable cycles (revm, local; {}/{} calls executed, {} gross>0, {} gross-only dropped, gas_price={} gwei)",
+                final_cycles.len(), executed, sol.cycles.len(), gross_positive, gross_only, gas_price / 1_000_000_000
+            );
+            if final_cycles.is_empty() {
+                return Err(ArlandaError::NoArbitrageFound);
+            }
+            return Ok(RouteReport {
+                instructions: final_cycles,
+                raw_mpo_instructions: sol.raw_instructions,
+                profit_token,
+                estimated_net_profit,
+                pool_info,
+                pools,
+            });
+        }
+
+        // Validate every candidate cycle on-chain concurrently. With a configured
+        // router, each candidate is one whole-cycle eth_call to router.multicall
+        // per probed size (real execution path, ~legs× fewer round-trips);
+        // otherwise fall back to per-leg quotes.
+        let router_opt = self.validation_router;
+        let ctx = router_opt.map(|_| crate::executor::ExecContext::from_pools(&pools, chain));
+        let ctx_ref = ctx.as_ref();
+        let pi_ref = &pool_info;
         let pools_ref = &pools;
         let debug_cycles = std::env::var("DEBUG_CYCLES").is_ok();
         let mut final_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
@@ -484,9 +665,12 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         for chunk in sol.cycles.chunks(8) {
             let results = futures::future::join_all(chunk.iter().map(|cycle| async move {
                 let seed = cycle[0].amount_in;
-                let r = tx_decomposer::optimize_cycle_size_onchain(
-                    seed, cycle, pools_ref, provider,
-                ).await;
+                let r = match (router_opt, ctx_ref) {
+                    (Some(router), Some(ctx)) => crate::executor::optimize_cycle_via_router(
+                        cycle, pi_ref, ctx, router, profit_token, provider,
+                    ).await,
+                    _ => tx_decomposer::optimize_cycle_size_onchain(seed, cycle, pools_ref, provider).await,
+                };
                 (cycle, seed, r)
             }))
             .await;
@@ -510,12 +694,6 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         if final_cycles.is_empty() {
             return Err(ArlandaError::NoArbitrageFound);
         }
-
-        let pool_info: HashMap<Address, (DexType, u32)> = pools.iter().map(|p| {
-            let meta = p.metadata();
-            let fee = if let AnyPool::UniswapV3(v3) = p { v3.fee_ppm } else { 0 };
-            (meta.id, (meta.dex_type, fee))
-        }).collect();
 
         Ok(RouteReport {
             instructions: final_cycles,

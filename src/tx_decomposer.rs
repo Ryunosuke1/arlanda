@@ -90,12 +90,23 @@ pub async fn optimize_cycle_size_onchain<P: Provider>(
         if amt.is_zero() {
             continue;
         }
-        if let Ok((out, legs)) = simulate_cycle_amount_onchain(amt, cycle, pools, provider).await {
-            if out > amt {
-                let profit = out - amt;
-                if best.is_none() || profit > best_profit {
-                    best_profit = profit;
-                    best = Some((amt, out, legs));
+        match simulate_cycle_amount_onchain(amt, cycle, pools, provider).await {
+            Ok((out, legs)) => {
+                if std::env::var("DEBUG_CYCLES").is_ok() {
+                    let path: Vec<String> = cycle.iter().map(|l| format!("{}", &format!("{:?}", l.pool_id)[..10])).collect();
+                    tracing::info!("sim amt={} path={:?} -> out={} {}", amt, path, out, if out > amt { "PROFIT" } else { "loss" });
+                }
+                if out > amt {
+                    let profit = out - amt;
+                    if best.is_none() || profit > best_profit {
+                        best_profit = profit;
+                        best = Some((amt, out, legs));
+                    }
+                }
+            }
+            Err(e) => {
+                if std::env::var("DEBUG_CYCLES").is_ok() {
+                    tracing::warn!("sim amt={} ERR {}", amt, e);
                 }
             }
         }
