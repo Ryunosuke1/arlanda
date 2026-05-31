@@ -410,16 +410,27 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         // address-less event-signature-only `eth_getLogs` (`-32701`), and scoping
         // to our pools is also far cheaper. Skip Sky's 0x0 synthetic id.
         let addrs: Vec<Address> = idx.keys().copied().filter(|a| !a.is_zero()).collect();
-        let filter = Filter::new()
-            .from_block(from_block + 1)
-            .to_block(latest)
-            .address(addrs)
-            .event_signature(vec![sync_sig, swap_sig]);
 
-        let logs = provider
-            .get_logs(&filter)
-            .await
-            .map_err(|e| ArlandaError::RpcError(format!("get_logs: {}", e)))?;
+        // Public RPCs also cap the number of addresses per `eth_getLogs` (e.g. dRPC:
+        // `-32602` "exceed max addresses or topics per search position"). Chunk the
+        // address set and merge the results, so the cheap incremental refresh keeps
+        // working instead of erroring out and falling back to a full refresh every
+        // tick. GET_LOGS_ADDR_CHUNK tunes the batch size (default 200).
+        let chunk: usize = std::env::var("GET_LOGS_ADDR_CHUNK").ok()
+            .and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(200);
+        let mut logs = Vec::new();
+        for batch in addrs.chunks(chunk) {
+            let filter = Filter::new()
+                .from_block(from_block + 1)
+                .to_block(latest)
+                .address(batch.to_vec())
+                .event_signature(vec![sync_sig, swap_sig]);
+            let part = provider
+                .get_logs(&filter)
+                .await
+                .map_err(|e| ArlandaError::RpcError(format!("get_logs: {}", e)))?;
+            logs.extend(part);
+        }
 
         let mut changed: std::collections::HashSet<Address> = std::collections::HashSet::new();
         for log in &logs {
@@ -595,19 +606,26 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             let ctx = crate::executor::ExecContext::from_pools(&pools, chain);
             let block = provider.get_block_number().await.unwrap_or(0);
 
-            // SIZE SEARCH (B): probe each cycle across a wide GEOMETRIC sweep of
-            // input sizes (seed/256 .. seed×2^20, i.e. ~0.00003× .. ~1e6× the seed)
-            // so the *absolute* net profit is measured at the real optimal size, not
-            // the solver's tiny fixed seed. The seed is intentionally small (the
-            // in-memory quote misprices thin pools), so the optimum is usually far
-            // above it; doublings bracket the peak and revm picks it. Over-sized
-            // probes (flash-take exceeds pool depth → revert / lower net) self-prune.
-            // A cycle with a V4 leg can't be resized via the TAKE seed alone, so it's
-            // probed at the seed only. Each (cycle, size) is one local revm
-            // multicall over shared warm state, so extra sizes are nearly free.
-            // SIZE_SWEEP_MAX_SHIFT caps the upper doubling (default 20 ≈ seed×1e6).
+            // SIZE SEARCH (B): probe each cycle across a GEOMETRIC sweep of input
+            // sizes so the *absolute* net profit is measured at the real optimal
+            // size, not the solver's tiny fixed seed (the in-memory quote misprices
+            // thin pools, so the optimum is usually far above the seed). Doublings
+            // bracket the peak and revm picks it; over-sized probes (flash-take >
+            // pool depth → revert) self-prune. A cycle with a V4 leg can't be resized
+            // via the TAKE seed alone, so it's probed at the seed only.
+            //
+            // The grid is COARSE by default (step 2 = 4× spacing) and capped, because
+            // each large probe crosses many V3 ticks → a burst of lazy RPC fetches on
+            // the COLD first tick (warm ticks re-use the cache, so they're cheap). A
+            // 4× grid still lands near the flat profit peak. Tune with env:
+            //   SIZE_SWEEP_MAX_SHIFT (default 16 ≈ seed×65k ≈ 500 WETH upper bound)
+            //   SIZE_SWEEP_MIN_SHIFT (default -6) / SIZE_SWEEP_STEP (default 2).
             let max_shift: i32 = std::env::var("SIZE_SWEEP_MAX_SHIFT").ok()
-                .and_then(|s| s.parse().ok()).unwrap_or(20);
+                .and_then(|s| s.parse().ok()).unwrap_or(16);
+            let min_shift: i32 = std::env::var("SIZE_SWEEP_MIN_SHIFT").ok()
+                .and_then(|s| s.parse().ok()).unwrap_or(-6);
+            let step: i32 = std::env::var("SIZE_SWEEP_STEP").ok()
+                .and_then(|s| s.parse().ok()).filter(|&s| s >= 1).unwrap_or(2);
             let mut variants: Vec<Vec<TradeInstruction>> = Vec::new();
             let mut variant_cycle: Vec<usize> = Vec::new(); // variant idx → cycle idx
             for (ci, c) in sol.cycles.iter().enumerate() {
@@ -617,10 +635,14 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 let sizes: Vec<U256> = if has_v4 {
                     vec![base]
                 } else {
-                    (-8i32..=max_shift).filter_map(|k| {
+                    let mut out = Vec::new();
+                    let mut k = min_shift;
+                    while k <= max_shift {
                         let s = if k < 0 { base >> ((-k) as usize) } else { base << (k as usize) };
-                        if s.is_zero() { None } else { Some(s) }
-                    }).collect()
+                        if !s.is_zero() { out.push(s); }
+                        k += step;
+                    }
+                    out
                 };
                 for s in sizes {
                     let mut v = c.clone();
