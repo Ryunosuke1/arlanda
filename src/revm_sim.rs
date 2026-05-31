@@ -20,6 +20,7 @@ use revm::{
     ExecuteCommitEvm, ExecuteEvm, MainBuilder, MainContext,
 };
 use alloy_provider::ProviderBuilder;
+use alloy_rpc_client::ClientBuilder;
 
 /// Unused EOA used as the in-revm router deployer. Its `CREATE(addr, 0)` is
 /// deterministic, so the injected router lands at a stable address every re-warm.
@@ -127,8 +128,16 @@ impl RevmValidator {
             }
         }
         self.block = block;
-        let provider = ProviderBuilder::new()
-            .connect_http(self.rpc_url.parse().map_err(|e| format!("bad RPC url: {e}"))?);
+        // Retry/backoff on the state-fetch transport: the lazy fork issues one
+        // blocking RPC per touched slot (thousands on a cold tick), so a single
+        // 429 / timeout would otherwise abort the whole validation. The layer
+        // backs off and retries instead. RPC_MAX_RETRIES / RPC_BACKOFF_MS /
+        // RPC_CUPS tune it (defaults: 10 retries, 400ms, 700 CU/s).
+        let url = self.rpc_url.parse().map_err(|e| format!("bad RPC url: {e}"))?;
+        let client = ClientBuilder::default()
+            .layer(crate::rpc_retry_layer())
+            .http(url);
+        let provider = ProviderBuilder::new().connect_client(client);
         let alloy_db = WrapDatabaseAsync::new(AlloyDB::new(provider, block.into()))
             .ok_or("revm AlloyDB needs a tokio runtime")?;
         let mut cache_db = CacheDB::new(alloy_db);

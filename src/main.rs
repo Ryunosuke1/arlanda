@@ -2386,13 +2386,17 @@ async fn main() {
     let config = constants::get_config(chain);
 
     // RPC_URL forces a single endpoint (anvil/local); otherwise the chain's first
-    // default endpoint. (The old alloy-0.x load-balanced transport was dropped in
-    // the alloy 2.0 migration; re-add multi-RPC via an alloy-2 fallback if needed.)
+    // default endpoint. A retry/backoff layer rides the transport so a transient
+    // 429/timeout on discovery/refresh/get_logs backs off instead of failing the
+    // tick. (Multi-endpoint fallback was dropped in the alloy 2.0 migration.)
     let provider = {
         let rpc_url = std::env::var("RPC_URL")
             .unwrap_or_else(|_| config.default_rpc_endpoints[0].to_string());
         let url = Url::parse(&rpc_url).expect("invalid RPC_URL");
-        alloy::providers::ProviderBuilder::new().connect_http(url)
+        let client = alloy::rpc::client::ClientBuilder::default()
+            .layer(arlanda::rpc_retry_layer())
+            .http(url);
+        alloy::providers::ProviderBuilder::new().connect_client(client)
     };
     // Clone provider before moving it into Engine — needed for eth_call later.
     let provider_for_tx = provider.clone();
