@@ -594,8 +594,43 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         if let Some(validator) = &self.revm_validator {
             let ctx = crate::executor::ExecContext::from_pools(&pools, chain);
             let block = provider.get_block_number().await.unwrap_or(0);
-            let calldatas: Vec<Vec<u8>> = sol.cycles.iter()
-                .map(|c| ctx.encode_cycle_calldata(c, &pool_info, 4_000_000_000, profit_token, U256::ZERO))
+
+            // SIZE SEARCH (B): probe each cycle across a wide GEOMETRIC sweep of
+            // input sizes (seed/256 .. seed×2^20, i.e. ~0.00003× .. ~1e6× the seed)
+            // so the *absolute* net profit is measured at the real optimal size, not
+            // the solver's tiny fixed seed. The seed is intentionally small (the
+            // in-memory quote misprices thin pools), so the optimum is usually far
+            // above it; doublings bracket the peak and revm picks it. Over-sized
+            // probes (flash-take exceeds pool depth → revert / lower net) self-prune.
+            // A cycle with a V4 leg can't be resized via the TAKE seed alone, so it's
+            // probed at the seed only. Each (cycle, size) is one local revm
+            // multicall over shared warm state, so extra sizes are nearly free.
+            // SIZE_SWEEP_MAX_SHIFT caps the upper doubling (default 20 ≈ seed×1e6).
+            let max_shift: i32 = std::env::var("SIZE_SWEEP_MAX_SHIFT").ok()
+                .and_then(|s| s.parse().ok()).unwrap_or(20);
+            let mut variants: Vec<Vec<TradeInstruction>> = Vec::new();
+            let mut variant_cycle: Vec<usize> = Vec::new(); // variant idx → cycle idx
+            for (ci, c) in sol.cycles.iter().enumerate() {
+                if c.is_empty() || c[0].amount_in.is_zero() { continue; }
+                let has_v4 = c.iter().any(|l| matches!(pool_info.get(&l.pool_id), Some((DexType::UniswapV4, _))));
+                let base = c[0].amount_in;
+                let sizes: Vec<U256> = if has_v4 {
+                    vec![base]
+                } else {
+                    (-8i32..=max_shift).filter_map(|k| {
+                        let s = if k < 0 { base >> ((-k) as usize) } else { base << (k as usize) };
+                        if s.is_zero() { None } else { Some(s) }
+                    }).collect()
+                };
+                for s in sizes {
+                    let mut v = c.clone();
+                    v[0].amount_in = s;
+                    variants.push(v);
+                    variant_cycle.push(ci);
+                }
+            }
+            let calldatas: Vec<Vec<u8>> = variants.iter()
+                .map(|v| ctx.encode_cycle_calldata(v, &pool_info, 4_000_000_000, profit_token, U256::ZERO))
                 .collect();
             // `changed` (from the log poll/WS) is the exact set to evict; `None` ⇒
             // full re-warm. If the V4-spot pass above already evicted this tick,
@@ -603,39 +638,55 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             let evict: Option<&[Address]> = if evict_done { Some(&[]) } else { changed };
             let results = validator.lock().await.validate(block, evict, &calldatas)
                 .await.unwrap_or_default();
-            // NET-of-gas gate: keep a cycle only if its gross profit (in the profit
-            // token) exceeds the tx's gas cost (revm gas_used × current gas price).
+
+            // NET-of-gas gate (absolute wei) + per-cycle best-size selection.
             // Assumes the profit token ≈ the gas token (WETH); set MIN_PROFIT_WEI to
             // require a margin above break-even.
             let gas_price = provider.get_gas_price().await.unwrap_or(1_000_000_000);
             let min_net = std::env::var("MIN_PROFIT_WEI").ok()
                 .and_then(|s| s.parse::<u128>().ok()).map(U256::from).unwrap_or(U256::ZERO);
-            let mut final_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
-            let mut estimated_net_profit = U256::ZERO;
-            let mut gross_only = 0usize;
-            // Diagnostics: distinguish "market is efficient" (calls execute, gross ≤
-            // 0) from a broken validation (every call reverts → also looks like 0).
-            let mut executed = 0usize; // call returned data (did not revert)
-            let mut gross_positive = 0usize; // gross profit strictly > 0
-            for (cycle, res) in sol.cycles.iter().zip(results) {
+            // revm's gas_used under-counts real execution (intrinsic 21k + calldata +
+            // access-list warming aren't all reflected), so a cycle that's "net
+            // positive" here can revert against the submit path's estimateGas-based
+            // minProfit guard. Inflate revm gas by REVM_GAS_BUFFER_PCT (default 25%)
+            // to keep this detection gate aligned with on-chain reality.
+            let gas_buf_pct: u128 = std::env::var("REVM_GAS_BUFFER_PCT").ok()
+                .and_then(|s| s.parse().ok()).unwrap_or(25);
+            let mut executed = 0usize; // sized calls that returned (didn't revert)
+            let mut gross_positive = 0usize;
+            let mut best: HashMap<usize, (U256, usize)> = HashMap::new(); // cycle → (best net, variant idx)
+            for (vi, res) in results.iter().enumerate() {
                 if let Some((bytes, gas)) = res {
                     executed += 1;
-                    let gross = U256::from_be_slice(&bytes);
+                    let gross = U256::from_be_slice(&bytes[..]);
                     if gross > U256::ZERO { gross_positive += 1; }
-                    let gas_cost = U256::from(gas).saturating_mul(U256::from(gas_price));
+                    let gas_adj = (*gas as u128).saturating_mul(100 + gas_buf_pct) / 100;
+                    let gas_cost = U256::from(gas_adj).saturating_mul(U256::from(gas_price));
                     if gross <= gas_cost { continue; }
                     let net = gross - gas_cost;
-                    if net > min_net {
-                        estimated_net_profit = estimated_net_profit.saturating_add(net);
-                        final_cycles.push(cycle.clone());
-                    } else {
-                        gross_only += 1;
+                    let ci = variant_cycle[vi];
+                    match best.get(&ci) {
+                        Some((bn, _)) if *bn >= net => {}
+                        _ => { best.insert(ci, (net, vi)); }
                     }
                 }
             }
+            // RANK (A): keep cycles whose best size clears min_net, each carried at
+            // its optimal size, sorted by ABSOLUTE net profit descending (the cycle
+            // that actually makes the most money first — not the highest rate).
+            let mut scored: Vec<(U256, Vec<TradeInstruction>)> = best.into_iter()
+                .filter(|(_, (net, _))| *net > min_net)
+                .map(|(_, (net, vi))| (net, variants[vi].clone()))
+                .collect();
+            scored.sort_by(|a, b| b.0.cmp(&a.0));
+            let estimated_net_profit = scored.iter()
+                .fold(U256::ZERO, |acc, (n, _)| acc.saturating_add(*n));
+            let best_net = scored.first().map(|(n, _)| *n).unwrap_or(U256::ZERO);
+            let final_cycles: Vec<Vec<TradeInstruction>> = scored.into_iter().map(|(_, c)| c).collect();
+
             tracing::info!(
-                "on-chain validated {} net-profitable cycles (revm, local; {}/{} calls executed, {} gross>0, {} gross-only dropped, gas_price={} gwei)",
-                final_cycles.len(), executed, sol.cycles.len(), gross_positive, gross_only, gas_price / 1_000_000_000
+                "on-chain validated {} net-profitable cycles (revm size-search, local; {}/{} sized calls executed, {} gross>0, best_net={} wei, gas_price={} gwei)",
+                final_cycles.len(), executed, variants.len(), gross_positive, best_net, gas_price / 1_000_000_000
             );
             if final_cycles.is_empty() {
                 return Err(ArlandaError::NoArbitrageFound);

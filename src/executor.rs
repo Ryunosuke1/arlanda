@@ -463,18 +463,42 @@ pub async fn submit_direct(
     let latest = provider.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await
         .map_err(|e| format!("get_block: {}", e))?.ok_or("no latest block")?;
     let deadline = latest.header.timestamp + 86_400;
-    let gas_limit: u64 = std::env::var("GAS_LIMIT").ok().and_then(|s| s.parse().ok()).unwrap_or(3_000_000);
+    // GAS_LIMIT, if set, caps the tx gas; otherwise the per-cycle estimate ×1.5.
+    let gas_cap_env: Option<u64> = std::env::var("GAS_LIMIT").ok().and_then(|s| s.parse().ok());
     let pool_info = &report.pool_info;
 
-    tracing::info!("direct: submitting {} cycle(s) to {:?}", report.instructions.len(), router);
+    // On-chain net-of-gas guard: the router's `minProfit` is the *actual* expected
+    // gas cost (estimateGas × gas_price) + optional margin, so a cycle whose gross
+    // profit can't cover gas reverts on-chain (`InsufficientProfit`) instead of
+    // landing net-negative. Basing it on estimateGas — not the gas *limit* — keeps
+    // the guard from rejecting genuinely profitable cycles. (profit token ≈ WETH.)
+    let gas_price = provider.get_gas_price().await.unwrap_or(1_000_000_000);
+    let margin: U256 = std::env::var("MIN_PROFIT_WEI").ok()
+        .and_then(|s| s.parse::<u128>().ok()).map(U256::from).unwrap_or(U256::ZERO);
+
+    tracing::info!("direct: submitting {} cycle(s) to {:?} (gas_price={} gwei)",
+        report.instructions.len(), router, gas_price / 1_000_000_000);
     for (i, cycle) in report.instructions.iter().enumerate() {
-        let data = ctx.encode_cycle_calldata(cycle, pool_info, deadline, report.profit_token, U256::ZERO);
+        // Estimate gas on a permissive (minProfit=0) encoding to size both the gas
+        // cap and the net-of-gas minProfit.
+        let probe = ctx.encode_cycle_calldata(cycle, pool_info, deadline, report.profit_token, U256::ZERO);
+        let probe_tx = TransactionRequest {
+            to: Some(TxKind::Call(router)),
+            input: TransactionInput::new(probe.into()),
+            ..Default::default()
+        };
+        let est_gas: u64 = provider.estimate_gas(probe_tx).await.unwrap_or(1_000_000);
+        let gas_limit = gas_cap_env.unwrap_or_else(|| (est_gas.saturating_mul(3) / 2).max(300_000));
+        let min_profit = U256::from((est_gas as u128).saturating_mul(gas_price)).saturating_add(margin);
+
+        let data = ctx.encode_cycle_calldata(cycle, pool_info, deadline, report.profit_token, min_profit);
         let tx = TransactionRequest {
             to: Some(TxKind::Call(router)),
             input: TransactionInput::new(data.into()),
             gas: Some(gas_limit),
             ..Default::default()
         };
+        tracing::info!("cycle {}: est_gas={} minProfit={} wei", i, est_gas, min_profit);
         match provider.send_transaction(tx).await {
             Ok(pending) => match pending.get_receipt().await {
                 Ok(r) => tracing::info!("cycle {}: tx {:?} status={} gas={}", i, r.transaction_hash, r.status(), r.gas_used),
@@ -605,13 +629,36 @@ pub async fn submit_flashbots(
 
     let client = reqwest::Client::new();
     let pool_info = &report.pool_info;
-    let gas_limit: u64 = std::env::var("GAS_LIMIT").ok().and_then(|s| s.parse().ok()).unwrap_or(3_000_000);
+    let gas_cap_env: Option<u64> = std::env::var("GAS_LIMIT").ok().and_then(|s| s.parse().ok());
     let fb_blocks: u64 = std::env::var("FLASHBOTS_BLOCKS").ok().and_then(|s| s.parse().ok()).unwrap_or(6);
 
-    tracing::info!("flashbots({}): {} cycles, target block {} (signer {:?})", relay_url, report.instructions.len(), target_block, from);
+    // On-chain net-of-gas guard: minProfit = actual expected gas cost (estimateGas ×
+    // max_fee_per_gas) + optional margin. A cycle that can't cover gas reverts in
+    // `eth_callBundle`, so it's filtered and never `eth_sendBundle`'d — a
+    // net-negative cycle costs nothing. Basing it on estimateGas (not the gas
+    // *limit*) avoids rejecting genuinely profitable cycles. (profit token ≈ WETH.)
+    let margin: U256 = std::env::var("MIN_PROFIT_WEI").ok()
+        .and_then(|s| s.parse::<u128>().ok()).map(U256::from).unwrap_or(U256::ZERO);
+
+    tracing::info!(
+        "flashbots({}): {} cycles, target block {} (signer {:?}, max_fee={} gwei)",
+        relay_url, report.instructions.len(), target_block, from, max_fee / 1_000_000_000
+    );
 
     for (i, cycle) in report.instructions.iter().enumerate() {
-        let data = ctx.encode_cycle_calldata(cycle, pool_info, deadline, report.profit_token, U256::ZERO);
+        let probe = ctx.encode_cycle_calldata(cycle, pool_info, deadline, report.profit_token, U256::ZERO);
+        let probe_tx = TransactionRequest {
+            from: Some(from),
+            to: Some(TxKind::Call(router)),
+            input: TransactionInput::new(probe.into()),
+            ..Default::default()
+        };
+        let est_gas: u64 = read_provider.estimate_gas(probe_tx).await.unwrap_or(1_000_000);
+        let gas_limit = gas_cap_env.unwrap_or_else(|| (est_gas.saturating_mul(3) / 2).max(300_000));
+        let min_profit = U256::from((est_gas as u128).saturating_mul(max_fee)).saturating_add(margin);
+        tracing::info!("cycle {}: est_gas={} minProfit={} wei", i, est_gas, min_profit);
+
+        let data = ctx.encode_cycle_calldata(cycle, pool_info, deadline, report.profit_token, min_profit);
         let tx = TransactionRequest {
             from: Some(from),
             to: Some(TxKind::Call(router)),
