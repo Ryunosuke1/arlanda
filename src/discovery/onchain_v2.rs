@@ -60,13 +60,28 @@ const BATCH: usize = 200;
 impl PoolDiscovery for UniswapV2FactoryDiscovery {
     async fn discover<P: Provider + Clone + 'static>(&self, provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
         let factory = IUniswapV2Factory::new(self.factory, provider);
-        let len: u64 = factory
-            .allPairsLength()
-            .call()
-            .await
-            .map_err(|e| ArlandaError::RpcError(format!("allPairsLength: {}", e)))?
-            .try_into()
-            .unwrap_or(0);
+        // Retry `allPairsLength`: a public RPC under load can return "0x" (no data)
+        // for a perfectly valid factory call, which alloy surfaces as a decode error
+        // — and which the transport-level retry layer CANNOT catch (it's an HTTP-200
+        // *successful* response, not a 429/timeout). Without this, one bad response
+        // drops the whole DEX. Re-fetch a few times before giving up.
+        let mut len: u64 = 0;
+        let mut last_err = String::new();
+        for attempt in 0u64..5 {
+            match factory.allPairsLength().call().await {
+                Ok(n) => { len = n.try_into().unwrap_or(0); last_err.clear(); break; }
+                Err(e) => {
+                    last_err = e.to_string();
+                    tokio::time::sleep(std::time::Duration::from_millis(200 * (attempt + 1))).await;
+                }
+            }
+        }
+        if !last_err.is_empty() {
+            return Err(ArlandaError::RpcError(format!(
+                "allPairsLength on {:?} failed after retries ({}) — RPC may be returning empty data under load",
+                self.factory, last_err
+            )));
+        }
         if len == 0 {
             return Ok(vec![]);
         }
