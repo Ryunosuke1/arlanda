@@ -56,10 +56,31 @@ impl UniswapV3FactoryDiscovery {
 
 impl PoolDiscovery for UniswapV3FactoryDiscovery {
     async fn discover<P: Provider + Clone + 'static>(&self, provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
-        let latest = provider
+        let mut latest = provider
             .get_block_number()
             .await
             .map_err(|e| ArlandaError::RpcError(format!("get_block_number: {}", e)))?;
+
+        // A head below the factory's deploy block is impossible (the chain only
+        // grows), so the RPC returned a stale/wrong value — some endpoints do this
+        // transiently, and the retry layer can't catch a *successful* bad response.
+        // Without this guard the window loop builds nothing and the scan silently
+        // yields 0 pools, mis-blamed on `from_block`. Re-fetch a few times.
+        if latest < self.from_block {
+            for _ in 0..5 {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                match provider.get_block_number().await {
+                    Ok(b) => { latest = latest.max(b); if latest >= self.from_block { break; } }
+                    Err(_) => {}
+                }
+            }
+            if latest < self.from_block {
+                return Err(ArlandaError::RpcError(format!(
+                    "onchain_v3: RPC head block {} is below factory {:?} deploy block {} — stale/wrong RPC response",
+                    latest, self.factory, self.from_block
+                )));
+            }
+        }
 
         // Build the list of [from,to] windows (each <= block_page), then fetch
         // them with bounded concurrency. `V3_FROM_BLOCK` env overrides the start
