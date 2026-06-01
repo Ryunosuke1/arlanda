@@ -26,6 +26,59 @@ pub fn rpc_retry_layer() -> alloy::transports::layers::RetryBackoffLayer {
     alloy::transports::layers::RetryBackoffLayer::new(max, backoff, cups)
 }
 
+/// Resolve the RPC endpoint list: `RPC_URLS` (comma-separated) overrides, else a
+/// single `RPC_URL`, else the supplied chain defaults. Empty/invalid entries are
+/// dropped.
+pub fn resolve_rpc_urls(chain_defaults: &[&str]) -> Vec<reqwest::Url> {
+    let raw: Vec<String> = if let Ok(list) = std::env::var("RPC_URLS") {
+        list.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+    } else if let Ok(one) = std::env::var("RPC_URL") {
+        vec![one]
+    } else {
+        chain_defaults.iter().map(|s| s.to_string()).collect()
+    };
+    raw.iter().filter_map(|s| s.parse().ok()).collect()
+}
+
+/// Build an RPC client over one or more HTTP endpoints. With ≥2 URLs it uses
+/// alloy's [`FallbackLayer`](alloy::transports::layers::FallbackLayer) — a
+/// latency/stability-ranked load balancer that queries the best
+/// `RPC_ACTIVE_COUNT` (default 2) endpoints in parallel and routes away from
+/// throttled/slow ones — wrapped by the retry/backoff layer. This spreads the
+/// discovery + refresh burst across providers so no single endpoint's rate limit
+/// stalls a tick. A single URL just gets the retry layer.
+pub fn build_rpc_client(urls: &[reqwest::Url]) -> alloy::rpc::client::RpcClient {
+    use alloy::rpc::client::ClientBuilder;
+    use alloy::transports::http::Http;
+    use alloy::transports::layers::FallbackLayer;
+    use std::num::NonZeroUsize;
+
+    use tower::Layer;
+
+    if urls.len() <= 1 {
+        let url = urls.first().cloned().expect("at least one RPC URL");
+        return ClientBuilder::default().layer(rpc_retry_layer()).http(url);
+    }
+    // Per-endpoint retry, then load-balance across them: each transport is wrapped
+    // with the retry layer first, and FallbackLayer distributes over the retrying
+    // transports (so a 429 retries on that endpoint, and the balancer routes away
+    // from a persistently slow/throttled one). `.transport()` needs an
+    // `IntoBoxTransport`, so FallbackLayer is applied directly to the Vec to build
+    // the FallbackService (a transport) rather than via the client layer stack.
+    let retry = rpc_retry_layer();
+    let transports: Vec<_> = urls.iter().cloned()
+        .map(|u| retry.layer(Http::<reqwest::Client>::new(u)))
+        .collect();
+    let active = std::env::var("RPC_ACTIVE_COUNT").ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(2)
+        .clamp(1, transports.len());
+    let fallback_service = FallbackLayer::default()
+        .with_active_transport_count(NonZeroUsize::new(active).expect("active >= 1"))
+        .layer(transports);
+    ClientBuilder::default().transport(fallback_service, false)
+}
+
 pub use errors::ArlandaError;
 pub use pool::{Pool, PoolMetadata, PoolType, DexType, QuoteResponse};
 pub use solver::TradeInstruction;

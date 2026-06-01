@@ -2385,17 +2385,13 @@ async fn main() {
     let _ = V4_PM.set(constants::uniswap_v4_pool_manager(chain));
     let config = constants::get_config(chain);
 
-    // RPC_URL forces a single endpoint (anvil/local); otherwise the chain's first
-    // default endpoint. A retry/backoff layer rides the transport so a transient
-    // 429/timeout on discovery/refresh/get_logs backs off instead of failing the
-    // tick. (Multi-endpoint fallback was dropped in the alloy 2.0 migration.)
+    // Endpoint(s): RPC_URLS (csv) load-balances across providers; else RPC_URL;
+    // else the chain's defaults (all of them). A retry/backoff layer rides each
+    // transport and FallbackLayer routes around throttled endpoints, so a 429 on
+    // discovery/refresh/get_logs doesn't stall the tick.
     let provider = {
-        let rpc_url = std::env::var("RPC_URL")
-            .unwrap_or_else(|_| config.default_rpc_endpoints[0].to_string());
-        let url = Url::parse(&rpc_url).expect("invalid RPC_URL");
-        let client = alloy::rpc::client::ClientBuilder::default()
-            .layer(arlanda::rpc_retry_layer())
-            .http(url);
+        let urls = arlanda::resolve_rpc_urls(config.default_rpc_endpoints);
+        let client = arlanda::build_rpc_client(&urls);
         alloy::providers::ProviderBuilder::new().connect_client(client)
     };
     // Clone provider before moving it into Engine — needed for eth_call later.
