@@ -19,6 +19,25 @@ impl Default for LoopSolverConfig {
     }
 }
 
+impl LoopSolverConfig {
+    /// Build from env, falling back to the defaults. Lets a run widen/deepen the
+    /// cycle search without a rebuild:
+    ///   MAX_HOPS         longest cycle to enumerate (default 8)
+    ///   MAX_CANDIDATES   cycles forwarded to on-chain validation (default 64)
+    ///   SEARCH_BUDGET    DFS step budget — higher explores more paths (default 50000)
+    /// Bigger values find more/longer cycles but cost CPU per solve (and more revm
+    /// validation calls); on fast chains keep the solve under the block time.
+    pub fn from_env() -> Self {
+        let d = Self::default();
+        let get = |k: &str, def: usize| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(def);
+        Self {
+            max_hops: get("MAX_HOPS", d.max_hops).clamp(2, 12),
+            max_candidates: get("MAX_CANDIDATES", d.max_candidates).max(1),
+            search_budget: get("SEARCH_BUDGET", d.search_budget).max(1_000),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LoopSolution {
     pub cycles: Vec<Vec<TradeInstruction>>,
