@@ -81,15 +81,33 @@ impl PoolDiscovery for UniswapV3Discovery {
             .map(|m| format!(", totalValueLockedUSD_lt: {m}"))
             .unwrap_or_default();
 
+        // Some V3 subgraphs (notably the minimal-schema deployments on newer chains
+        // like Monad — PancakeSwap/Swyrl/etc.) expose no USD fields at all. We try
+        // the standard TVL-filtered query, and if the schema lacks
+        // `totalValueLockedUSD` we fall back to ordering by on-chain `liquidity`
+        // (present on every v3 schema) with no USD filter — the engine's liquidity
+        // filter then trims dust.
+        let mut minimal = false;
         loop {
-            let query = format!(r#"{{
-                pools(first: {}, skip: {}, orderBy: totalValueLockedUSD, orderDirection: desc, where: {{ totalValueLockedUSD_gt: {min_tvl}{max_clause} }}) {{
-                    id
-                    token0 {{ id decimals }}
-                    token1 {{ id decimals }}
-                    feeTier
-                }}
-            }}"#, limit, skip);
+            let query = if minimal {
+                format!(r#"{{
+                    pools(first: {}, skip: {}, orderBy: liquidity, orderDirection: desc) {{
+                        id
+                        token0 {{ id decimals }}
+                        token1 {{ id decimals }}
+                        feeTier
+                    }}
+                }}"#, limit, skip)
+            } else {
+                format!(r#"{{
+                    pools(first: {}, skip: {}, orderBy: totalValueLockedUSD, orderDirection: desc, where: {{ totalValueLockedUSD_gt: {min_tvl}{max_clause} }}) {{
+                        id
+                        token0 {{ id decimals }}
+                        token1 {{ id decimals }}
+                        feeTier
+                    }}
+                }}"#, limit, skip)
+            };
 
             let response = client
                 .post(&self.subgraph_url)
@@ -103,7 +121,13 @@ impl PoolDiscovery for UniswapV3Discovery {
                 .await
                 .map_err(|e| ArlandaError::RpcError(format!("Failed to get Subgraph response text: {}", e)))?;
 
-            // tracing::debug!("Subgraph raw response: {}", response_text);
+            // Schema probe: this subgraph has no `totalValueLockedUSD` — retry the
+            // same page in minimal mode (order by liquidity, no USD filter).
+            if !minimal && response_text.contains("totalValueLockedUSD") && response_text.contains("rror") {
+                tracing::info!("v3 subgraph {} lacks totalValueLockedUSD — using minimal schema (orderBy liquidity)", self.subgraph_url);
+                minimal = true;
+                continue;
+            }
 
             let data: SubgraphResponse = serde_json::from_str(&response_text)
                 .map_err(|e| {
