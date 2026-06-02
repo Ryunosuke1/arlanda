@@ -537,7 +537,11 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         if refresh == RefreshMode::Full {
             self.enumerator.refresh_pools(&mut pools).await?;
         }
-        let min_v3_liquidity: u128 = 1_000_000_000_000u128;
+        // In-range V3 liquidity floor (the pool's active `liquidity`, not USD TVL).
+        // `MIN_V3_LIQUIDITY` lowers it to keep thin mid-tail V3 pools that the
+        // default 1e12 cutoff would drop. Set 0 to disable.
+        let min_v3_liquidity: u128 = std::env::var("MIN_V3_LIQUIDITY").ok()
+            .and_then(|s| s.parse().ok()).unwrap_or(1_000_000_000_000u128);
         pools.retain(|p| match p {
             AnyPool::UniswapV3(v3) => v3.liquidity >= min_v3_liquidity,
             AnyPool::UniswapV4(v4) => v4.liquidity > 0,
