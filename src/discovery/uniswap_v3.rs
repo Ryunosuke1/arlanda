@@ -72,10 +72,18 @@ impl PoolDiscovery for UniswapV3Discovery {
         // pool set for fork runs where each refresh is a slow lazy upstream fetch.
         let min_tvl: u64 = std::env::var("V3_MIN_TVL").ok()
             .and_then(|s| s.parse().ok()).unwrap_or(1_000_000);
+        // Optional upper-TVL cap (`V3_MAX_TVL`). The giant blue-chip pools are
+        // perfectly arbed (zero residual edge), so capping them out and pairing a
+        // lower floor concentrates discovery on the mid-tail, where inefficiency
+        // actually persists. Unset ⇒ no cap.
+        let max_clause = std::env::var("V3_MAX_TVL").ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(|m| format!(", totalValueLockedUSD_lt: {m}"))
+            .unwrap_or_default();
 
         loop {
             let query = format!(r#"{{
-                pools(first: {}, skip: {}, orderBy: totalValueLockedUSD, orderDirection: desc, where: {{ totalValueLockedUSD_gt: {min_tvl} }}) {{
+                pools(first: {}, skip: {}, orderBy: totalValueLockedUSD, orderDirection: desc, where: {{ totalValueLockedUSD_gt: {min_tvl}{max_clause} }}) {{
                     id
                     token0 {{ id decimals }}
                     token1 {{ id decimals }}
