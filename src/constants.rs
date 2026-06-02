@@ -133,24 +133,18 @@ pub const MONAD_CONFIG: ChainConfig = ChainConfig {
         "https://rpc.monad.xyz",
         "https://monad-mainnet.drpc.org",
     ],
+    // Subgraph discovery (The Graph decentralized network) — verified, queryable
+    // IDs on the WMON/USDC/WETH universe. On-chain factory scans were impractical
+    // here (Monad's ~5M-block range took ~1h on the public RPC and Uniswap V3 had
+    // zero pools). These minimal-schema v3 subgraphs lack `totalValueLockedUSD`,
+    // so UniswapV3Discovery auto-falls back to ordering by `liquidity`. Set a low
+    // V3_MIN_TVL on Monad (the TVL filter only applies to schemas that have it,
+    // e.g. Pangolin).
     dexes: &[
-        // OctoSwap V2 (Uniswap-V2 fork; allPairs enumeration — no from_block).
-        DexEntry::onchain_v2("octoswap_v2", address!("Ce104732685B9D7b2F07A09d828F6b19786cdA32"))
-            .with_router(address!("60fd5Aa15Debd5ffdEfB5129FD9FD8A34d80d608")),
-        // Uniswap V3 (official deployment).
-        DexEntry::onchain_v3(
-            "uniswap_v3",
-            address!("204faCa1764b154221E35C0d20aBb3C525710498"),
-            address!("661E93cca42AFacB172121EF892830CA3b70F08D"),
-            73_359_548,
-        ).with_router(address!("fe31f71c1b106EAc32f1a19239c9a9a72ddFB900")),
-        // OctoSwap V3 / CL (Uniswap-V3-style fork).
-        DexEntry::onchain_v3(
-            "octoswap_v3",
-            address!("30Db57A29ACf3641dfc3885AF2e5f1F5A408D9CB"),
-            address!("F27Ba2b4ee5580Cb2A14FDF98CB981FF0ae149F4"),
-            73_359_680,
-        ).with_router(address!("Bfd2cf709A17c4eEE8DaaF3B96E134408881259e")),
+        DexEntry::with_env("pancakeswap_v3", DexFamily::UniswapV3, "3HDDn1pVbPkeBYY78wgxC7KManzoPC3xNUgU89ta5rVL", None, "PANCAKE_V3_SUBGRAPH_URL"),
+        DexEntry::with_env("swyrl_v3", DexFamily::UniswapV3, "6PzPWpUDhnxo6YQ981eQgZeCxvEHDvna6GYYmD8bscbR", None, "SWYRL_V3_SUBGRAPH_URL"),
+        DexEntry::with_env("pangolin_v3", DexFamily::UniswapV3, "4DYq4VfA9qnjo2HD8nMFyCn1gov8YmbZ1JnEYk9ELFGu", None, "PANGOLIN_V3_SUBGRAPH_URL"),
+        DexEntry::with_env("octoswap_v3", DexFamily::UniswapV3, "Av8VjmhkXkj3kGoMxA2HyiMFqpY9QAXkozCvpEVL8GAn", None, "OCTO_V3_SUBGRAPH_URL"),
     ],
 };
 
