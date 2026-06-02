@@ -58,10 +58,19 @@ impl PoolDiscovery for UniswapV2Discovery {
         let mut pools: Vec<AnyPool> = Vec::new();
         let mut skip = 0;
         let limit = 1000;
+        // TVL window (USD). `V2_MIN_TVL` lowers the floor (default $1M) to reach the
+        // mid/long-tail; `V2_MAX_TVL` caps out the over-arbed giants so the search
+        // pairs up with V3's mid-tail window for cross-venue edges.
+        let min_tvl: u64 = std::env::var("V2_MIN_TVL").ok()
+            .and_then(|s| s.parse().ok()).unwrap_or(1_000_000);
+        let max_clause = std::env::var("V2_MAX_TVL").ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(|m| format!(", reserveUSD_lt: {m}"))
+            .unwrap_or_default();
 
         loop {
             let query = format!(r#"{{
-                pairs(first: {}, skip: {}, orderBy: reserveUSD, orderDirection: desc, where: {{ reserveUSD_gt: 1000000 }}) {{
+                pairs(first: {}, skip: {}, orderBy: reserveUSD, orderDirection: desc, where: {{ reserveUSD_gt: {min_tvl}{max_clause} }}) {{
                     id
                     token0 {{ id decimals }}
                     token1 {{ id decimals }}
