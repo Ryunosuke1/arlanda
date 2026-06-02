@@ -116,6 +116,44 @@ pub const BASE_CONFIG: ChainConfig = ChainConfig {
     ],
 };
 
+// --- Monad (mainnet, chain id 143, ~400ms blocks, no global public mempool) ---
+// Verified addresses: Uniswap V3 (official) + OctoSwap V2/V3 (native). Discovery
+// is on-chain (factory enumeration) since no decentralized subgraph IDs are
+// published yet. Set WS_RPC_URL=wss://rpc1.monad.xyz (or a keyed endpoint) for the
+// event-driven mode — Monad's 400ms blocks make block-driven the right model
+// (there is no public mempool to watch for pending-tx MEV).
+pub const MONAD_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Monad,
+    weth: address!("3bd359C1119dA7Da1D913D1C4D2B7c461115433A"), // WMON
+    usdc: address!("754704Bc059F8C67012fEd69BC8A327a5aafb603"), // native USDC (Circle)
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &[
+        "https://rpc1.monad.xyz",
+        "https://rpc.monad.xyz",
+        "https://monad-mainnet.drpc.org",
+    ],
+    dexes: &[
+        // OctoSwap V2 (Uniswap-V2 fork; allPairs enumeration — no from_block).
+        DexEntry::onchain_v2("octoswap_v2", address!("Ce104732685B9D7b2F07A09d828F6b19786cdA32"))
+            .with_router(address!("60fd5Aa15Debd5ffdEfB5129FD9FD8A34d80d608")),
+        // Uniswap V3 (official deployment).
+        DexEntry::onchain_v3(
+            "uniswap_v3",
+            address!("204faCa1764b154221E35C0d20aBb3C525710498"),
+            address!("661E93cca42AFacB172121EF892830CA3b70F08D"),
+            73_359_548,
+        ).with_router(address!("fe31f71c1b106EAc32f1a19239c9a9a72ddFB900")),
+        // OctoSwap V3 / CL (Uniswap-V3-style fork).
+        DexEntry::onchain_v3(
+            "octoswap_v3",
+            address!("30Db57A29ACf3641dfc3885AF2e5f1F5A408D9CB"),
+            address!("F27Ba2b4ee5580Cb2A14FDF98CB981FF0ae149F4"),
+            73_359_680,
+        ).with_router(address!("Bfd2cf709A17c4eEE8DaaF3B96E134408881259e")),
+    ],
+};
+
 // --- Polygon ---
 pub const POLYGON_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Polygon,
@@ -288,6 +326,7 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Optimism => &OPTIMISM_CONFIG,
         Chain::Base => &BASE_CONFIG,
         Chain::Polygon => &POLYGON_CONFIG,
+        Chain::Monad => &MONAD_CONFIG,
         Chain::Sepolia => &SEPOLIA_CONFIG,
         Chain::Kaia => &KAIA_CONFIG,
         Chain::KaiaKairos => &KAIA_KAIROS_CONFIG,

@@ -65,6 +65,8 @@ pub enum Chain {
     Optimism,
     Base,
     Polygon,
+    /// Monad mainnet (high-performance EVM L1; chain id 143, ~400ms blocks).
+    Monad,
     Sepolia,
     /// Kaia mainnet (formerly Klaytn; chain id 8217).
     Kaia,
@@ -592,7 +594,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         }
 
         let sol = crate::loop_solver::LoopSolver::new(
-            &pools, profit_token, crate::loop_solver::LoopSolverConfig::default(),
+            &pools, profit_token, crate::loop_solver::LoopSolverConfig::from_env(),
         ).with_spot_overrides(spot_overrides).solve();
         tracing::info!("loop solver produced {} candidate cycles", sol.cycles.len());
 
