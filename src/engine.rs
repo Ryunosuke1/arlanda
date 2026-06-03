@@ -57,6 +57,25 @@ sol! {
     );
 }
 
+/// Uniswap V4 `Swap` is emitted by the PoolManager **singleton** (keyed by the
+/// indexed `PoolId`), not per-pool like V2/V3 — so it has a distinct signature
+/// and is routed by poolId, not by emitting address. Kept in a submodule because
+/// the generated type name `Swap` collides with the V3 event above.
+mod v4_events {
+    alloy::sol! {
+        event Swap(
+            bytes32 indexed id,
+            address indexed sender,
+            int128 amount0,
+            int128 amount1,
+            uint160 sqrtPriceX96,
+            uint128 liquidity,
+            int24 tick,
+            uint24 fee
+        );
+    }
+}
+
 /// Supported blockchain networks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chain {
@@ -121,24 +140,52 @@ pub struct RouteReport {
     pub pools: Vec<AnyPool>,
 }
 
-/// Apply a single Sync/Swap log to the matching pool in `pools`, using the
-/// prebuilt `idx` (pool_id → index). Returns true if a pool was updated.
-/// Shared by the polling (`refresh_via_logs`) and WS-streaming paths.
+/// Apply a single Sync/Swap log to the matching pool in `pools`. Returns the
+/// updated pool's `metadata().id` (the key used by the warm-cache eviction set),
+/// or `None` if no pool matched. Shared by the polling (`refresh_via_logs`) and
+/// WS-streaming paths.
+///
+/// Routing differs by venue:
+/// - V2 `Sync` / V3 `Swap` are emitted by the pool itself → matched via `idx`
+///   (pool address → index).
+/// - V4 `Swap` is emitted by the `pool_manager` singleton and carries the pool
+///   in the indexed `PoolId` (topic1) → matched via `v4_idx` (poolId → index).
 fn apply_log_to_pools(
     pools: &mut [AnyPool],
     idx: &HashMap<Address, usize>,
+    v4_idx: &HashMap<B256, usize>,
+    pool_manager: Address,
     log: &alloy::rpc::types::Log,
-) -> bool {
-    let Some(&i) = idx.get(&log.address()) else { return false };
-    let Some(topic0) = log.topic0() else { return false };
+) -> Option<Address> {
+    let topic0 = log.topic0()?;
 
+    // V4: PoolManager-emitted Swap, routed by the indexed PoolId. Decode pulls
+    // `id` from topic1 plus the new sqrtPrice/liquidity/tick from the data.
+    if log.address() == pool_manager && *topic0 == v4_events::Swap::SIGNATURE_HASH {
+        let decoded = v4_events::Swap::decode_log_data(log.data()).ok()?;
+        let &i = v4_idx.get(&decoded.id)?;
+        if let AnyPool::UniswapV4(v4) = &mut pools[i] {
+            v4.sqrt_price_x96 = U256::from(decoded.sqrtPriceX96);
+            v4.liquidity = decoded.liquidity;
+            v4.tick = decoded.tick.as_i32();
+            v4.stale = false;
+            // The pool's metadata id is the first 20 bytes of its PoolId (matches
+            // `UniswapV4Pool::new`); recompute it directly to avoid borrowing the
+            // pool immutably while the mutable borrow above is still in scope.
+            return Some(Address::from_slice(&v4.pool_id.as_slice()[0..20]));
+        }
+        return None;
+    }
+
+    // V2/V3: per-pool address.
+    let &i = idx.get(&log.address())?;
     if *topic0 == Sync::SIGNATURE_HASH {
         if let AnyPool::UniswapV2(v2) = &mut pools[i] {
             if let Ok(decoded) = Sync::decode_log_data(log.data()) {
                 v2.reserve0 = U256::from(decoded.reserve0);
                 v2.reserve1 = U256::from(decoded.reserve1);
                 v2.stale = false;
-                return true;
+                return Some(log.address());
             }
         }
     } else if *topic0 == Swap::SIGNATURE_HASH {
@@ -148,11 +195,11 @@ fn apply_log_to_pools(
                 v3.liquidity = decoded.liquidity;
                 v3.tick = decoded.tick.as_i32();
                 v3.stale = false;
-                return true;
+                return Some(log.address());
             }
         }
     }
-    false
+    None
 }
 
 /// Mutable state for the incremental (`find_best_route_async`) path.
@@ -302,7 +349,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                         .await
                         .map_err(|e| ArlandaError::RpcError(format!("get_block_number: {}", e)))?
                 }
-                Some(b) => match self.refresh_via_logs(&mut topology, b).await {
+                Some(b) => match self.refresh_via_logs(&mut topology, b, chain).await {
                     Ok((nb, set)) => {
                         changed = Some(set.into_iter().collect());
                         nb
@@ -395,9 +442,10 @@ impl<P: Provider + Clone + 'static> Engine<P> {
     }
 
     /// Incremental refresh via on-chain logs. Fetches `Sync`(V2) / `Swap`(V3)
-    /// events in `(from_block, latest]` and applies the new state directly from
-    /// the event payload — no per-pool RPC reads. Returns the latest block
-    /// scanned and the number of pools actually updated.
+    /// events (by pool address) **and** V4 `Swap` events (by the PoolManager
+    /// singleton, scoped to our pools' PoolIds) in `(from_block, latest]`, and
+    /// applies the new state directly from the event payload — no per-pool RPC
+    /// reads. Returns the latest block scanned and the set of changed pools.
     ///
     /// In production this would be fed by a WebSocket `eth_subscribe("logs")`
     /// stream; here we poll `eth_getLogs` for the block range, which works the
@@ -406,6 +454,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         &self,
         pools: &mut [AnyPool],
         from_block: u64,
+        chain: Chain,
     ) -> Result<(u64, std::collections::HashSet<Address>), ArlandaError> {
         let provider = &self.enumerator.provider;
         let latest = provider
@@ -416,14 +465,21 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             return Ok((latest, std::collections::HashSet::new()));
         }
 
-        // pool_id → index for O(1) application.
+        // pool address → index (V2/V3) and V4 PoolId → index (V4 swaps come from
+        // the PoolManager, not the pool, so they're routed by the indexed PoolId).
         let mut idx: HashMap<Address, usize> = HashMap::with_capacity(pools.len());
+        let mut v4_idx: HashMap<B256, usize> = HashMap::new();
         for (i, p) in pools.iter().enumerate() {
             idx.insert(p.metadata().id, i);
+            if let AnyPool::UniswapV4(v4) = p {
+                v4_idx.insert(v4.pool_id, i);
+            }
         }
 
         let sync_sig: B256 = Sync::SIGNATURE_HASH;
         let swap_sig: B256 = Swap::SIGNATURE_HASH;
+        let v4_swap_sig: B256 = v4_events::Swap::SIGNATURE_HASH;
+        let pool_manager = crate::constants::uniswap_v4_pool_manager(chain);
 
         // Restrict the filter to our tracked pool addresses. Public RPCs reject an
         // address-less event-signature-only `eth_getLogs` (`-32701`), and scoping
@@ -451,10 +507,30 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             logs.extend(part);
         }
 
+        // V4: one PoolManager-scoped query per PoolId chunk. V4 `Swap` is indexed
+        // by PoolId (topic1), so filtering on topic1 keeps it to OUR pools and
+        // bounds the result size the same way the V2/V3 address filter does.
+        if !v4_idx.is_empty() {
+            let pool_ids: Vec<B256> = v4_idx.keys().copied().collect();
+            for batch in pool_ids.chunks(chunk) {
+                let filter = Filter::new()
+                    .from_block(from_block + 1)
+                    .to_block(latest)
+                    .address(pool_manager)
+                    .event_signature(v4_swap_sig)
+                    .topic1(batch.to_vec());
+                let part = provider
+                    .get_logs(&filter)
+                    .await
+                    .map_err(|e| ArlandaError::RpcError(format!("get_logs(v4): {}", e)))?;
+                logs.extend(part);
+            }
+        }
+
         let mut changed: std::collections::HashSet<Address> = std::collections::HashSet::new();
         for log in &logs {
-            if apply_log_to_pools(pools, &idx, log) {
-                changed.insert(log.address()); // the emitting pool changed
+            if let Some(id) = apply_log_to_pools(pools, &idx, &v4_idx, pool_manager, log) {
+                changed.insert(id); // the pool that changed (V4: its synthesized id)
             }
         }
 
@@ -505,8 +581,13 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             self.incremental.lock().await.ws_active = true;
         }
 
-        let filter = Filter::new()
-            .event_signature(vec![Sync::SIGNATURE_HASH, Swap::SIGNATURE_HASH]);
+        // Subscribe to V2 `Sync`, V3 `Swap`, AND V4 `Swap` (PoolManager singleton).
+        let pool_manager = crate::constants::uniswap_v4_pool_manager(chain);
+        let filter = Filter::new().event_signature(vec![
+            Sync::SIGNATURE_HASH,
+            Swap::SIGNATURE_HASH,
+            v4_events::Swap::SIGNATURE_HASH,
+        ]);
 
         let sub = ws_provider
             .subscribe_logs(&filter)
@@ -517,19 +598,24 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         let task = tokio::spawn(async move {
             use futures::StreamExt;
             let mut stream = sub.into_stream();
-            tracing::info!("WS log subscription active (Sync/Swap)");
+            tracing::info!("WS log subscription active (Sync/Swap/V4-Swap)");
             while let Some(log) = stream.next().await {
                 let mut state = engine.incremental.lock().await;
                 if let Some(topo) = state.topology.as_mut() {
-                    // Rebuild idx lazily — pool set is stable, so cache could be
-                    // hoisted, but per-log cost is negligible vs network latency.
-                    let idx: HashMap<Address, usize> =
-                        topo.iter().enumerate().map(|(i, p)| (p.metadata().id, i)).collect();
-                    if apply_log_to_pools(topo, &idx, &log) {
+                    // Rebuild idx + v4_idx lazily — pool set is stable, so cache
+                    // could be hoisted, but per-log cost is negligible vs latency.
+                    let mut idx: HashMap<Address, usize> = HashMap::with_capacity(topo.len());
+                    let mut v4_idx: HashMap<B256, usize> = HashMap::new();
+                    for (i, p) in topo.iter().enumerate() {
+                        idx.insert(p.metadata().id, i);
+                        if let AnyPool::UniswapV4(v4) = p {
+                            v4_idx.insert(v4.pool_id, i);
+                        }
+                    }
+                    if let Some(pool) = apply_log_to_pools(topo, &idx, &v4_idx, pool_manager, &log) {
                         if let Some(bn) = log.block_number {
                             state.last_block = Some(bn);
                         }
-                        let pool = log.address();
                         state.changed_pools.insert(pool); // feeds revm cache eviction
                         tracing::debug!("WS: applied log for pool {:?}", pool);
                     }
@@ -978,5 +1064,70 @@ mod tests {
     fn test_cl_liquidity_floor_v3_unchanged() {
         assert!(passes_cl_liquidity_floor(&v3(2_000_000_000_000), 1_000_000_000_000, 1_000_000_000_000));
         assert!(!passes_cl_liquidity_floor(&v3(500), 1_000_000_000_000, 1_000_000_000_000));
+    }
+
+    fn v4_with_id(pool_id: B256, liquidity: u128) -> AnyPool {
+        AnyPool::UniswapV4(UniswapV4Pool::new(
+            Chain::Unichain, pool_id,
+            Address::repeat_byte(1), Address::repeat_byte(2),
+            18, 6,
+            U256::from(1u64) << 96, liquidity, 0, 3000, 60, Address::ZERO,
+        ))
+    }
+
+    /// A V4 `Swap` emitted by the PoolManager (keyed by indexed PoolId) must
+    /// refresh the matching pool's sqrtPrice/liquidity/tick — the path that was
+    /// previously missing (V4 pools never got incremental log refresh).
+    #[test]
+    fn test_v4_poolmanager_swap_refreshes_pool() {
+        use alloy::primitives::aliases::{I24, U24, U160};
+        use alloy::sol_types::SolEvent;
+
+        let pool_id = B256::repeat_byte(0xAB);
+        let pm = Address::repeat_byte(0x44);
+        let mut pools = vec![v4_with_id(pool_id, 1)];
+        let idx: HashMap<Address, usize> = HashMap::new();
+        let mut v4_idx: HashMap<B256, usize> = HashMap::new();
+        v4_idx.insert(pool_id, 0);
+
+        let new_sqrt = U160::from(123_456_789u64);
+        let ev = v4_events::Swap {
+            id: pool_id,
+            sender: Address::ZERO,
+            amount0: -5i128,
+            amount1: 7i128,
+            sqrtPriceX96: new_sqrt,
+            liquidity: 999_000_000_000u128,
+            tick: I24::try_from(42i32).unwrap(),
+            fee: U24::from(3000u32),
+        };
+        let log = alloy::rpc::types::Log {
+            inner: alloy::primitives::Log { address: pm, data: ev.encode_log_data() },
+            block_hash: None, block_number: Some(100), block_timestamp: None,
+            transaction_hash: None, transaction_index: None, log_index: None, removed: false,
+        };
+
+        let changed = apply_log_to_pools(&mut pools, &idx, &v4_idx, pm, &log);
+        assert_eq!(changed, Some(pools[0].metadata().id), "V4 swap must report the pool's id");
+        if let AnyPool::UniswapV4(v4) = &pools[0] {
+            assert_eq!(v4.liquidity, 999_000_000_000u128);
+            assert_eq!(v4.tick, 42);
+            assert_eq!(v4.sqrt_price_x96, U256::from(123_456_789u64));
+        } else { panic!("expected V4"); }
+
+        // Same log from a NON-PoolManager address must be ignored (belt-and-suspenders).
+        let mut pools2 = vec![v4_with_id(pool_id, 1)];
+        let log_wrong_addr = alloy::rpc::types::Log {
+            inner: alloy::primitives::Log { address: Address::repeat_byte(0x99), data: ev.encode_log_data() },
+            block_hash: None, block_number: Some(100), block_timestamp: None,
+            transaction_hash: None, transaction_index: None, log_index: None, removed: false,
+        };
+        assert_eq!(apply_log_to_pools(&mut pools2, &idx, &v4_idx, pm, &log_wrong_addr), None);
+
+        // Unknown PoolId must not match any pool.
+        let mut v4_idx_other: HashMap<B256, usize> = HashMap::new();
+        v4_idx_other.insert(B256::repeat_byte(0xCD), 0);
+        let mut pools3 = vec![v4_with_id(pool_id, 1)];
+        assert_eq!(apply_log_to_pools(&mut pools3, &idx, &v4_idx_other, pm, &log), None);
     }
 }
