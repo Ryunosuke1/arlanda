@@ -703,6 +703,25 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             }
         }
 
+        // Custom-math hooked V4 pools (admitted via V4_INCLUDE_HOOKED) are only
+        // trustworthy WITH a revm spot override — their closed-form rate is
+        // invalid. Drop any without one: that recovers the hooks revm could quote
+        // (category A) and cleanly excludes the ones whose hook reverts the quote
+        // (category B), since a reverting quote yields no override. With no revm
+        // validator, none get overrides ⇒ all such pools are dropped (safe).
+        let before_hooked = pools.len();
+        pools.retain(|p| match p {
+            AnyPool::UniswapV4(v4) if v4.has_custom_swap_math() => spot_overrides.contains_key(&v4.id),
+            _ => true,
+        });
+        let dropped_hooked = before_hooked - pools.len();
+        if dropped_hooked > 0 {
+            tracing::info!(
+                "dropped {} custom-math V4 pool(s) without a revm spot override (kept {} revm-quoted)",
+                dropped_hooked, spot_overrides.len()
+            );
+        }
+
         let sol = crate::loop_solver::LoopSolver::new(
             &pools, profit_token, crate::loop_solver::LoopSolverConfig::from_env(),
         ).with_spot_overrides(spot_overrides).solve();

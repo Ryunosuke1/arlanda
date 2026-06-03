@@ -68,7 +68,14 @@ impl PoolDiscovery for UniswapV4Discovery {
         let client = reqwest::Client::new();
         let mut pools: Vec<AnyPool> = Vec::new();
         let mut skipped_hooked = 0usize;
+        let mut admitted_hooked = 0usize;
         let mut skipped_dynamic_fee = 0usize;
+        // `V4_INCLUDE_HOOKED=1` admits custom-swap-math hooked pools (whose
+        // closed-form rate is invalid) so the revm spot-override pass can quote
+        // them exactly; route_from_topology then drops any that revm couldn't
+        // quote. Requires the revm validator — without it their rate is garbage,
+        // so they default to skipped.
+        let include_hooked = std::env::var("V4_INCLUDE_HOOKED").is_ok();
         // The Graph hard-caps `first` at 1000 per request, so "no limit" is
         // realized by id-cursor pagination: page through ALL pools 1000 at a
         // time, ordered by id, advancing `id_gt` past the last id. Unlike `skip`
@@ -155,13 +162,18 @@ impl PoolDiscovery for UniswapV4Discovery {
                     sqrt_price, liquidity, tick, fee_ppm, tick_spacing, hooks,
                 );
 
-                // Skip pools whose hook can override the swap delta — our
-                // V3-style closed-form math (used by the solver's compute_delta)
-                // would be wrong for them. Only the V4 Quoter could quote these,
-                // but the solver needs a closed form, so exclude for now.
+                // Pools whose hook can override the swap delta: our V3-style
+                // closed-form math is wrong for them, so only the V4 Quoter (run
+                // in revm) gives a correct rate. Skip by default; admit when
+                // `V4_INCLUDE_HOOKED` is set so the revm spot pass can quote them
+                // (route_from_topology drops any it can't).
                 if v4.has_custom_swap_math() {
-                    skipped_hooked += 1;
-                    continue;
+                    if include_hooked {
+                        admitted_hooked += 1;
+                    } else {
+                        skipped_hooked += 1;
+                        continue;
+                    }
                 }
 
                 pools.push(AnyPool::UniswapV4(v4));
@@ -174,10 +186,10 @@ impl PoolDiscovery for UniswapV4Discovery {
             }
         }
 
-        if skipped_hooked > 0 || skipped_dynamic_fee > 0 {
+        if skipped_hooked > 0 || skipped_dynamic_fee > 0 || admitted_hooked > 0 {
             tracing::info!(
-                "UniswapV4 discovery: {} pools usable, {} skipped (custom-math hooks), {} skipped (dynamic fee)",
-                pools.len(), skipped_hooked, skipped_dynamic_fee
+                "UniswapV4 discovery: {} pools usable, {} admitted (custom-math hooks, revm-quoted), {} skipped (custom-math hooks), {} skipped (dynamic fee)",
+                pools.len(), admitted_hooked, skipped_hooked, skipped_dynamic_fee
             );
         }
         Ok(pools)
