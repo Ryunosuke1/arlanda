@@ -893,57 +893,73 @@ impl<P: Provider + Clone + 'static> Engine<P> {
 
         let mut final_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
         let mut estimated_net_profit = U256::ZERO;
-        let mut best_analytic_profit = 0.0f64; // predicted max profit-token (wei) at x*
-        for chunk in sol.cycles.chunks(8) {
-            let results = futures::future::join_all(chunk.iter().map(|cycle| async move {
-                // Closed-form (Möbius) optimal input as the on-chain seed — exact
-                // for CP/in-tick legs, so the probe ladder only corrects for tick
-                // crossings/hooks around it instead of brute-forcing the size.
-                let (seed, analytic_profit) = match tx_decomposer::analytic_optimal_input(cycle, pools_ref) {
-                    Some((x_star, profit)) => (x_star, profit),
-                    None => (cycle[0].amount_in, 0.0),
-                };
-                let r = match (router_opt, ctx_ref) {
-                    (Some(router), Some(ctx)) => crate::executor::optimize_cycle_via_router(
-                        cycle, pi_ref, ctx, router, profit_token, provider,
-                    ).await,
-                    _ => tx_decomposer::optimize_cycle_size_onchain(seed, cycle, pools_ref, provider).await,
-                };
-                (cycle, seed, analytic_profit, r)
-            }))
-            .await;
-            for (_, _, ap, _) in &results {
-                if *ap > best_analytic_profit { best_analytic_profit = *ap; }
+        // Predicted max profit at the closed-form optimum, across all candidates
+        // (pure CPU, no RPC) — the analytic upper bound.
+        let best_analytic_profit = sol.cycles.iter()
+            .filter_map(|c| tx_decomposer::analytic_optimal_input(c, pools_ref).map(|(_, p)| p))
+            .fold(0.0f64, f64::max);
+
+        // Validation strategy:
+        //  - with a router: one whole-cycle eth_call per cycle (real exec path).
+        //  - else (default): per-cycle analytic-seeded probe ladder, cycles run
+        //    concurrently in chunks. The analytic x* seed keeps the ladder near
+        //    the optimum so few probes are needed.
+        //  - `VALIDATE_BATCH=1`: experimental Multicall3 hop-layer batch. NOTE: it
+        //    does NOT beat the per-cycle path here — each aggregate3 of N V3/V4
+        //    Quoter sims is a heavy eth_call (node-compute bound, not round-trip
+        //    bound), so batching bundles round-trips but not the server work, and
+        //    the node's eth_call gas cap limits batch size. True sub-block-time
+        //    validation needs LOCAL revm simulation (no per-call RPC), not this.
+        let use_batch = std::env::var("VALIDATE_BATCH").map(|v| v == "1").unwrap_or(false);
+        let results: Vec<Option<(U256, U256, Vec<TradeInstruction>)>> = match (router_opt, ctx_ref) {
+            (Some(router), Some(ctx)) => {
+                let mut acc = Vec::with_capacity(sol.cycles.len());
+                for chunk in sol.cycles.chunks(8) {
+                    let part = futures::future::join_all(chunk.iter().map(|cycle| {
+                        crate::executor::optimize_cycle_via_router(cycle, pi_ref, ctx, router, profit_token, provider)
+                    })).await;
+                    acc.extend(part);
+                }
+                acc
             }
-            let results: Vec<_> = results.into_iter().map(|(c, s, _, r)| (c, s, r)).collect();
-            for (cycle, seed, res) in results {
+            _ if use_batch => tx_decomposer::optimize_cycles_batched(&sol.cycles, pools_ref, provider).await,
+            _ => {
+                let mut acc = Vec::with_capacity(sol.cycles.len());
+                for chunk in sol.cycles.chunks(8) {
+                    let part = futures::future::join_all(chunk.iter().map(|cycle| {
+                        let seed = tx_decomposer::analytic_optimal_input(cycle, pools_ref)
+                            .map(|(x, _)| x).unwrap_or(cycle[0].amount_in);
+                        tx_decomposer::optimize_cycle_size_onchain(seed, cycle, pools_ref, provider)
+                    })).await;
+                    acc.extend(part);
+                }
+                acc
+            }
+        };
+
+        for (ci, res) in results.into_iter().enumerate() {
+            if let Some((best_in, best_out, legs)) = res {
                 if debug_cycles {
-                    let path: Vec<String> = cycle.iter()
-                        .map(|l| format!("{}", &format!("{:?}", l.pool_id)[..10]))
-                        .collect();
-                    tracing::info!(
-                        "cand seed={} path={:?} -> {:?}",
-                        seed, path, res.as_ref().map(|(i, o, _)| (i.to_string(), o.to_string()))
-                    );
+                    let path: Vec<String> = sol.cycles[ci].iter()
+                        .map(|l| format!("{}", &format!("{:?}", l.pool_id)[..10])).collect();
+                    tracing::info!("cand path={:?} -> in={} out={}", path, best_in, best_out);
                 }
-                if let Some((best_in, best_out, legs)) = res {
-                    let gross = best_out.saturating_sub(best_in);
-                    gross_positive += 1;
-                    let gas_cost = if net_screen {
-                        U256::from(tx_decomposer::estimate_cycle_gas(&legs, pi_ref)).saturating_mul(gas_price)
-                    } else {
-                        U256::ZERO
-                    };
-                    let net = gross.saturating_sub(gas_cost);
-                    if net_screen && net <= min_net {
-                        if debug_cycles {
-                            tracing::info!("  net-screen drop: gross={} gas_cost={} net={}", gross, gas_cost, net);
-                        }
-                        continue;
+                let gross = best_out.saturating_sub(best_in);
+                gross_positive += 1;
+                let gas_cost = if net_screen {
+                    U256::from(tx_decomposer::estimate_cycle_gas(&legs, pi_ref)).saturating_mul(gas_price)
+                } else {
+                    U256::ZERO
+                };
+                let net = gross.saturating_sub(gas_cost);
+                if net_screen && net <= min_net {
+                    if debug_cycles {
+                        tracing::info!("  net-screen drop: gross={} gas_cost={} net={}", gross, gas_cost, net);
                     }
-                    estimated_net_profit = estimated_net_profit.saturating_add(net);
-                    final_cycles.push(legs);
+                    continue;
                 }
+                estimated_net_profit = estimated_net_profit.saturating_add(net);
+                final_cycles.push(legs);
             }
         }
         tracing::info!(

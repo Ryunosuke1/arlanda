@@ -275,6 +275,31 @@ impl AnyPool {
         }
     }
 
+    /// `(quoter_target, calldata)` for a single Multicall3-batchable exact-input
+    /// quote, or `None` if this pool type isn't batch-quotable (caller falls back
+    /// to the sequential `eth_call_quote`). Decode the raw result with
+    /// [`decode_quote`](Self::decode_quote). Currently V3 + V4 (the venues whose
+    /// quoters are simple `(target, calldata) → amountOut` calls).
+    pub fn quote_call(&self, token_in: Address, token_out: Address, amount_in: U256) -> Option<(Address, Vec<u8>)> {
+        match self {
+            Self::UniswapV3(p) => Some(p.quote_call(token_in, token_out, amount_in)),
+            Self::UniswapV4(p) => {
+                let quoter = crate::constants::uniswap_v4_quoter(p.chain)?;
+                Some((quoter, p.quote_calldata(token_in, amount_in)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Decode `amountOut` from a [`quote_call`](Self::quote_call) raw return.
+    pub fn decode_quote(&self, bytes: &[u8]) -> Option<U256> {
+        match self {
+            Self::UniswapV3(_) => crate::pools::UniswapV3Pool::decode_quote_output(bytes),
+            Self::UniswapV4(_) => crate::pools::UniswapV4Pool::decode_quote_output(bytes),
+            _ => None,
+        }
+    }
+
     pub async fn balance_of<P: Provider>(&self, provider: &P, token: Address) -> Result<U256, ArlandaError> {
         match self {
             Self::UniswapV2(p) => p.balance_of(provider, token).await,

@@ -1,10 +1,24 @@
-use alloy::primitives::{Address, U256};
+use alloy::primitives::{address, Address, U256};
 use alloy::providers::Provider;
+use alloy::sol;
 use std::collections::HashMap;
 
 use crate::errors::ArlandaError;
 use crate::pool::{u256_to_f64, AnyPool, DexType};
 use crate::solver::TradeInstruction;
+
+/// Multicall3 — canonical address, deployed on virtually every chain incl.
+/// Unichain (verified on-chain). Batches many independent `eth_call`s into one.
+const MULTICALL3: Address = address!("cA11bde05977b3631167028862bE2a173976CA11");
+
+sol! {
+    #[sol(rpc)]
+    interface IMulticall3 {
+        struct Call3 { address target; bool allowFailure; bytes callData; }
+        struct Result { bool success; bytes returnData; }
+        function aggregate3(Call3[] calldata calls) external payable returns (Result[] memory returnData);
+    }
+}
 
 /// Closed-form optimal input size for a cycle of constant-product legs.
 ///
@@ -111,6 +125,180 @@ pub fn estimate_cycle_gas(
         };
     }
     gas
+}
+
+/// Multicall3-batched, analytic-seeded size optimization for MANY cycles at once.
+///
+/// For each cycle it probes a geometric size ladder seeded at the closed-form
+/// optimum [`analytic_optimal_input`] (real optimum is at/below it for thin pools),
+/// and simulates every (cycle, size) chain by HOP LAYER: at each round, every live
+/// run's next-leg quote is batched into ONE `Multicall3.aggregate3` (independent of
+/// which cycle/hop it belongs to), so the whole validation collapses to ~max_hops
+/// round-trips instead of (cycles × sizes × hops) serial `eth_call`s. Cycles with a
+/// leg that isn't batch-quotable (non-V3/V4) fall back to the sequential
+/// [`optimize_cycle_size_onchain`].
+///
+/// Returns, per input cycle, the best feasible `(best_in, best_out, sized_legs)`
+/// (gross out>in), or `None`. Net-of-gas filtering stays with the caller.
+pub async fn optimize_cycles_batched<P: Provider>(
+    cycles: &[Vec<TradeInstruction>],
+    pools: &[AnyPool],
+    provider: &P,
+) -> Vec<Option<(U256, U256, Vec<TradeInstruction>)>> {
+    let pool_idx: HashMap<Address, &AnyPool> =
+        pools.iter().map(|p| (p.metadata().id, p)).collect();
+
+    // Size ladder shape (geometric around the analytic seed). Probe mostly DOWN
+    // from x* (the within-tick upper bound; thin pools peak below it) plus a step
+    // up in case x* under-shoots a deep pool.
+    let lo: i32 = std::env::var("SIZE_ONCHAIN_MIN_SHIFT").ok().and_then(|s| s.parse().ok()).unwrap_or(-14);
+    let hi: i32 = std::env::var("SIZE_ONCHAIN_MAX_SHIFT").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+    let step: i32 = std::env::var("SIZE_ONCHAIN_STEP").ok().and_then(|s| s.parse().ok()).filter(|&s| s >= 1).unwrap_or(2);
+    // Each sub-call is a full V3/V4 Quoter swap simulation — heavy server-side, so
+    // keep `aggregate3` batches SMALL (a 250-call batch overruns the node's
+    // eth_call gas and hangs). And cap how many batches are in flight at once
+    // (an unbounded fan-out 429-storms the RPC). Tunable.
+    let chunk: usize = std::env::var("MULTICALL3_CHUNK").ok().and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(25);
+    let wave: usize = std::env::var("MULTICALL3_WAVE").ok().and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(8);
+    // Hard per-batch timeout: the shared provider's retry layer would otherwise
+    // retry a failed/over-gas aggregate3 ~10× with backoff (~minutes). A timed-out
+    // batch just drops its runs — bounds the whole pass. Tunable.
+    let batch_timeout = std::time::Duration::from_millis(
+        std::env::var("MULTICALL3_TIMEOUT_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(4000),
+    );
+
+    // A "run" = one (cycle, size) chain in flight at a given leg.
+    struct Run { cyc: usize, size_amt: U256, leg: usize, amt: U256 }
+    let mut runs: Vec<Run> = Vec::new();
+    let mut fallback: Vec<usize> = Vec::new(); // cycle idxs needing sequential path
+
+    for (ci, cycle) in cycles.iter().enumerate() {
+        if cycle.is_empty() { continue; }
+        // Batch-quotable only if every leg's pool supports quote_call.
+        let batchable = cycle.iter().all(|l| {
+            pool_idx.get(&l.pool_id)
+                .map(|p| p.quote_call(l.token_in, l.token_out, U256::from(1u64)).is_some())
+                .unwrap_or(false)
+        });
+        if !batchable {
+            fallback.push(ci);
+            continue;
+        }
+        let seed = analytic_optimal_input(cycle, pools)
+            .map(|(x, _)| x)
+            .unwrap_or(cycle[0].amount_in);
+        if seed.is_zero() { fallback.push(ci); continue; }
+        let mut k = lo;
+        while k <= hi {
+            let amt = if k < 0 { seed >> ((-k) as usize) } else { seed << (k as usize) };
+            k += step;
+            if !amt.is_zero() {
+                runs.push(Run { cyc: ci, size_amt: amt, leg: 0, amt });
+            }
+        }
+    }
+
+    // (cyc, size_amt) -> final output, accumulated as runs finish.
+    let mut finals: HashMap<(usize, U256), U256> = HashMap::new();
+
+    // Hop layers: each round batches all live runs' next-leg quotes.
+    while !runs.is_empty() {
+        // Build calls; remember (run index, pool) to decode + advance.
+        let mut calls: Vec<IMulticall3::Call3> = Vec::with_capacity(runs.len());
+        let mut owners: Vec<usize> = Vec::with_capacity(runs.len());
+        for (ri, run) in runs.iter().enumerate() {
+            let leg = &cycles[run.cyc][run.leg];
+            let Some(pool) = pool_idx.get(&leg.pool_id) else { continue };
+            let Some((target, data)) = pool.quote_call(leg.token_in, leg.token_out, run.amt) else { continue };
+            calls.push(IMulticall3::Call3 { target, allowFailure: true, callData: data.into() });
+            owners.push(ri);
+        }
+        if calls.is_empty() { break; }
+
+        // aggregate3 in bounded chunks, concurrently. Track each chunk's length so
+        // a wholesale-failed chunk pads with Nones and keeps `flat` aligned to
+        // `owners`.
+        let chunk_vecs: Vec<Vec<IMulticall3::Call3>> = calls.chunks(chunk).map(|c| c.to_vec()).collect();
+        let chunk_lens: Vec<usize> = chunk_vecs.iter().map(|c| c.len()).collect();
+        // Run chunks in bounded waves so no more than `wave` heavy aggregate3
+        // eth_calls are in flight at once.
+        let mut results_per_chunk = Vec::with_capacity(chunk_vecs.len());
+        let mut iter = chunk_vecs.into_iter().peekable();
+        while iter.peek().is_some() {
+            let batch: Vec<_> = iter.by_ref().take(wave).collect();
+            let part = futures::future::join_all(batch.into_iter().map(|c| {
+                let mc = IMulticall3::new(MULTICALL3, provider);
+                async move {
+                    match tokio::time::timeout(batch_timeout, mc.aggregate3(c).call()).await {
+                        Ok(Ok(v)) => Some(v),
+                        _ => None, // timeout or rpc error → drop this batch's runs
+                    }
+                }
+            })).await;
+            results_per_chunk.extend(part);
+        }
+        let mut flat: Vec<Option<(bool, Vec<u8>)>> = Vec::with_capacity(owners.len());
+        for (ci, r) in results_per_chunk.into_iter().enumerate() {
+            let expected = chunk_lens[ci];
+            match r {
+                Some(v) => {
+                    let got = v.len();
+                    for item in v { flat.push(Some((item.success, item.returnData.to_vec()))); }
+                    for _ in got..expected { flat.push(None); } // short response → pad
+                }
+                None => for _ in 0..expected { flat.push(None); }, // chunk failed
+            }
+        }
+
+        let mut next: Vec<Run> = Vec::new();
+        for (k, &ri) in owners.iter().enumerate() {
+            let run = &runs[ri];
+            let leg = &cycles[run.cyc][run.leg];
+            let pool = match pool_idx.get(&leg.pool_id) { Some(p) => p, None => continue };
+            let out = flat.get(k).and_then(|o| o.as_ref())
+                .filter(|(ok, _)| *ok)
+                .and_then(|(_, bytes)| pool.decode_quote(bytes));
+            match out {
+                Some(amt) if !amt.is_zero() => {
+                    if run.leg + 1 >= cycles[run.cyc].len() {
+                        finals.insert((run.cyc, run.size_amt), amt); // chain complete
+                    } else {
+                        next.push(Run { cyc: run.cyc, size_amt: run.size_amt, leg: run.leg + 1, amt });
+                    }
+                }
+                _ => { /* revert / 0 / decode fail → run dies */ }
+            }
+        }
+        runs = next;
+    }
+
+    // Pick the best size per cycle (max gross out>in) and rebuild sized legs.
+    let mut out: Vec<Option<(U256, U256, Vec<TradeInstruction>)>> = vec![None; cycles.len()];
+    for ((cyc, size_in), final_out) in finals {
+        if final_out <= size_in { continue; }
+        let profit = final_out - size_in;
+        let better = match &out[cyc] {
+            Some((bi, bo, _)) => profit > bo.saturating_sub(*bi),
+            None => true,
+        };
+        if better {
+            // Re-derive per-leg amounts at this winning size (one cheap sequential
+            // pass) so the returned legs carry exact amounts for the executor.
+            if let Ok((real_out, legs)) = simulate_cycle_amount_onchain(size_in, &cycles[cyc], pools, provider).await {
+                if real_out > size_in {
+                    out[cyc] = Some((size_in, real_out, legs));
+                }
+            }
+        }
+    }
+
+    // Sequential fallback for non-batchable cycles.
+    for ci in fallback {
+        let seed = cycles[ci][0].amount_in;
+        out[ci] = optimize_cycle_size_onchain(seed, &cycles[ci], pools, provider).await;
+    }
+
+    out
 }
 
 /// Simulate a cycle by propagating `initial_amount_in` through each leg using
