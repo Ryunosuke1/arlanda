@@ -685,8 +685,19 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 }
                 if !calldatas.is_empty() {
                     let block = provider.get_block_number().await.unwrap_or(0);
-                    let outs = validator.lock().await
-                        .call_outputs(block, changed, quoter, &calldatas).await.unwrap_or_default();
+                    // Warm every V4 pool's fixed state slots in a few batched
+                    // `extsload` calls before the cold spot pass, so the hooked-pool
+                    // swap simulations don't each block on serial per-slot RPC.
+                    let pm = crate::constants::uniswap_v4_pool_manager(chain);
+                    let v4_ids: Vec<B256> = pools.iter().filter_map(|p| match p {
+                        AnyPool::UniswapV4(v4) => Some(v4.pool_id),
+                        _ => None,
+                    }).collect();
+                    let outs = {
+                        let mut v = validator.lock().await;
+                        v.set_v4_prefetch(pm, v4_ids);
+                        v.call_outputs(block, changed, quoter, &calldatas).await.unwrap_or_default()
+                    };
                     evict_done = true;
                     for (i, (id, dec0, dec1, a0, a1)) in meta_list.iter().enumerate() {
                         let dec = |o: Option<&Option<(Vec<u8>, u64)>>| o.and_then(|x| x.as_ref())

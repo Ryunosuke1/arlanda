@@ -21,6 +21,13 @@ use revm::{
 };
 use alloy_provider::ProviderBuilder;
 
+alloy::sol! {
+    #[sol(rpc)]
+    interface IExtsload {
+        function extsload(bytes32[] calldata slots) external view returns (bytes32[] memory);
+    }
+}
+
 /// Unused EOA used as the in-revm router deployer. Its `CREATE(addr, 0)` is
 /// deterministic, so the injected router lands at a stable address every re-warm.
 const REVM_DEPLOYER: Address = address!("00000000000000000000000000000000ad1a0da0");
@@ -56,13 +63,25 @@ pub struct RevmValidator {
     deployed: Option<Address>,
     block: u64,
     warm: Option<Cache>,
+    /// V4 prefetch hint: `(PoolManager, pool_ids)`. When set, a COLD `run()`
+    /// batch-reads each pool's fixed state slots from the PoolManager via
+    /// `extsload` and seeds the cache, so the swap simulations don't each block on
+    /// serial per-slot RPC fetches. Set by the engine before a V4-heavy batch.
+    v4_prefetch: Option<(Address, Vec<revm::primitives::B256>)>,
 }
 
 impl RevmValidator {
     /// `init_code` is the router CREATE bytecode (creation code ++ constructor
     /// args). It is deployed inside revm on first use.
     pub fn new(rpc_url: String, init_code: Vec<u8>) -> Self {
-        Self { rpc_url, init_code, deployed: None, block: 0, warm: None }
+        Self { rpc_url, init_code, deployed: None, block: 0, warm: None, v4_prefetch: None }
+    }
+
+    /// Provide the V4 PoolManager + the PoolIds the next batch will touch, so a
+    /// COLD `run()` can warm their fixed state slots in a few batched `extsload`
+    /// calls instead of thousands of serial lazy fetches. Cleared after one use.
+    pub fn set_v4_prefetch(&mut self, pool_manager: Address, pool_ids: Vec<revm::primitives::B256>) {
+        self.v4_prefetch = if pool_ids.is_empty() { None } else { Some((pool_manager, pool_ids)) };
     }
 
     /// Validate `calldatas` against the in-revm router at `block`. `evict` is the
@@ -141,12 +160,45 @@ impl RevmValidator {
         }
         let client = crate::build_rpc_client(&urls);
         let provider = ProviderBuilder::new().connect_client(client);
+        let prefetch_provider = provider.clone();
         let alloy_db = WrapDatabaseAsync::new(AlloyDB::new(provider, block.into()))
             .ok_or("revm AlloyDB needs a tokio runtime")?;
         let mut cache_db = CacheDB::new(alloy_db);
         if let Some(w) = self.warm.take() {
             cache_db.cache = w; // restore the warm state from the previous batch
         }
+
+        // V4 PREFETCH (cold pass only): the lazy AlloyDB fetches one touched slot
+        // per blocking RPC, fully serialized — thousands of round-trips on a cold
+        // V4-heavy tick (the ~895-pool hook spot pass). Instead, batch-read each
+        // pool's fixed state slots (slot0, feeGrowthGlobal0/1, liquidity) from the
+        // PoolManager via `extsload` in a few calls and seed them, so the swap
+        // simulations run warm. `REVM_NO_PREFETCH` disables it.
+        if warm_before == 0 && std::env::var("REVM_NO_PREFETCH").is_err() {
+            if let Some((pm, pool_ids)) = self.v4_prefetch.clone() {
+                match prefetch_v4_pool_slots(&prefetch_provider, block, pm, &pool_ids).await {
+                    Some((code, balance, nonce, kv)) => {
+                        let bytecode = revm::bytecode::Bytecode::new_raw(code.into());
+                        let mut info = revm::state::AccountInfo::default();
+                        info.balance = balance;
+                        info.nonce = nonce;
+                        info.code_hash = bytecode.hash_slow();
+                        info.code = Some(bytecode);
+                        cache_db.insert_account_info(pm, info);
+                        for (slot, val) in &kv {
+                            let _ = cache_db.insert_account_storage(pm, *slot, *val);
+                        }
+                        tracing::info!(
+                            "revm V4 prefetch: warmed {} state slots across {} pools (PoolManager {:?})",
+                            kv.len(), pool_ids.len(), pm
+                        );
+                    }
+                    None => tracing::warn!("revm V4 prefetch: extsload returned nothing — falling back to lazy"),
+                }
+            }
+        }
+        self.v4_prefetch = None; // single-use hint
+
         let mut evm = Context::mainnet().with_db(cache_db).build_mainnet();
 
         // Resolve the call target. `None` ⇒ deploy the router in-revm (once per
@@ -209,6 +261,88 @@ impl RevmValidator {
         self.warm = Some(evm.ctx.journaled_state.database.cache);
         Ok(out)
     }
+}
+
+/// Batch-read the fixed Uniswap V4 pool state slots for every `pool_id` from the
+/// PoolManager and return them as `(code, balance, nonce, [(slot, value)])` ready
+/// to seed into revm's cache for the PoolManager account.
+///
+/// V4 stores each pool's `Pool.State` in the PoolManager at
+/// `base = keccak256(poolId ++ uint256(POOLS_SLOT))` with `POOLS_SLOT = 6`
+/// (StateLibrary). The fixed (always-accessed-by-a-swap) members are:
+///   base+0 = slot0 (sqrtPriceX96 | tick | protocolFee | lpFee)
+///   base+1 = feeGrowthGlobal0X128
+///   base+2 = feeGrowthGlobal1X128
+///   base+3 = liquidity
+/// (The `ticks`/`tickBitmap` nested mappings at base+4/+5 are data-dependent and
+/// left to lazy fetch — a tiny spot probe rarely crosses a tick.) Slots are read
+/// in bounded chunks via `extsload(bytes32[])` — a handful of calls for hundreds
+/// of pools, vs thousands of serial lazy `eth_getStorageAt`. Verified on Unichain:
+/// the derived slots reproduce StateView's getSlot0/getLiquidity exactly.
+async fn prefetch_v4_pool_slots<P>(
+    provider: &P,
+    block: u64,
+    pool_manager: Address,
+    pool_ids: &[revm::primitives::B256],
+) -> Option<(Vec<u8>, revm::primitives::U256, u64, Vec<(revm::primitives::U256, revm::primitives::U256)>)>
+where
+    P: alloy_provider::Provider + Clone + Send + Sync + 'static,
+{
+    use alloy::eips::BlockId;
+    use revm::primitives::{keccak256, B256, U256};
+
+    const POOLS_SLOT: u64 = 6;
+    // Chunk so a single `extsload(bytes32[])` stays well under RPC response limits.
+    let chunk_pools: usize = std::env::var("REVM_PREFETCH_CHUNK").ok()
+        .and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(150);
+    let block_id = BlockId::from(block);
+    let provider = provider.clone();
+
+    // Build the 4 fixed slots per pool, tracking the parallel slot list for seeding.
+    let slot6 = U256::from(POOLS_SLOT).to_be_bytes::<32>();
+    let mut all_slots: Vec<B256> = Vec::with_capacity(pool_ids.len() * 4);
+    for pid in pool_ids {
+        let mut buf = [0u8; 64];
+        buf[..32].copy_from_slice(pid.as_slice());
+        buf[32..].copy_from_slice(&slot6);
+        let base = U256::from_be_bytes(keccak256(buf).0);
+        for off in 0u64..4 {
+            all_slots.push(B256::from((base + U256::from(off)).to_be_bytes::<32>()));
+        }
+    }
+
+    // extsload in bounded chunks (chunk_pools pools → chunk_pools*4 slots/call).
+    let mut kv: Vec<(U256, U256)> = Vec::with_capacity(all_slots.len());
+    let mut got_any = false;
+    for chunk in all_slots.chunks(chunk_pools * 4) {
+        let ext = IExtsload::new(pool_manager, &provider);
+        match ext.extsload(chunk.to_vec()).block(block_id).call().await {
+            Ok(values) => {
+                got_any = true;
+                for (slot, val) in chunk.iter().zip(values.into_iter()) {
+                    kv.push((
+                        U256::from_be_bytes(slot.0),
+                        U256::from_be_bytes(val.0),
+                    ));
+                }
+            }
+            Err(e) => {
+                tracing::warn!("revm V4 prefetch extsload chunk failed: {e}");
+            }
+        }
+    }
+    if !got_any {
+        return None;
+    }
+
+    // PoolManager account info (code/balance/nonce) — one fetch each; without it
+    // the storage inserts would lazy-load the account.
+    let code = provider.get_code_at(pool_manager).block_id(block_id).await.ok()
+        .map(|b| b.to_vec()).unwrap_or_default();
+    let balance = provider.get_balance(pool_manager).block_id(block_id).await.unwrap_or(U256::ZERO);
+    let nonce = provider.get_transaction_count(pool_manager).block_id(block_id).await.unwrap_or(0);
+
+    Some((code, balance, nonce, kv))
 }
 
 /// Simulate each `multicall` calldata against the router on a state fork pinned at
