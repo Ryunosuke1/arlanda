@@ -72,18 +72,29 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
         // FOLLOW-UP: batch these StateView reads via extsload (one call for many
         // pools) like the revm prefetch, instead of 2 sequential reads per pool.
         if !uniswap_v4.is_empty() {
-            use futures::stream::{self, StreamExt};
-            let provider = self.provider.clone();
-            let conc: usize = std::env::var("V4_REFRESH_CONCURRENCY").ok()
-                .and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(24);
-            let fut = stream::iter(uniswap_v4.iter_mut())
-                .for_each_concurrent(conc, |p| {
-                    let provider = provider.clone();
-                    async move {
-                        let _ = p.refresh(&provider).await;
-                    }
-                });
-            let _ = timeout(refresh_timeout(60), fut).await; // best-effort; partial ok
+            // Fast path: one extsload(bytes32[]) batch reads slot0+liquidity for
+            // many pools at once. The PoolManager is per-chain (all V4 pools in a
+            // run share the chain). Falls back to per-pool StateView reads if the
+            // batch errors (e.g. chain without extsload). Timeout-bounded either way.
+            let pm = crate::constants::uniswap_v4_pool_manager(uniswap_v4[0].chain);
+            let batched = timeout(
+                refresh_timeout(60),
+                crate::pools::UniswapV4Pool::refresh_many_extsload(&self.provider, pm, uniswap_v4.as_mut_slice()),
+            ).await;
+            let ok = matches!(batched, Ok(Ok(())));
+            if !ok {
+                tracing::warn!("V4 extsload batch refresh failed/timed out — per-pool fallback");
+                use futures::stream::{self, StreamExt};
+                let provider = self.provider.clone();
+                let conc: usize = std::env::var("V4_REFRESH_CONCURRENCY").ok()
+                    .and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(24);
+                let fut = stream::iter(uniswap_v4.iter_mut())
+                    .for_each_concurrent(conc, |p| {
+                        let provider = provider.clone();
+                        async move { let _ = p.refresh(&provider).await; }
+                    });
+                let _ = timeout(refresh_timeout(60), fut).await;
+            }
         }
         if !klayswap.is_empty() {
             use futures::stream::{self, StreamExt};
