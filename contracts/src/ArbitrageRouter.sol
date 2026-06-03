@@ -408,6 +408,22 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
             bytes memory hookData
         ) = abi.decode(callData, (PoolKey, IPoolManager.SwapParams, bytes));
 
+        // Credit sentinel: amountSpecified == 0 means "swap the full current
+        // balance of the input token" (the previous leg's output, take()'n to this
+        // router as a real balance) — mirrors the _execV3Swap/_execV2Swap dynamic
+        // path. Only the FIRST leg carries an explicit (negative, exact-input)
+        // amount; intermediate legs chain via balance. Without this, a 0 reaches
+        // PoolManager.swap and reverts SwapAmountCannotBeZero.
+        if (params.amountSpecified == 0) {
+            Currency inCur = params.zeroForOne ? key.currency0 : key.currency1;
+            address inTok = Currency.unwrap(inCur);
+            uint256 bal = inTok == address(0)
+                ? address(this).balance
+                : IERC20(inTok).balanceOf(address(this));
+            if (bal == 0) return; // nothing to swap → skip leg
+            params.amountSpecified = -int256(bal); // negative = exact input
+        }
+
         BalanceDelta delta = poolManager.swap(key, params, hookData);
 
         int128 amt0 = delta.amount0();
