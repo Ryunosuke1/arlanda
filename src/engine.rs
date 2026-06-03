@@ -67,6 +67,8 @@ pub enum Chain {
     Polygon,
     /// Monad mainnet (high-performance EVM L1; chain id 143, ~400ms blocks).
     Monad,
+    /// Unichain mainnet (Uniswap's OP Stack L2; chain id 130, ~1s blocks).
+    Unichain,
     Sepolia,
     /// Kaia mainnet (formerly Klaytn; chain id 8217).
     Kaia,

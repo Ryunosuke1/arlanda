@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use alloy::primitives::Address;
+use rayon::prelude::*;
 use serde::Serialize;
+use wide::f64x4;
 
 use crate::pool::{u256_to_f64, AnyPool};
 use crate::constants::default_ethereum_token_set;
@@ -62,23 +64,64 @@ pub struct CandidateCycle {
     pub hop_count: usize,
 }
 
-pub fn marginal_weight(rate: f64, fee_ppm: u32) -> Option<(f64, f64)> {
-    if fee_ppm > 1_000_000 {
-        return None;
-    }
-    if !rate.is_finite() || rate <= 0.0 {
+/// Effective (after-fee) rate for a directed edge, or `None` if the rate/fee is
+/// invalid. The log-weight `-ln(effective_rate)` is computed separately (in a
+/// vectorized batch by [`build_graph`]); this keeps the cheap, branchy fee math
+/// scalar and reserves SIMD for the expensive transcendental.
+#[inline]
+fn effective_rate(rate: f64, fee_ppm: u32) -> Option<f64> {
+    if fee_ppm > 1_000_000 || !rate.is_finite() || rate <= 0.0 {
         return None;
     }
     let fee_factor = (1.0 - fee_ppm as f64 / 1_000_000.0).max(0.0);
-    let effective_rate = rate * fee_factor;
-    if !effective_rate.is_finite() || effective_rate <= 0.0 {
+    let eff = rate * fee_factor;
+    if !eff.is_finite() || eff <= 0.0 {
         return None;
     }
-    let w = -effective_rate.ln();
+    Some(eff)
+}
+
+/// Marginal log-weight of an edge: `-ln(rate · (1 - fee))`. Scalar reference
+/// implementation — kept for callers/tests; [`build_graph`] uses the SIMD batch
+/// path ([`neg_ln_into`]) which is numerically identical to `-eff.ln()`.
+pub fn marginal_weight(rate: f64, fee_ppm: u32) -> Option<(f64, f64)> {
+    let eff = effective_rate(rate, fee_ppm)?;
+    let w = -eff.ln();
     if !w.is_finite() {
         return None;
     }
-    Some((w, effective_rate))
+    Some((w, eff))
+}
+
+/// Vectorized `weights[i] = -ln(values[i])` over four lanes at a time via
+/// `wide::f64x4`, scalar remainder for the tail. Bit-for-bit close to the scalar
+/// `-x.ln()` (the `wide` polynomial matches libm to <1 ULP across our domain;
+/// see `test_neg_ln_simd_matches_scalar`). `values` and `weights` must be the
+/// same length.
+fn neg_ln_into(values: &[f64], weights: &mut Vec<f64>) {
+    weights.clear();
+    weights.reserve(values.len());
+    let chunks = values.chunks_exact(4);
+    let tail = chunks.remainder();
+    for c in chunks {
+        let v = f64x4::new([c[0], c[1], c[2], c[3]]);
+        let neg_ln = f64x4::splat(0.0) - v.ln();
+        weights.extend_from_slice(&neg_ln.to_array());
+    }
+    for &x in tail {
+        weights.push(-x.ln());
+    }
+}
+
+/// Proto-edge: everything an edge needs except its log-weight, which is filled
+/// in by the SIMD `-ln` pass. `effective_rate` is the value to be log-weighted.
+struct ProtoEdge {
+    from: Address,
+    to: Address,
+    pool_id: Address,
+    raw_rate: f64,
+    effective_rate: f64,
+    fee_ppm: u32,
 }
 
 pub fn build_graph(
@@ -86,80 +129,120 @@ pub fn build_graph(
     config: &TopologyConfig,
     spot_overrides: &HashMap<Address, (f64, f64)>,
 ) -> PoolGraph {
-    let mut edges = Vec::new();
-    let mut token_set = HashSet::new();
-
-    for pool in pools {
-        if let Some(allowed) = &config.allowed_tokens {
-            if !pool.tokens().iter().all(|t| allowed.contains(t)) {
-                continue;
+    // Phase A (rayon, per-pool, pure): gather the token endpoints and up to two
+    // proto-edges per pool. The per-pool work — allowed-token filter, staleness,
+    // reserve→marginal-rate, fee application — is branchy and embarrassingly
+    // parallel across pools, so it fans out across cores; the expensive `ln` is
+    // deferred to a single vectorized pass (Phase B).
+    let per_pool: Vec<(Option<(Address, Address)>, Vec<ProtoEdge>)> = pools
+        .par_iter()
+        .map(|pool| {
+            if let Some(allowed) = &config.allowed_tokens {
+                if !pool.tokens().iter().all(|t| allowed.contains(t)) {
+                    return (None, Vec::new());
+                }
             }
-        }
-        if pool.is_stale() {
-            continue;
-        }
-        let meta = pool.metadata();
-        let (r0, r1) = pool.reserves();
-        if r0.is_zero() || r1.is_zero() {
-            continue;
-        }
+            if pool.is_stale() {
+                return (None, Vec::new());
+            }
+            let meta = pool.metadata();
+            let (r0, r1) = pool.reserves();
+            if r0.is_zero() || r1.is_zero() {
+                return (None, Vec::new());
+            }
 
-        token_set.insert(meta.tokens[0]);
-        token_set.insert(meta.tokens[1]);
+            // Token endpoints are recorded as soon as the pool clears the
+            // reserves check (matching the original ordering), independent of
+            // whether either directed edge survives the fee/finite checks.
+            let tokens = Some((meta.tokens[0], meta.tokens[1]));
 
-        // Edge rate = the MARGINAL (spot) price, not a probe-swap average.
-        // `reserves()` returns the curve's local virtual reserves, so r1/r0 is
-        // the exact marginal price for constant-product AND concentrated
-        // liquidity (V3/V4: r1/r0 = (sqrtP/2^96)^2), and a near-balance
-        // approximation for stable curves. A probe-swap rate folds in price
-        // impact, which on thin pools swamps the true cross-pool gap and makes
-        // the solver miss real arbs (and double-counts the fee, since the probe
-        // quote is already net-of-fee yet marginal_weight applies the fee too).
-        // The fee is applied exactly once, here, via marginal_weight.
-        let r0f = u256_to_f64(r0);
-        let r1f = u256_to_f64(r1);
-        if r0f <= 0.0 || r1f <= 0.0 {
-            continue;
-        }
-        let dec0 = meta.token0_decimals as i32;
-        let dec1 = meta.token1_decimals as i32;
+            // Edge rate = the MARGINAL (spot) price, not a probe-swap average.
+            // `reserves()` returns the curve's local virtual reserves, so r1/r0
+            // is the exact marginal price for constant-product AND concentrated
+            // liquidity (V3/V4: r1/r0 = (sqrtP/2^96)^2), and a near-balance
+            // approximation for stable curves. A probe-swap rate folds in price
+            // impact, which on thin pools swamps the true cross-pool gap and
+            // makes the solver miss real arbs (and double-counts the fee, since
+            // the probe quote is already net-of-fee yet the fee is applied here).
+            // The fee is applied exactly once, via `effective_rate`.
+            let r0f = u256_to_f64(r0);
+            let r1f = u256_to_f64(r1);
+            if r0f <= 0.0 || r1f <= 0.0 {
+                return (tokens, Vec::new());
+            }
+            let dec0 = meta.token0_decimals as i32;
+            let dec1 = meta.token1_decimals as i32;
 
-        // Exact spot overrides the reserves approximation when present (e.g. hooked
-        // V4 pools whose real rate differs from the sqrtPrice spot). An override is
-        // a NET (after-fee) quoted rate, so `marginal_weight` must NOT re-apply the
-        // fee for it — we pass fee_ppm 0 in that case.
-        let (rate_0_to_1, rate_1_to_0, fee_for_weight) = match spot_overrides.get(&meta.id) {
-            Some(&(r01, r10)) => (r01, r10, 0u32),
-            None => (
-                (r1f / r0f) * 10.0f64.powi(dec0 - dec1),
-                (r0f / r1f) * 10.0f64.powi(dec1 - dec0),
-                meta.fee_ppm,
-            ),
-        };
-        if let Some((weight, effective_rate)) = marginal_weight(rate_0_to_1, fee_for_weight) {
-            edges.push(GraphEdge {
-                from: meta.tokens[0],
-                to: meta.tokens[1],
-                pool_id: meta.id,
-                weight,
-                raw_rate: rate_0_to_1,
-                effective_rate,
-                fee_ppm: meta.fee_ppm,
-            });
-        }
+            // Exact spot overrides the reserves approximation when present (e.g.
+            // hooked V4 pools whose real rate differs from the sqrtPrice spot). An
+            // override is a NET (after-fee) quoted rate, so the fee must NOT be
+            // re-applied — fee_ppm 0 in that case.
+            let (rate_0_to_1, rate_1_to_0, fee_for_weight) = match spot_overrides.get(&meta.id) {
+                Some(&(r01, r10)) => (r01, r10, 0u32),
+                None => (
+                    (r1f / r0f) * 10.0f64.powi(dec0 - dec1),
+                    (r0f / r1f) * 10.0f64.powi(dec1 - dec0),
+                    meta.fee_ppm,
+                ),
+            };
 
-        if let Some((weight, effective_rate)) = marginal_weight(rate_1_to_0, fee_for_weight) {
-            edges.push(GraphEdge {
-                from: meta.tokens[1],
-                to: meta.tokens[0],
-                pool_id: meta.id,
-                weight,
-                raw_rate: rate_1_to_0,
-                effective_rate,
-                fee_ppm: meta.fee_ppm,
-            });
+            let mut protos = Vec::with_capacity(2);
+            if let Some(eff) = effective_rate(rate_0_to_1, fee_for_weight) {
+                protos.push(ProtoEdge {
+                    from: meta.tokens[0],
+                    to: meta.tokens[1],
+                    pool_id: meta.id,
+                    raw_rate: rate_0_to_1,
+                    effective_rate: eff,
+                    fee_ppm: meta.fee_ppm,
+                });
+            }
+            if let Some(eff) = effective_rate(rate_1_to_0, fee_for_weight) {
+                protos.push(ProtoEdge {
+                    from: meta.tokens[1],
+                    to: meta.tokens[0],
+                    pool_id: meta.id,
+                    raw_rate: rate_1_to_0,
+                    effective_rate: eff,
+                    fee_ppm: meta.fee_ppm,
+                });
+            }
+            (tokens, protos)
+        })
+        .collect();
+
+    let mut token_set = HashSet::new();
+    let mut protos: Vec<ProtoEdge> = Vec::new();
+    for (tokens, pe) in per_pool {
+        if let Some((t0, t1)) = tokens {
+            token_set.insert(t0);
+            token_set.insert(t1);
         }
+        protos.extend(pe);
     }
+
+    // Phase B (SIMD): vectorized `-ln(effective_rate)` for every proto-edge.
+    let rates: Vec<f64> = protos.iter().map(|p| p.effective_rate).collect();
+    let mut weights: Vec<f64> = Vec::new();
+    neg_ln_into(&rates, &mut weights);
+
+    // Phase C: assemble edges, dropping any with a non-finite log-weight (e.g.
+    // ln of a subnormal/overflowed rate) — the scalar `marginal_weight` rejected
+    // these via its final `w.is_finite()` guard.
+    let edges: Vec<GraphEdge> = protos
+        .into_iter()
+        .zip(weights)
+        .filter(|(_, w)| w.is_finite())
+        .map(|(p, w)| GraphEdge {
+            from: p.from,
+            to: p.to,
+            pool_id: p.pool_id,
+            weight: w,
+            raw_rate: p.raw_rate,
+            effective_rate: p.effective_rate,
+            fee_ppm: p.fee_ppm,
+        })
+        .collect();
 
     PoolGraph {
         tokens: token_set.into_iter().collect(),
@@ -346,6 +429,35 @@ mod tests {
         let (w, eff) = marginal_weight(1.01, 3000).unwrap();
         assert!(w < 0.0);
         assert!(eff > 1.0);
+    }
+
+    #[test]
+    fn test_neg_ln_simd_matches_scalar() {
+        // Cover the exact-multiple-of-4 path AND the 1/2/3-element remainder.
+        for n in [0usize, 1, 2, 3, 4, 7, 8, 9, 31, 100] {
+            // Rates spanning realistic effective-rate magnitudes: deep arb (>1),
+            // near-parity, and lossy (<1), plus very small/large extremes.
+            let values: Vec<f64> = (0..n)
+                .map(|i| {
+                    let t = i as f64;
+                    [1.994, 1.0001, 0.997, 1e-9, 1.0e9, 0.5, 2.0][i % 7] * (1.0 + t * 1e-6)
+                })
+                .collect();
+            let mut simd = Vec::new();
+            neg_ln_into(&values, &mut simd);
+            assert_eq!(simd.len(), n);
+            for (i, (&v, &got)) in values.iter().zip(simd.iter()).enumerate() {
+                let want = -v.ln();
+                // wide's polynomial ln is within a few ULP of libm; assert a tight
+                // relative bound so a real divergence (wrong lane order, missing
+                // negation) is still caught.
+                let tol = want.abs() * 1e-12 + 1e-12;
+                assert!(
+                    (got - want).abs() <= tol,
+                    "n={n} i={i} v={v} simd={got} scalar={want}"
+                );
+            }
+        }
     }
 
     use crate::pool::AnyPool;

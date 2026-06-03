@@ -66,12 +66,17 @@ impl PoolDiscovery for UniswapV3Discovery {
         let client = reqwest::Client::new();
         
         let mut pools: Vec<AnyPool> = Vec::new();
-        let mut skip = 0;
+        // The Graph hard-caps `first` at 1000 per request, so "no limit" is
+        // realized by id-cursor pagination: page through ALL matching pools 1000
+        // at a time, ordered by id, advancing `id_gt` past the last id seen.
+        // Unlike `skip` (capped at 5000 by the gateway), id_gt has no ceiling, so
+        // every pool above the TVL floor is fetched however many there are.
         let limit = 1000;
-        // Min-TVL gate (USD). Default $1M; `V3_MIN_TVL` raises it to shrink the
-        // pool set for fork runs where each refresh is a slow lazy upstream fetch.
+        // Min-TVL gate (USD). Chain-aware default ($1M on deep chains, $1 on
+        // thin/new chains — see `default_min_tvl_usd`); `V3_MIN_TVL` overrides.
         let min_tvl: u64 = std::env::var("V3_MIN_TVL").ok()
-            .and_then(|s| s.parse().ok()).unwrap_or(1_000_000);
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| crate::constants::default_min_tvl_usd(chain));
         // Optional upper-TVL cap (`V3_MAX_TVL`). The giant blue-chip pools are
         // perfectly arbed (zero residual edge), so capping them out and pairing a
         // lower floor concentrates discovery on the mid-tail, where inefficiency
@@ -84,29 +89,30 @@ impl PoolDiscovery for UniswapV3Discovery {
         // Some V3 subgraphs (notably the minimal-schema deployments on newer chains
         // like Monad — PancakeSwap/Swyrl/etc.) expose no USD fields at all. We try
         // the standard TVL-filtered query, and if the schema lacks
-        // `totalValueLockedUSD` we fall back to ordering by on-chain `liquidity`
-        // (present on every v3 schema) with no USD filter — the engine's liquidity
-        // filter then trims dust.
+        // `totalValueLockedUSD` we fall back to no USD filter — the engine's
+        // liquidity filter then trims dust.
         let mut minimal = false;
+        // id-cursor; the zero address sorts before every real pool id.
+        let mut cursor = String::from("0x0000000000000000000000000000000000000000");
         loop {
             let query = if minimal {
                 format!(r#"{{
-                    pools(first: {}, skip: {}, orderBy: liquidity, orderDirection: desc) {{
+                    pools(first: {limit}, orderBy: id, orderDirection: asc, where: {{ id_gt: "{cursor}" }}) {{
                         id
                         token0 {{ id decimals }}
                         token1 {{ id decimals }}
                         feeTier
                     }}
-                }}"#, limit, skip)
+                }}"#)
             } else {
                 format!(r#"{{
-                    pools(first: {}, skip: {}, orderBy: totalValueLockedUSD, orderDirection: desc, where: {{ totalValueLockedUSD_gt: {min_tvl}{max_clause} }}) {{
+                    pools(first: {limit}, orderBy: id, orderDirection: asc, where: {{ id_gt: "{cursor}", totalValueLockedUSD_gt: {min_tvl}{max_clause} }}) {{
                         id
                         token0 {{ id decimals }}
                         token1 {{ id decimals }}
                         feeTier
                     }}
-                }}"#, limit, skip)
+                }}"#)
             };
 
             let response = client
@@ -122,9 +128,9 @@ impl PoolDiscovery for UniswapV3Discovery {
                 .map_err(|e| ArlandaError::RpcError(format!("Failed to get Subgraph response text: {}", e)))?;
 
             // Schema probe: this subgraph has no `totalValueLockedUSD` — retry the
-            // same page in minimal mode (order by liquidity, no USD filter).
+            // same page in minimal mode (id cursor only, no USD filter).
             if !minimal && response_text.contains("totalValueLockedUSD") && response_text.contains("rror") {
-                tracing::info!("v3 subgraph {} lacks totalValueLockedUSD — using minimal schema (orderBy liquidity)", self.subgraph_url);
+                tracing::info!("v3 subgraph {} lacks totalValueLockedUSD — using minimal schema (id cursor, no USD filter)", self.subgraph_url);
                 minimal = true;
                 continue;
             }
@@ -136,6 +142,11 @@ impl PoolDiscovery for UniswapV3Discovery {
                 })?;
 
             let len = data.data.pools.len();
+            // Advance the cursor to the last (highest) id in this page before we
+            // consume the vec.
+            if let Some(last) = data.data.pools.last() {
+                cursor = last.id.clone();
+            }
 
             for pool in data.data.pools {
                 let id = pool.id.parse::<Address>().map_err(|_| ArlandaError::Internal("Invalid pool address from subgraph".to_string()))?;
@@ -163,10 +174,11 @@ impl PoolDiscovery for UniswapV3Discovery {
                 pools.push(AnyPool::UniswapV3(pool));
             }
 
-            if len < limit || skip + limit >= 1000 {
+            // A short page is the last page — no id_gt ceiling, so this is the
+            // only stop condition.
+            if len < limit {
                 break;
             }
-            skip += limit;
         }
 
         Ok(pools)
