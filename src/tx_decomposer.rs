@@ -1,9 +1,40 @@
-use alloy::primitives::U256;
+use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
+use std::collections::HashMap;
 
 use crate::errors::ArlandaError;
-use crate::pool::AnyPool;
+use crate::pool::{AnyPool, DexType};
 use crate::solver::TradeInstruction;
+
+/// Rough L2 execution-gas estimate for executing `legs` as one atomic cycle via
+/// the arbitrage router. Per-leg constants by DEX type + a fixed router/settle
+/// overhead. This is a DETECTION screen, not the exact figure — only the router's
+/// `eth_estimateGas` (or a real tx) gives that, and on OP-stack L2s the L1 data
+/// fee (calldata posting) is an ADDITIONAL cost not included here. So a cycle that
+/// clears this estimate is a *candidate* net-positive, to be confirmed before
+/// trading. Tunable via `GAS_*` envs.
+pub fn estimate_cycle_gas(
+    legs: &[TradeInstruction],
+    pool_info: &HashMap<Address, (DexType, u32)>,
+) -> u64 {
+    let env_u64 = |k: &str, d: u64| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
+    let base = env_u64("GAS_BASE", 60_000); // router entry + flash take/settle + sweep
+    let g_v2 = env_u64("GAS_V2", 90_000);
+    let g_v3 = env_u64("GAS_V3", 120_000);
+    let g_v4 = env_u64("GAS_V4", 140_000);
+    let g_other = env_u64("GAS_OTHER", 150_000); // Curve/Balancer/Sky etc. — heavier
+    let mut gas = base;
+    for leg in legs {
+        let dex = pool_info.get(&leg.pool_id).map(|&(d, _)| d).unwrap_or(DexType::UniswapV2);
+        gas += match dex {
+            DexType::UniswapV2 => g_v2,
+            DexType::UniswapV3 => g_v3,
+            DexType::UniswapV4 => g_v4,
+            _ => g_other,
+        };
+    }
+    gas
+}
 
 /// Simulate a cycle by propagating `initial_amount_in` through each leg using
 /// on-chain `eth_call` via `AnyPool::eth_call_quote`.

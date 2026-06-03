@@ -879,6 +879,18 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         let pi_ref = &pool_info;
         let pools_ref = &pools;
         let debug_cycles = std::env::var("DEBUG_CYCLES").is_ok();
+
+        // NET-of-gas screen (router-free): a cycle's gross profit must clear the
+        // estimated L2 execution-gas cost. `gas_price` is the chain's wei/gas;
+        // `MIN_PROFIT_WEI` requires a margin above break-even. NOTE: this excludes
+        // the OP-stack L1 data fee — a cleared cycle is a net-positive *candidate*.
+        // Set `NET_GAS_SCREEN=0` to revert to the gross-only gate.
+        let gas_price = U256::from(provider.get_gas_price().await.unwrap_or(0));
+        let net_screen = std::env::var("NET_GAS_SCREEN").map(|v| v != "0").unwrap_or(true);
+        let min_net = std::env::var("MIN_PROFIT_WEI").ok()
+            .and_then(|s| s.parse::<u128>().ok()).map(U256::from).unwrap_or(U256::ZERO);
+        let mut gross_positive = 0usize;
+
         let mut final_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
         let mut estimated_net_profit = U256::ZERO;
         for chunk in sol.cycles.chunks(8) {
@@ -904,12 +916,29 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                     );
                 }
                 if let Some((best_in, best_out, legs)) = res {
-                    estimated_net_profit = estimated_net_profit.saturating_add(best_out - best_in);
+                    let gross = best_out.saturating_sub(best_in);
+                    gross_positive += 1;
+                    let gas_cost = if net_screen {
+                        U256::from(tx_decomposer::estimate_cycle_gas(&legs, pi_ref)).saturating_mul(gas_price)
+                    } else {
+                        U256::ZERO
+                    };
+                    let net = gross.saturating_sub(gas_cost);
+                    if net_screen && net <= min_net {
+                        if debug_cycles {
+                            tracing::info!("  net-screen drop: gross={} gas_cost={} net={}", gross, gas_cost, net);
+                        }
+                        continue;
+                    }
+                    estimated_net_profit = estimated_net_profit.saturating_add(net);
                     final_cycles.push(legs);
                 }
             }
         }
-        tracing::info!("on-chain validated {} profitable cycles", final_cycles.len());
+        tracing::info!(
+            "on-chain validated {} net-profitable cycles ({} gross>0, gas_price={} wei/gas, net_screen={}), est_net={} wei",
+            final_cycles.len(), gross_positive, gas_price, net_screen, estimated_net_profit
+        );
         if final_cycles.is_empty() {
             return Err(ArlandaError::NoArbitrageFound);
         }

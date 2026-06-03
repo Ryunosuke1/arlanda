@@ -234,6 +234,10 @@ impl RevmValidator {
             evict.map(|l| l.len() as i64).unwrap_or(-1)
         );
 
+        // Only diagnose the ROUTER multicall path (target=None); the spot pass
+        // (target=Some quoter) reverts-to-return by design, which isn't a fault.
+        let diag = std::env::var("REVM_DIAG").is_ok() && target.is_none();
+        let mut diag_left = 5i32;
         let mut out = Vec::with_capacity(calldatas.len());
         for data in calldatas {
             let tx = TxEnv::builder()
@@ -251,10 +255,27 @@ impl RevmValidator {
                         ExecutionResult::Success { output: Output::Call(b), .. } => {
                             out.push(Some((b.to_vec(), gas)))
                         }
-                        _ => out.push(None),
+                        other => {
+                            if diag && diag_left > 0 {
+                                diag_left -= 1;
+                                match &other {
+                                    ExecutionResult::Revert { output, .. } => tracing::warn!(
+                                        "REVM_DIAG revert output=0x{}", alloy::hex::encode(output)
+                                    ),
+                                    ExecutionResult::Halt { reason, .. } => tracing::warn!(
+                                        "REVM_DIAG halt {:?}", reason
+                                    ),
+                                    _ => {}
+                                }
+                            }
+                            out.push(None)
+                        }
                     }
                 }
-                Err(_) => out.push(None),
+                Err(e) => {
+                    if diag && diag_left > 0 { diag_left -= 1; tracing::warn!("REVM_DIAG transact err: {e:?}"); }
+                    out.push(None)
+                }
             }
         }
         // Reclaim the (now warmer) cache for the next call.
