@@ -69,17 +69,22 @@ impl PoolDiscovery for UniswapV4Discovery {
         let mut pools: Vec<AnyPool> = Vec::new();
         let mut skipped_hooked = 0usize;
         let mut skipped_dynamic_fee = 0usize;
-        let mut skip = 0;
+        // The Graph hard-caps `first` at 1000 per request, so "no limit" is
+        // realized by id-cursor pagination: page through ALL pools 1000 at a
+        // time, ordered by id, advancing `id_gt` past the last id. Unlike `skip`
+        // (capped at 5000 by the gateway), id_gt has no ceiling.
         let limit = 1000;
+        // bytes32 PoolId cursor; all-zero sorts before every real id.
+        let mut cursor = format!("0x{}", "0".repeat(64));
 
-        // Order by USD TVL (most-liquid first) but keep the threshold at 0: on
-        // chains without a price oracle (e.g. Sepolia) the subgraph's USD TVL is
-        // unreliable, so a high threshold silently drops real pools. The engine's
-        // on-chain liquidity floor and Quoter validation are the real quality gate.
+        // Keep the TVL threshold at 0: on chains without a price oracle (e.g.
+        // Sepolia) the subgraph's USD TVL is unreliable, so a high threshold
+        // silently drops real pools. The engine's on-chain liquidity floor and
+        // Quoter validation are the real quality gate.
         loop {
             // V4 subgraph: `Pool` entity keyed by bytes32 id, with tickSpacing/hooks.
             let query = format!(r#"{{
-                pools(first: {}, skip: {}, orderBy: totalValueLockedUSD, orderDirection: desc, where: {{ totalValueLockedUSD_gt: 0 }}) {{
+                pools(first: {limit}, orderBy: id, orderDirection: asc, where: {{ id_gt: "{cursor}", totalValueLockedUSD_gt: 0 }}) {{
                     id
                     token0 {{ id decimals }}
                     token1 {{ id decimals }}
@@ -90,7 +95,7 @@ impl PoolDiscovery for UniswapV4Discovery {
                     liquidity
                     tick
                 }}
-            }}"#, limit, skip);
+            }}"#);
 
             let response = client
                 .post(&self.subgraph_url)
@@ -111,6 +116,10 @@ impl PoolDiscovery for UniswapV4Discovery {
             }
             let subgraph_data = data.data.ok_or_else(|| ArlandaError::RpcError("No data in V4 Subgraph response".to_string()))?;
             let len = subgraph_data.pools.len();
+            // Advance the cursor to the last id in this page before consuming it.
+            if let Some(last) = subgraph_data.pools.last() {
+                cursor = last.id.clone();
+            }
 
             for pool in subgraph_data.pools {
                 // PoolId is a 32-byte value. Parse hex (with or without 0x).
@@ -158,10 +167,11 @@ impl PoolDiscovery for UniswapV4Discovery {
                 pools.push(AnyPool::UniswapV4(v4));
             }
 
-            if len < limit || skip + limit >= 5000 {
+            // A short page is the last page — no id_gt ceiling, so this is the
+            // only stop condition.
+            if len < limit {
                 break;
             }
-            skip += limit;
         }
 
         if skipped_hooked > 0 || skipped_dynamic_fee > 0 {

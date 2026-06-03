@@ -148,6 +148,57 @@ pub const MONAD_CONFIG: ChainConfig = ChainConfig {
     ],
 };
 
+// --- Unichain (mainnet, chain id 130, ~1s blocks, OP Stack L2) ---
+// Uniswap V2/V3/V4 are all native first-party deployments at the deterministic
+// `0x1f9840...0000000{2,3,4}` factory/PoolManager addresses. WETH follows the OP
+// Stack predeploy convention. V2/V3 discovery is on-chain (Uniswap factories are
+// genesis-pre-deployed here, so `from_block: 0` is correct; the `eth_getLogs`
+// chunker handles paging). V4 discovery is left to env override for now.
+pub const UNICHAIN_V2_FACTORY: Address      = address!("1f98400000000000000000000000000000000002");
+pub const UNICHAIN_V2_ROUTER02: Address     = address!("284f11109359a7e1306c3e447ef14d38400063ff");
+pub const UNICHAIN_V3_FACTORY: Address      = address!("1f98400000000000000000000000000000000003");
+pub const UNICHAIN_V3_SWAP_ROUTER02: Address = address!("73855d06De49d0fE4A9c42636Ba96c62da12FF9C");
+pub const UNICHAIN_V3_QUOTER_V2: Address    = address!("385A5cf5F83e99f7BB2852b6A19C3538b9FA7658");
+pub const UNICHAIN_V4_POOL_MANAGER: Address = address!("1f98400000000000000000000000000000000004");
+pub const UNICHAIN_V4_QUOTER: Address       = address!("333E3C607b141b18FF6De9F258db6e77fE7491e0");
+pub const UNICHAIN_V4_STATE_VIEW: Address   = address!("86e8631A016f9068C3F085faF484eE3F5fdee8f2");
+
+pub const UNICHAIN_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Unichain,
+    weth: address!("4200000000000000000000000000000000000006"), // WETH (OP Stack predeploy)
+    usdc: address!("078D782b760474a361dDA0AF3839290b0EF57AD6"), // native USDC (Circle)
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &[
+        // Keyed dRPC (full-venue, no public throttling). Unichain has NO per-chain
+        // subdomain on drpc.live — use the load-balancer entry. Verified 2026-06.
+        "https://lb.drpc.live/unichain/Ag6ugRad9kCbiihkxUOZOMd99pjKwlwR765ZIlZWwHzR",
+        // Official public RPC (Uniswap-operated).
+        "https://mainnet.unichain.org",
+        // dRPC public (back-up; may 429 on heavy log scans).
+        "https://unichain.drpc.org",
+    ],
+    dexes: &[
+        // All three Uniswap deployments via The Graph decentralized network
+        // (Unichain-specific subgraph ids verified 2026-06, indexed up-to-date,
+        // no indexing errors). Subgraph is preferred over on-chain because:
+        //   - V2 has ~1.04M pairs; on-chain `allPairs` enumeration is ~5k+
+        //     multicall roundtrips and impractical on a public RPC.
+        //   - V3 PoolCreated scan from genesis is ~3 min wall clock vs ~3s
+        //     for the subgraph query.
+        // Each entry carries its execution router so swap legs route through
+        // the chain-specific deployment.
+        DexEntry::with_env("uniswap_v2", DexFamily::UniswapV2,
+            "8vvhJXc9Fi2xpc3wXtRpYrWVYfcxThU973HhBukmFh83", None, "SUBGRAPH_URL")
+            .with_router(UNICHAIN_V2_ROUTER02),
+        DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3,
+            "BCfy6Vw9No3weqVq9NhyGo4FkVCJep1ZN9RMJj5S32fX", Some(UNICHAIN_V3_QUOTER_V2), "V3_SUBGRAPH_URL")
+            .with_router(UNICHAIN_V3_SWAP_ROUTER02),
+        DexEntry::with_env("uniswap_v4", DexFamily::UniswapV4,
+            "EoCvJ5tyMLMJcTnLQwWpjAtPdn74PcrZgzfcT5bYxNBH", None, "V4_SUBGRAPH_URL"),
+    ],
+};
+
 // --- Polygon ---
 pub const POLYGON_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Polygon,
@@ -321,6 +372,7 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Base => &BASE_CONFIG,
         Chain::Polygon => &POLYGON_CONFIG,
         Chain::Monad => &MONAD_CONFIG,
+        Chain::Unichain => &UNICHAIN_CONFIG,
         Chain::Sepolia => &SEPOLIA_CONFIG,
         Chain::Kaia => &KAIA_CONFIG,
         Chain::KaiaKairos => &KAIA_KAIROS_CONFIG,
@@ -328,6 +380,28 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::KavaTestnet => &KAVA_TESTNET_CONFIG,
         Chain::Tempo => &TEMPO_CONFIG,
         Chain::TempoTestnet => &TEMPO_TESTNET_CONFIG,
+    }
+}
+
+/// Default subgraph TVL floor (USD) for V2/V3 pool discovery, per chain. Used
+/// when `V2_MIN_TVL`/`V3_MIN_TVL` are unset.
+///
+/// Established, deep-liquidity chains keep a high $1M floor so the default
+/// `cargo run` doesn't pull thousands of mid-tail pools and stall the on-chain
+/// refresh. Newer/thinner chains (Unichain, Monad, Kaia, Kava, Tempo, testnets)
+/// where the top pool is far below $1M default to $1 — high enough to exclude
+/// sub-cent dust (which would otherwise explode the refresh) yet low enough to
+/// reach the real mid/long-tail. The engine's on-chain liquidity filter trims
+/// whatever dust slips through.
+pub fn default_min_tvl_usd(chain: Chain) -> u64 {
+    match chain {
+        Chain::Ethereum
+        | Chain::Arbitrum
+        | Chain::Optimism
+        | Chain::Base
+        | Chain::Polygon => 1_000_000,
+        // Thin / emerging chains + testnets: $1 floor.
+        _ => 1,
     }
 }
 
@@ -352,6 +426,9 @@ pub fn uniswap_v3_router(chain: Chain) -> Address {
         Chain::Kava | Chain::KavaTestnet => KINETIX_V3_ROUTER,
         // Uniswap SwapRouter02 on Tempo.
         Chain::Tempo | Chain::TempoTestnet => TEMPO_SWAP_ROUTER02,
+        // Uniswap SwapRouter02 on Unichain (chain-specific deployment, not the
+        // mainnet address).
+        Chain::Unichain => UNICHAIN_V3_SWAP_ROUTER02,
         _ => address!("68b3465833fb72a70ecdf485e0e4c7bd8665fc45"),
     }
 }
@@ -364,6 +441,9 @@ pub fn uniswap_v2_router(chain: Chain) -> Address {
         Chain::Kava | Chain::KavaTestnet => KINETIX_V2_ROUTER,
         // Tempo's SwapRouter02 handles V2 too (execution not yet supported).
         Chain::Tempo | Chain::TempoTestnet => TEMPO_SWAP_ROUTER02,
+        // Unichain has a first-party Uniswap V2 deployment with a chain-specific
+        // router address (NOT the canonical mainnet UniswapV2 router).
+        Chain::Unichain => UNICHAIN_V2_ROUTER02,
         _ => UNISWAP_V2_ROUTER,
     }
 }
@@ -552,6 +632,9 @@ pub const UNISWAP_V4_POOL_MANAGER: Address = address!("000000000004444c5dc75cB35
 pub fn uniswap_v4_pool_manager(chain: Chain) -> Address {
     match chain {
         Chain::Sepolia => address!("e03a1074c86cfedd5c142c4f04f1a1536e203543"),
+        // Unichain V4 PoolManager is at the deterministic `...0004` slot rather
+        // than the mainnet singleton.
+        Chain::Unichain => UNICHAIN_V4_POOL_MANAGER,
         _ => UNISWAP_V4_POOL_MANAGER,
     }
 }
@@ -562,6 +645,7 @@ pub fn uniswap_v4_quoter(chain: Chain) -> Option<Address> {
     match chain {
         Chain::Ethereum => Some(address!("52F0E24D1c21C8A0cB1e5a5dD6198556BD9E1203")),
         Chain::Sepolia => Some(address!("61B3f2011A92d183C7dbaDBdA940a7555Ccf9227")),
+        Chain::Unichain => Some(UNICHAIN_V4_QUOTER),
         _ => None,
     }
 }
@@ -571,6 +655,7 @@ pub fn uniswap_v4_state_view(chain: Chain) -> Option<Address> {
     match chain {
         Chain::Ethereum => Some(address!("7fFE42C4a5DEeA5b0feC41C94C136Cf115597227")),
         Chain::Sepolia => Some(address!("E1Dd9c3fA50EDB962E442f60DfBc432e24537E4C")),
+        Chain::Unichain => Some(UNICHAIN_V4_STATE_VIEW),
         _ => None,
     }
 }

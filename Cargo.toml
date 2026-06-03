@@ -25,6 +25,7 @@ bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.3"
 once_cell = "1"
 rayon = "1.10"
+wide = "1.4"
 revm = { version = "40", features = ["alloydb"] }
 alloy-provider = "2"
 alloy-rpc-client = "2"

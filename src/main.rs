@@ -1978,6 +1978,8 @@ fn parse_chain() -> Chain {
             "optimism" => Chain::Optimism,
             "base" => Chain::Base,
             "polygon" => Chain::Polygon,
+            "monad" => Chain::Monad,
+            "unichain" => Chain::Unichain,
             "sepolia" => Chain::Sepolia,
             "kaia" | "klaytn" | "cypress" => Chain::Kaia,
             "kairos" | "baobab" => Chain::KaiaKairos,
