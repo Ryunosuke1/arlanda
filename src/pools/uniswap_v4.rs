@@ -15,6 +15,12 @@ sol! {
         function getLiquidity(bytes32 poolId) external view returns (uint128 liquidity);
     }
 
+    /// PoolManager raw storage reader — batch-read many slots in one call.
+    #[sol(rpc)]
+    interface IExtsloadV4 {
+        function extsload(bytes32[] calldata slots) external view returns (bytes32[] memory);
+    }
+
     /// Uniswap V4 Quoter. Like V3's QuoterV2, it runs the swap and reverts to
     /// return the result; call via `eth_call` to read it without state change.
     #[sol(rpc)]
@@ -193,6 +199,70 @@ impl UniswapV4Pool {
             self.liquidity = liq;
         }
         self.stale = false;
+        Ok(())
+    }
+
+    /// Batch-refresh many V4 pools in a few `PoolManager.extsload(bytes32[])` calls
+    /// instead of 2 StateView reads per pool — collapses ~2N serial RPCs (slow on
+    /// V4-heavy chains, e.g. ~2.5k pools on Optimism) into N/chunk batched calls.
+    ///
+    /// Reads each pool's slot0 (base) + liquidity (base+3) from the PoolManager,
+    /// where `base = keccak256(poolId ++ uint256(6))` (StateLibrary POOLS_SLOT=6),
+    /// then unpacks Slot0 = `lpFee[24]|protocolFee[24]|tick[24]|sqrtPriceX96[160]`.
+    /// Verified on-chain to reproduce getSlot0/getLiquidity exactly.
+    pub async fn refresh_many_extsload<P: Provider>(
+        provider: &P,
+        pool_manager: Address,
+        pools: &mut [&mut UniswapV4Pool],
+    ) -> Result<(), ArlandaError> {
+        use alloy::primitives::keccak256;
+        if pools.is_empty() {
+            return Ok(());
+        }
+        // 2 slots per pool: [slot0, liquidity] interleaved.
+        let slot6 = U256::from(6u64).to_be_bytes::<32>();
+        let mut slots: Vec<B256> = Vec::with_capacity(pools.len() * 2);
+        for p in pools.iter() {
+            let mut buf = [0u8; 64];
+            buf[..32].copy_from_slice(p.pool_id.as_slice());
+            buf[32..].copy_from_slice(&slot6);
+            let base = U256::from_be_bytes(keccak256(buf).0);
+            slots.push(B256::from(base.to_be_bytes::<32>()));                       // slot0
+            slots.push(B256::from((base + U256::from(3u64)).to_be_bytes::<32>()));  // liquidity
+        }
+
+        let chunk_slots: usize = std::env::var("V4_EXTSLOAD_CHUNK").ok()
+            .and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(400);
+        let ext = IExtsloadV4::new(pool_manager, provider);
+        let mut values: Vec<B256> = Vec::with_capacity(slots.len());
+        for chunk in slots.chunks(chunk_slots) {
+            let got = ext.extsload(chunk.to_vec()).call().await
+                .map_err(|e| ArlandaError::RpcError(format!("V4 extsload batch: {e}")))?;
+            values.extend(got);
+        }
+        if values.len() != slots.len() {
+            return Err(ArlandaError::RpcError("V4 extsload: short response".into()));
+        }
+
+        let mask160 = (U256::from(1u64) << 160usize) - U256::from(1u64);
+        for (i, p) in pools.iter_mut().enumerate() {
+            let s0 = U256::from_be_bytes(values[i * 2].0);
+            let liq = U256::from_be_bytes(values[i * 2 + 1].0);
+            p.sqrt_price_x96 = s0 & mask160;
+            // Slot0 = lpFee[24] | protocolFee[24] | tick[24] | sqrtPriceX96[160].
+            // tick = bits[160..184], int24 sign-extended.
+            let tick_raw = (((s0 >> 160usize) & U256::from(0xFFFFFFu64)).as_limbs()[0]) as i64;
+            p.tick = if tick_raw >= 0x800000 { (tick_raw - 0x100_0000) as i32 } else { tick_raw as i32 };
+            // lpFee = bits[208..232]; keep as the swap-math fee unless dynamic.
+            let lp_fee = (((s0 >> 208usize) & U256::from(0xFFFFFFu64)).as_limbs()[0]) as u32;
+            if lp_fee > 0 && lp_fee != DYNAMIC_FEE_FLAG {
+                p.fee_ppm = lp_fee;
+            }
+            // liquidity is a uint128 in the low 128 bits.
+            let limbs = liq.as_limbs();
+            p.liquidity = (limbs[0] as u128) | ((limbs[1] as u128) << 64);
+            p.stale = false;
+        }
         Ok(())
     }
 
