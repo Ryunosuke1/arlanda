@@ -65,18 +65,25 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
         }
 
         // V4 + KLAYswap pools: refresh each individually (no batch path),
-        // best-effort and concurrent via getCurrentPool/StateView.
+        // best-effort and concurrent via getCurrentPool/StateView. Wrapped in a
+        // timeout so a chain with thousands of V4 pools (e.g. ~2.5k on Optimism)
+        // can't hang the whole tick on the cold refresh — pools not reached keep
+        // their last state (the CL-liquidity filter + Quoter still gate them).
+        // FOLLOW-UP: batch these StateView reads via extsload (one call for many
+        // pools) like the revm prefetch, instead of 2 sequential reads per pool.
         if !uniswap_v4.is_empty() {
             use futures::stream::{self, StreamExt};
             let provider = self.provider.clone();
-            stream::iter(uniswap_v4.iter_mut())
-                .for_each_concurrent(16, |p| {
+            let conc: usize = std::env::var("V4_REFRESH_CONCURRENCY").ok()
+                .and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(24);
+            let fut = stream::iter(uniswap_v4.iter_mut())
+                .for_each_concurrent(conc, |p| {
                     let provider = provider.clone();
                     async move {
                         let _ = p.refresh(&provider).await;
                     }
-                })
-                .await;
+                });
+            let _ = timeout(refresh_timeout(60), fut).await; // best-effort; partial ok
         }
         if !klayswap.is_empty() {
             use futures::stream::{self, StreamExt};

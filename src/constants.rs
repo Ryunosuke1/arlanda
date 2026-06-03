@@ -84,10 +84,16 @@ pub const OPTIMISM_CONFIG: ChainConfig = ChainConfig {
     usdc: address!("0b2C639c533813f4Aa9D7837CAf62653d097Ff85"),
     usds: None,
     susds: None,
+    // 5 endpoints → alloy FallbackLayer load-balances the heavy refresh/validation
+    // burst across them and routes around throttled ones. The 3 public ones below
+    // are verified to answer eth_getLogs (needed for incremental refresh); keyed
+    // Alchemy + dRPC lead for throughput. RPC_URLS (csv) overrides at runtime.
     default_rpc_endpoints: &[
         "https://opt-mainnet.g.alchemy.com/v2/scuUU20T7Pi3WXSfgvkrZp1DpdoY1dW5",
         "https://optimism.drpc.live/optimism/Ag6ugRad9kCbiihkxUOZOMd99pjKwlwR765ZIlZWwHzR",
         "https://mainnet.optimism.io",
+        "https://optimism-rpc.publicnode.com",
+        "https://op-pokt.nodies.app",
     ],
     dexes: &[
         DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "Cghf4LfVqPiFw6fp6Y5X5Ubc8UpmUhSfJL82zwiBFLaj", None, "V3_SUBGRAPH_URL"),
@@ -169,12 +175,17 @@ pub const UNICHAIN_CONFIG: ChainConfig = ChainConfig {
     usdc: address!("078D782b760474a361dDA0AF3839290b0EF57AD6"), // native USDC (Circle)
     usds: None,
     susds: None,
+    // 5 endpoints → FallbackLayer load-balances the refresh/validation burst and
+    // routes around throttled ones. RPC_URLS (csv) overrides at runtime.
     default_rpc_endpoints: &[
         // Keyed dRPC (full-venue, no public throttling). Unichain has NO per-chain
         // subdomain on drpc.live — use the load-balancer entry. Verified 2026-06.
         "https://lb.drpc.live/unichain/Ag6ugRad9kCbiihkxUOZOMd99pjKwlwR765ZIlZWwHzR",
         // Official public RPC (Uniswap-operated).
         "https://mainnet.unichain.org",
+        // Verified public endpoints (answer eth_getLogs for incremental refresh).
+        "https://unichain-rpc.publicnode.com",
+        "https://unichain.gateway.tenderly.co",
         // dRPC public (back-up; may 429 on heavy log scans).
         "https://unichain.drpc.org",
     ],
@@ -635,6 +646,13 @@ pub fn uniswap_v4_pool_manager(chain: Chain) -> Address {
         // Unichain V4 PoolManager is at the deterministic `...0004` slot rather
         // than the mainnet singleton.
         Chain::Unichain => UNICHAIN_V4_POOL_MANAGER,
+        // V4 PoolManager addresses DIFFER per chain (not a deterministic deploy).
+        // Verified on-chain (code present) — the mainnet default has NO code on
+        // these chains, which broke the router's `unlock()` + V4 log refresh.
+        Chain::Optimism => address!("9a13f98cb987694c9f086b1f5eb990eea8264ec3"),
+        Chain::Base => address!("498581ff718922c3f8e6a244956af099b2652b2b"),
+        Chain::Arbitrum => address!("360e68faccca8ca495c1b759fd9eee466db9fb32"),
+        Chain::Polygon => address!("67366782805870060151383f4bbff9dab53e5cd6"),
         _ => UNISWAP_V4_POOL_MANAGER,
     }
 }
@@ -646,6 +664,10 @@ pub fn uniswap_v4_quoter(chain: Chain) -> Option<Address> {
         Chain::Ethereum => Some(address!("52F0E24D1c21C8A0cB1e5a5dD6198556BD9E1203")),
         Chain::Sepolia => Some(address!("61B3f2011A92d183C7dbaDBdA940a7555Ccf9227")),
         Chain::Unichain => Some(UNICHAIN_V4_QUOTER),
+        Chain::Optimism => Some(address!("1f3131a13296fb91c90870043742c3cdbff1a8d7")),
+        Chain::Base => Some(address!("0d5e0f971ed27fbff6c2837bf31316121532048d")),
+        Chain::Arbitrum => Some(address!("3972c00f7ed4885e145823eb7c655375d275a1c5")),
+        Chain::Polygon => Some(address!("b3d5c3dfc3a7aebff71895a7191796bffc2c81b9")),
         _ => None,
     }
 }
@@ -656,6 +678,10 @@ pub fn uniswap_v4_state_view(chain: Chain) -> Option<Address> {
         Chain::Ethereum => Some(address!("7fFE42C4a5DEeA5b0feC41C94C136Cf115597227")),
         Chain::Sepolia => Some(address!("E1Dd9c3fA50EDB962E442f60DfBc432e24537E4C")),
         Chain::Unichain => Some(UNICHAIN_V4_STATE_VIEW),
+        Chain::Optimism => Some(address!("c18a3169788f4f75a170290584eca6395c75ecdb")),
+        Chain::Base => Some(address!("a3c0c9b65bad0b08107aa264b0f3db444b867a71")),
+        Chain::Arbitrum => Some(address!("76fd297e2d437cd7f76d50f01afe6160f86e9990")),
+        Chain::Polygon => Some(address!("5ea1bd7974c8a611cbab0bdcafcb1d9cc9b3ba5a")),
         _ => None,
     }
 }
