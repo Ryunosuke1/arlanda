@@ -893,18 +893,29 @@ impl<P: Provider + Clone + 'static> Engine<P> {
 
         let mut final_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
         let mut estimated_net_profit = U256::ZERO;
+        let mut best_analytic_profit = 0.0f64; // predicted max profit-token (wei) at x*
         for chunk in sol.cycles.chunks(8) {
             let results = futures::future::join_all(chunk.iter().map(|cycle| async move {
-                let seed = cycle[0].amount_in;
+                // Closed-form (Möbius) optimal input as the on-chain seed — exact
+                // for CP/in-tick legs, so the probe ladder only corrects for tick
+                // crossings/hooks around it instead of brute-forcing the size.
+                let (seed, analytic_profit) = match tx_decomposer::analytic_optimal_input(cycle, pools_ref) {
+                    Some((x_star, profit)) => (x_star, profit),
+                    None => (cycle[0].amount_in, 0.0),
+                };
                 let r = match (router_opt, ctx_ref) {
                     (Some(router), Some(ctx)) => crate::executor::optimize_cycle_via_router(
                         cycle, pi_ref, ctx, router, profit_token, provider,
                     ).await,
                     _ => tx_decomposer::optimize_cycle_size_onchain(seed, cycle, pools_ref, provider).await,
                 };
-                (cycle, seed, r)
+                (cycle, seed, analytic_profit, r)
             }))
             .await;
+            for (_, _, ap, _) in &results {
+                if *ap > best_analytic_profit { best_analytic_profit = *ap; }
+            }
+            let results: Vec<_> = results.into_iter().map(|(c, s, _, r)| (c, s, r)).collect();
             for (cycle, seed, res) in results {
                 if debug_cycles {
                     let path: Vec<String> = cycle.iter()
@@ -936,8 +947,9 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             }
         }
         tracing::info!(
-            "on-chain validated {} net-profitable cycles ({} gross>0, gas_price={} wei/gas, net_screen={}), est_net={} wei",
-            final_cycles.len(), gross_positive, gas_price, net_screen, estimated_net_profit
+            "on-chain validated {} net-profitable cycles ({} gross>0, gas_price={} wei/gas, net_screen={}), est_net={} wei; best ANALYTIC optimal-size profit across candidates = {:.0} wei (~${:.4} @ ETH-scale)",
+            final_cycles.len(), gross_positive, gas_price, net_screen, estimated_net_profit,
+            best_analytic_profit, best_analytic_profit / 1e18 * 3000.0
         );
         if final_cycles.is_empty() {
             return Err(ArlandaError::NoArbitrageFound);
