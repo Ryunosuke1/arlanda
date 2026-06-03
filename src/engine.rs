@@ -84,6 +84,21 @@ pub enum Chain {
     TempoTestnet,
 }
 
+/// In-range concentrated-liquidity floor predicate for the topology graph.
+///
+/// V3 and V4 both expose the same uint128 active `liquidity` (L); a pool below
+/// the floor has dust in-range liquidity and reverts `NotEnoughLiquidity` at
+/// quote time, so admitting it only wastes validation RPC and pollutes the
+/// negative-cycle candidate set. Non-CL pools (V2, Curve, Balancer, …) carry no
+/// comparable L and always pass — their own discovery TVL gate handles them.
+fn passes_cl_liquidity_floor(pool: &AnyPool, min_v3: u128, min_v4: u128) -> bool {
+    match pool {
+        AnyPool::UniswapV3(v3) => v3.liquidity >= min_v3,
+        AnyPool::UniswapV4(v4) => v4.liquidity >= min_v4,
+        _ => true,
+    }
+}
+
 /// Results of a successful route optimization.
 #[derive(Debug, Clone)]
 pub struct RouteReport {
@@ -541,17 +556,24 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         if refresh == RefreshMode::Full {
             self.enumerator.refresh_pools(&mut pools).await?;
         }
-        // In-range V3 liquidity floor (the pool's active `liquidity`, not USD TVL).
-        // `MIN_V3_LIQUIDITY` lowers it to keep thin mid-tail V3 pools that the
-        // default 1e12 cutoff would drop. Set 0 to disable.
+        // In-range concentrated-liquidity floor (the pool's active `liquidity`,
+        // not USD TVL). V3 and V4 share the same uint128 L, so V4 gets the same
+        // floor by default — previously V4 only required `> 0`, which let dust
+        // pools (real on-chain L ~3e9, observed on Unichain) through; their swap
+        // reverts `NotEnoughLiquidity` at quote time (~19% of validation calls)
+        // and their phantom negative-weight cycles crowd out the candidate budget.
+        // `MIN_V3_LIQUIDITY` tunes the V3 floor; `MIN_V4_LIQUIDITY` the V4 floor
+        // (defaults to the V3 value). Set 0 to disable either.
         let min_v3_liquidity: u128 = std::env::var("MIN_V3_LIQUIDITY").ok()
             .and_then(|s| s.parse().ok()).unwrap_or(1_000_000_000_000u128);
-        pools.retain(|p| match p {
-            AnyPool::UniswapV3(v3) => v3.liquidity >= min_v3_liquidity,
-            AnyPool::UniswapV4(v4) => v4.liquidity > 0,
-            _ => true,
-        });
-        tracing::info!("pools after liquidity filter: {}", pools.len());
+        let min_v4_liquidity: u128 = std::env::var("MIN_V4_LIQUIDITY").ok()
+            .and_then(|s| s.parse().ok()).unwrap_or(min_v3_liquidity);
+        let before = pools.len();
+        pools.retain(|p| passes_cl_liquidity_floor(p, min_v3_liquidity, min_v4_liquidity));
+        tracing::info!(
+            "pools after liquidity filter: {} (dropped {} below CL floors v3={} v4={})",
+            pools.len(), before - pools.len(), min_v3_liquidity, min_v4_liquidity
+        );
 
         // Exact spot for HOOKED V4 pools via local revm — the reserves/sqrtPrice
         // approximation ignores the hook's effect on the swap. Computed BEFORE the
@@ -906,5 +928,55 @@ mod tests {
     async fn test_engine_init() {
         let provider = ProviderBuilder::new().connect_http("http://localhost:8545".parse().unwrap());
         let _engine = Engine::new(provider);
+    }
+
+    use crate::pools::{UniswapV3Pool, UniswapV4Pool};
+    use alloy::primitives::{Address, B256, U256};
+
+    fn v4(liquidity: u128) -> AnyPool {
+        AnyPool::UniswapV4(UniswapV4Pool::new(
+            Chain::Unichain,
+            B256::repeat_byte(0x11),
+            Address::repeat_byte(1),
+            Address::repeat_byte(2),
+            18, 6,
+            U256::from(1u64) << 96, // sqrtPriceX96 ~ price 1.0
+            liquidity,
+            0, 3000, 60, Address::ZERO,
+        ))
+    }
+
+    fn v3(liquidity: u128) -> AnyPool {
+        AnyPool::UniswapV3(UniswapV3Pool::new(
+            Chain::Unichain,
+            Address::repeat_byte(3),
+            Address::repeat_byte(1),
+            Address::repeat_byte(2),
+            18, 6,
+            U256::ZERO, liquidity, 0, 3000,
+        ))
+    }
+
+    #[test]
+    fn test_cl_liquidity_floor_drops_dust_v4() {
+        // Real observed dust pool on Unichain: in-range L = 3.38e9, which reverts
+        // `NotEnoughLiquidity` at quote time. The V3 floor is 1e12.
+        let dust = v4(3_383_749_980u128);
+        let deep = v4(2_000_000_000_000u128);
+        assert!(!passes_cl_liquidity_floor(&dust, 1_000_000_000_000, 1_000_000_000_000),
+            "dust V4 (L=3.38e9) must be dropped by the 1e12 floor");
+        assert!(passes_cl_liquidity_floor(&deep, 1_000_000_000_000, 1_000_000_000_000),
+            "deep V4 (L=2e12) must survive");
+        // Regression guard for the old `v4.liquidity > 0` bug: a 1-wei-liquidity
+        // pool must NOT pass once a real floor is applied.
+        assert!(!passes_cl_liquidity_floor(&v4(1), 1_000_000_000_000, 1_000_000_000_000));
+        // V4 floor is independently tunable: a 0 V4 floor keeps everything > 0.
+        assert!(passes_cl_liquidity_floor(&dust, 1_000_000_000_000, 0));
+    }
+
+    #[test]
+    fn test_cl_liquidity_floor_v3_unchanged() {
+        assert!(passes_cl_liquidity_floor(&v3(2_000_000_000_000), 1_000_000_000_000, 1_000_000_000_000));
+        assert!(!passes_cl_liquidity_floor(&v3(500), 1_000_000_000_000, 1_000_000_000_000));
     }
 }
