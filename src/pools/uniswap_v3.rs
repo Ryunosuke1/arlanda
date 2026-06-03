@@ -162,6 +162,27 @@ impl UniswapV3Pool {
             }
         }
     }
+
+    /// QuoterV2 target + `quoteExactInputSingle` calldata for an exact-input
+    /// quote — for Multicall3-batched cycle simulation (vs the one-shot
+    /// `eth_call_quote`). Decode the result with [`decode_quote_output`].
+    pub fn quote_call(&self, token_in: Address, token_out: Address, amount_in: U256) -> (Address, Vec<u8>) {
+        use alloy::sol_types::SolCall;
+        let params = IQuoterV2::QuoteExactInputSingleParams {
+            tokenIn: token_in,
+            tokenOut: token_out,
+            amountIn: amount_in,
+            fee: alloy::primitives::Uint::<24, 1>::from(self.fee_ppm),
+            sqrtPriceLimitX96: alloy::primitives::Uint::ZERO,
+        };
+        (self.quoter, IQuoterV2::quoteExactInputSingleCall { params }.abi_encode())
+    }
+
+    /// Decode `amountOut` from a `quoteExactInputSingle` return.
+    pub fn decode_quote_output(bytes: &[u8]) -> Option<U256> {
+        use alloy::sol_types::SolCall;
+        IQuoterV2::quoteExactInputSingleCall::abi_decode_returns(bytes).ok().map(|r| r.amountOut)
+    }
 }
 
 impl Pool for UniswapV3Pool {
