@@ -125,6 +125,95 @@ impl RevmValidator {
         })).collect())
     }
 
+    /// Simulate a (pending) tx against the forked state at `block`, then read each
+    /// `(pool, calldata)` in `reads` in the POST-tx state — but only for pools the
+    /// tx actually touched (present in the cache after the commit). Returns outputs
+    /// parallel to `reads` (`None` = pool untouched or the read reverted). Cold per
+    /// call (no warm cache): a single swap touches only a handful of accounts, so
+    /// the lazy fork fetches just those. Addresses cross the alloy/revm boundary as
+    /// raw `[u8; 20]` and the value as big-endian `[u8; 32]`, matching this module's
+    /// bytes-only bridge. Used by the mempool backrun detector (read-only; the
+    /// router is never deployed here, so `init_code` is irrelevant).
+    pub async fn simulate_tx_then_read_pools(
+        &self,
+        block: u64,
+        tx_from: [u8; 20],
+        tx_to: [u8; 20],
+        tx_value_be: [u8; 32],
+        tx_input: Vec<u8>,
+        tx_gas: u64,
+        reads: &[([u8; 20], Vec<u8>)],
+    ) -> Result<Vec<Option<Vec<u8>>>, String> {
+        use revm::primitives::U256;
+        let urls = crate::resolve_rpc_urls(&[self.rpc_url.as_str()]);
+        if urls.is_empty() {
+            return Err(format!("bad RPC url: {}", self.rpc_url));
+        }
+        let client = crate::build_rpc_client(&urls);
+        let provider = ProviderBuilder::new().connect_client(client);
+        let alloy_db = WrapDatabaseAsync::new(AlloyDB::new(provider, block.into()))
+            .ok_or("revm AlloyDB needs a tokio runtime")?;
+        let cache_db = CacheDB::new(alloy_db);
+        // Arbitrary mempool txs aren't next-nonce (others may be queued ahead);
+        // disable the nonce check so the swap simulates. gas_price(0) against the
+        // default zero base fee covers the fee side (as in the validation path).
+        let mut evm = Context::mainnet()
+            .modify_cfg_chained(|c| {
+                c.disable_nonce_check = true;
+            })
+            .with_db(cache_db)
+            .build_mainnet();
+
+        // 1. Commit the pending tx (mutates the touched pools' state in the fork).
+        let ptx = TxEnv::builder()
+            .caller(Address::from(tx_from))
+            .kind(TxKind::Call(Address::from(tx_to)))
+            .value(U256::from_be_bytes(tx_value_be))
+            .data(tx_input.into())
+            .gas_limit(tx_gas.clamp(200_000, 30_000_000))
+            .gas_price(0)
+            .build()
+            .map_err(|e| format!("pending tx build: {e:?}"))?;
+        match evm.transact_commit(ptx) {
+            Ok(ExecutionResult::Success { .. }) => {}
+            // A reverted/halted pending tx changes no state ⇒ no backrun.
+            Ok(_) => return Ok(vec![None; reads.len()]),
+            Err(e) => return Err(format!("pending tx sim: {e:?}")),
+        }
+
+        // 2. Which of our pools did the tx touch? (present in the post-commit cache)
+        let touched: std::collections::HashSet<Address> =
+            evm.ctx.journaled_state.database.cache.accounts.keys().copied().collect();
+
+        // 3. Read post-tx state for touched pools only.
+        let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(reads.len());
+        for (pool, calldata) in reads {
+            let addr = Address::from(*pool);
+            if !touched.contains(&addr) {
+                out.push(None);
+                continue;
+            }
+            let tx = TxEnv::builder()
+                .caller(REVM_CALLER)
+                .kind(TxKind::Call(addr))
+                .data(calldata.clone().into())
+                .gas_limit(3_000_000)
+                .gas_price(0)
+                .build()
+                .map_err(|e| format!("read tx build: {e:?}"))?;
+            match evm.transact(tx) {
+                Ok(r) => match r.result {
+                    ExecutionResult::Success { output: Output::Call(b), .. } if !b.is_empty() => {
+                        out.push(Some(b.to_vec()))
+                    }
+                    _ => out.push(None),
+                },
+                Err(_) => out.push(None),
+            }
+        }
+        Ok(out)
+    }
+
     /// Run each calldata as a `Call` to `target` against the warm forked state,
     /// returning the full return bytes + gas per calldata (`None` on revert). Used
     /// for revm-quoting hooked V4 pools' spot (a real on-chain quoter target).
