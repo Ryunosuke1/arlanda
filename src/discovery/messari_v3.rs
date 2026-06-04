@@ -45,19 +45,26 @@ impl MessariV3Discovery {
 #[derive(Serialize)]
 struct GraphQLQuery { query: String }
 
+// Resilient decode: the gateway returns `{"data":null,"errors":[…]}` under load,
+// and some meme tokens report `decimals: null` — both would otherwise fail the whole
+// `.json::<Resp>()` and drop the venue. Everything optional; bad rows are skipped.
 #[derive(Deserialize)]
-struct Resp { data: RespData }
-#[derive(Deserialize)]
-struct RespData { #[serde(rename = "liquidityPools")] pools: Vec<MessariPool> }
+struct Resp {
+    #[serde(default)] data: Option<RespData>,
+    #[serde(default)] errors: Option<serde_json::Value>,
+}
+#[derive(Deserialize, Default)]
+struct RespData { #[serde(rename = "liquidityPools", default)] pools: Vec<MessariPool> }
 #[derive(Deserialize)]
 struct MessariPool {
     id: String,
-    #[serde(rename = "inputTokens")]
+    #[serde(rename = "inputTokens", default)]
     input_tokens: Vec<MessariToken>,
+    #[serde(default)]
     fees: Vec<MessariFee>,
 }
 #[derive(Deserialize)]
-struct MessariToken { id: String, decimals: u8 }
+struct MessariToken { id: String, decimals: Option<u8> }
 #[derive(Deserialize)]
 struct MessariFee {
     #[serde(rename = "feePercentage")]
@@ -78,13 +85,22 @@ fn fee_units(fees: &[MessariFee]) -> Option<u32> {
 
 impl PoolDiscovery for MessariV3Discovery {
     async fn discover<P: Provider + Clone + 'static>(&self, _provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
+        // 60s, not 25s: this subgraph answers a 200-pool page in ~15-20s, close
+        // enough to the old 25s ceiling that the body stream was cut mid-read
+        // (reqwest surfaces that as "error decoding response body").
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(25))
+            .timeout(std::time::Duration::from_secs(60))
             .build()
             .map_err(|e| ArlandaError::RpcError(format!("http client: {}", e)))?;
         let mut pools: Vec<AnyPool> = Vec::new();
         let mut skip = 0usize;
-        let page = 1000usize;
+        // 200, not 1000: at 1000 the Base Uniswap-V3 subgraph's response (each pool
+        // carries inputTokens + a fees[] array) is large enough that the body stream
+        // intermittently times out mid-decode ("error decoding response body").
+        let page = 200usize;
+        // MESSARI_MIN_TVL (USD) overrides the default floor — lower it to pull thin
+        // meme pairs into the candidate set.
+        let min_tvl: u64 = std::env::var("MESSARI_MIN_TVL").ok().and_then(|s| s.parse().ok()).unwrap_or(MIN_TVL_USD);
 
         loop {
             let query = format!(r#"{{
@@ -93,7 +109,7 @@ impl PoolDiscovery for MessariV3Discovery {
                     inputTokens {{ id decimals }}
                     fees {{ feePercentage feeType }}
                 }}
-            }}"#, page = page, skip = skip, min_tvl = MIN_TVL_USD);
+            }}"#, page = page, skip = skip, min_tvl = min_tvl);
 
             // The Graph gateway occasionally drops a connection under load; one
             // transient error must not drop the whole venue. Retry with backoff.
@@ -109,10 +125,14 @@ impl PoolDiscovery for MessariV3Discovery {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(200 * (attempt + 1))).await;
             }
-            let data = data.ok_or_else(|| ArlandaError::RpcError(format!("Messari V3 request failed after retries: {}", last_err)))?;
-            let len = data.data.pools.len();
+            let resp = data.ok_or_else(|| ArlandaError::RpcError(format!("Messari V3 request failed after retries: {}", last_err)))?;
+            if let Some(errs) = &resp.errors {
+                tracing::warn!("messari_v3: gateway returned errors at skip={}: {} — stopping pagination", skip, errs);
+            }
+            let page_pools = resp.data.map(|d| d.pools).unwrap_or_default();
+            let len = page_pools.len();
 
-            for lp in data.data.pools {
+            for lp in page_pools {
                 if lp.input_tokens.len() != 2 { continue; }
                 let (Ok(id), Ok(t0), Ok(t1)) = (
                     lp.id.parse::<Address>(),
@@ -122,7 +142,7 @@ impl PoolDiscovery for MessariV3Discovery {
                 let Some(fee) = fee_units(&lp.fees) else { continue };
                 let mut pool = UniswapV3Pool::new(
                     chain, id, t0, t1,
-                    lp.input_tokens[0].decimals, lp.input_tokens[1].decimals,
+                    lp.input_tokens[0].decimals.unwrap_or(18), lp.input_tokens[1].decimals.unwrap_or(18),
                     U256::ZERO, 0, 0, fee,
                 );
                 if let Some(q) = self.quoter {

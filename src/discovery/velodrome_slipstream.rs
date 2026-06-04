@@ -126,25 +126,42 @@ impl PoolDiscovery for VelodromeSlipstreamDiscovery {
         let mut pools: Vec<AnyPool> = Vec::new();
         let mut skip = 0;
         let limit = 1000;
+        // Velodrome's own subgraphs expose `tickSpacing`; some Slipstream-fork
+        // subgraphs (e.g. Aerodrome "Base Full") use the plain Uniswap-V3 schema
+        // which lacks it. Start optimistic, drop the field on a schema error.
+        let mut include_tick_spacing = true;
+        // SLIPSTREAM_MIN_TVL (USD) overrides the default $100k discovery floor.
+        let min_tvl: u64 = std::env::var("SLIPSTREAM_MIN_TVL").ok().and_then(|s| s.parse().ok()).unwrap_or(100000);
 
         loop {
             // Velodrome Slipstream subgraphs use Uniswap V3-style schema:
             // entity `Pool`, TVL field `totalValueLockedUSD`, fee tier in ppm via `feeTier`.
+            let ts_field = if include_tick_spacing { "tickSpacing" } else { "" };
             let query = format!(r#"{{
-                pools(first: {}, skip: {}, orderBy: totalValueLockedUSD, orderDirection: desc, where: {{ totalValueLockedUSD_gt: 100000 }}) {{
+                pools(first: {}, skip: {}, orderBy: totalValueLockedUSD, orderDirection: desc, where: {{ totalValueLockedUSD_gt: {min_tvl} }}) {{
                     id
                     token0 {{ id decimals }}
                     token1 {{ id decimals }}
                     feeTier
-                    tickSpacing
+                    {ts}
                 }}
-            }}"#, limit, skip);
+            }}"#, limit, skip, min_tvl = min_tvl, ts = ts_field);
 
             // The Graph gateway intermittently returns "bad indexers /
             // database unavailable / too far behind" for this subgraph; the
             // gateway routes across indexers, so a retry usually lands on a
             // healthy one. Retry transient failures with backoff.
-            let subgraph_data = fetch_page(&client, &self.subgraph_url, query).await?;
+            let subgraph_data = match fetch_page(&client, &self.subgraph_url, query).await {
+                Ok(d) => d,
+                // Subgraph has no `tickSpacing` field (Uniswap-V3-schema fork) —
+                // retry this same page without it; spacing defaults to 100 below.
+                Err(ArlandaError::RpcError(ref msg)) if include_tick_spacing && msg.contains("tickSpacing") => {
+                    tracing::info!("velodrome_slipstream: subgraph lacks `tickSpacing` field — retrying without it (spacing will default)");
+                    include_tick_spacing = false;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let len = subgraph_data.pools.len();
 
             for pool in subgraph_data.pools {
