@@ -637,6 +637,23 @@ pub const STEAKUSDC_ADDRESS: Address = address!("BEEF01735c132Ada46AA9aA4c54623c
 /// Uniswap V4 singleton PoolManager (mainnet).
 pub const UNISWAP_V4_POOL_MANAGER: Address = address!("000000000004444c5dc75cB358380D2e3dE08A90");
 
+/// Velodrome V2 (Solidly) Router + PoolFactory on Optimism. The Router's
+/// `swapExactTokensForTokens(amountIn, min, Route[]{from,to,stable,factory}, to,
+/// deadline)` is NOT Uniswap-V2-compatible (Route struct, not address[] path), so
+/// it needs a dedicated execution leg. Verified on-chain (Router.defaultFactory()
+/// == this factory; getAmountsOut returns sane amounts).
+pub const VELODROME_V2_ROUTER_OP: Address = address!("a062aE8A9c5e11aaA026fc2670B0D65cCc8B2858");
+pub const VELODROME_V2_FACTORY_OP: Address = address!("F1046053aa5682b4F9a81b5481394DA16BE5FF5a");
+
+/// Velodrome/Aerodrome V2 (Solidly) Router + PoolFactory for `chain`. Returns
+/// `None` where not configured (the leg is then skipped at encode time).
+pub fn velodrome_v2_router(chain: Chain) -> Option<(Address, Address)> {
+    match chain {
+        Chain::Optimism => Some((VELODROME_V2_ROUTER_OP, VELODROME_V2_FACTORY_OP)),
+        _ => None,
+    }
+}
+
 /// Uniswap V4 PoolManager per chain. The V4 swap-leg target MUST equal the
 /// address the deployed ArbitrageRouter was constructed with, otherwise the
 /// `target == poolManager` check fails and the leg falls through to a no-op.

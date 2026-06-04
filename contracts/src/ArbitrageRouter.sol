@@ -99,6 +99,20 @@ interface IV3SwapRouterDeadline {
     function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
 }
 
+/// Velodrome/Aerodrome V2 (Solidly) Router. Swaps via a `Route[]` (NOT a flat
+/// address[] path like Uniswap V2): each hop carries its own `stable` flag and
+/// `factory`. We use a single-hop route per leg.
+interface IVelodromeRouter {
+    struct Route { address from; address to; bool stable; address factory; }
+    function swapExactTokensForTokens(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        Route[] calldata routes,
+        address to,
+        uint256 deadline
+    ) external returns (uint256[] memory amounts);
+}
+
 /// Maker/Sky LitePSM — 1:1 DAI↔gem (USDC). `sellGem` gives DAI for gem;
 /// `buyGem(usr, gemAmt)` takes `gemAmt * to18ConversionFactor` DAI for gemAmt gem.
 interface ILitePsm {
@@ -209,6 +223,11 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
     /// Sentinel: Balancer V3 swap via the Router (Permit2-funded). `data` =
     /// (router, pool, tokenIn, tokenOut, amountIn, deadline); amountIn == 0 → dynamic.
     address constant SWAP_BALANCER_V3 = address(uint160(13));
+    /// Sentinel: Velodrome/Aerodrome V2 (Solidly) swap. `data` (dynamic) =
+    /// (router, tokenIn, tokenOut, bool stable, factory, deadline) → swap full
+    /// balance; `_FIXED` adds an explicit `amountIn` before `deadline`.
+    address constant SWAP_VELO_V2 = address(uint160(15));
+    address constant SWAP_VELO_V2_FIXED = address(uint160(16));
     /// Canonical Permit2 (Balancer V3 pulls token-in through it).
     address constant PERMIT2 = 0x000000000022D473030F116dDEE9F6B43aC78BA3;
 
@@ -317,6 +336,10 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
                 _execDaiUsds(calls[i].data);
             } else if (calls[i].target == SWAP_BALANCER_V3) {
                 _execBalancerV3Swap(calls[i].data);
+            } else if (calls[i].target == SWAP_VELO_V2) {
+                _execVelodromeV2Swap(calls[i].data, false);
+            } else if (calls[i].target == SWAP_VELO_V2_FIXED) {
+                _execVelodromeV2Swap(calls[i].data, true);
             } else {
                 _execExternal(calls[i], i);
             }
@@ -506,6 +529,33 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
         path[0] = tokenIn;
         path[1] = tokenOut;
         IUniswapV2Router(router).swapExactTokensForTokens(amountIn, 0, path, address(this), deadline);
+    }
+
+    /// Execute a Velodrome/Aerodrome V2 (Solidly) swap via its Router's
+    /// `swapExactTokensForTokens` with a single-hop `Route{from,to,stable,factory}`.
+    /// data (dynamic): (router, tokenIn, tokenOut, bool stable, factory, deadline)
+    /// data (fixed):   (router, tokenIn, tokenOut, bool stable, factory, amountIn, deadline)
+    function _execVelodromeV2Swap(bytes memory data, bool fixedAmount) internal {
+        address router;
+        address tokenIn;
+        address tokenOut;
+        bool stable;
+        address factory;
+        uint256 amountIn;
+        uint256 deadline;
+        if (fixedAmount) {
+            (router, tokenIn, tokenOut, stable, factory, amountIn, deadline) =
+                abi.decode(data, (address, address, address, bool, address, uint256, uint256));
+        } else {
+            (router, tokenIn, tokenOut, stable, factory, deadline) =
+                abi.decode(data, (address, address, address, bool, address, uint256));
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IERC20(tokenIn).forceApprove(router, amountIn);
+        IVelodromeRouter.Route[] memory routes = new IVelodromeRouter.Route[](1);
+        routes[0] = IVelodromeRouter.Route({ from: tokenIn, to: tokenOut, stable: stable, factory: factory });
+        IVelodromeRouter(router).swapExactTokensForTokens(amountIn, 0, routes, address(this), deadline);
     }
 
     /// Execute a Balancer V2 single-pool swap via the Vault.
