@@ -104,21 +104,46 @@ pub const OPTIMISM_CONFIG: ChainConfig = ChainConfig {
 };
 
 // --- Base ---
+/// Uniswap V3 on Base — canonical QuoterV2 + SwapRouter02 (both verified on-chain
+/// to carry code at chainId 0x2105). Used by the Messari-schema V3 discovery for
+/// accurate on-chain quotes (the Base V3 subgraph's TVL field is unreliable).
+pub const BASE_UNIV3_QUOTER_V2: Address   = address!("3d4e44eb1374240ce5f1b871ab261cd16335b76a");
+pub const BASE_UNIV3_SWAP_ROUTER: Address = address!("2626664c2603336e57b271c5c0b26f421741e481");
+/// Aerodrome PoolFactory (Solidly vAMM/sAMM) on Base — ~28k pools, enumerated
+/// on-chain (no usable subgraph for the basic pools). Cap the scan to the most
+/// recent N with SOLIDLY_MAX_POOLS, or the uncapped scan will hammer the RPC.
+pub const AERODROME_POOL_FACTORY: Address = address!("420dd381b31aef6683db6b902084cb0ffece40da");
+
 pub const BASE_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Base,
     weth: address!("4200000000000000000000000000000000000006"),
     usdc: address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
     usds: None,
     susds: None,
+    // The keyed Alchemy app does NOT have Base enabled and base.drpc.live was
+    // unresponsive — both removed. These three public endpoints each answer
+    // eth_chainId=0x2105 (8453) and eth_getCode (verified). RPC_URLS (csv) overrides.
     default_rpc_endpoints: &[
-        "https://base-mainnet.g.alchemy.com/v2/REDACTED",
-        "https://base.drpc.live/base/REDACTED",
+        "https://mainnet.base.org",
+        "https://base.publicnode.com",
+        "https://base-rpc.publicnode.com",
     ],
     dexes: &[
-        DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "FUbEPQw1oMghy39fwWBFY5fE6MXPXZQtjncQy2cXdrNS", None, "V3_SUBGRAPH_URL"),
-        // Aerodrome (Velodrome forks). Env-only until a default subgraph id is set.
-        DexEntry::with_env("aerodrome_slipstream", DexFamily::Slipstream, "", None, "VELODROME_SUBGRAPH_URL"),
-        DexEntry::with_env("aerodrome_v2", DexFamily::SolidlyV2, "", None, "VELODROME_V2_SUBGRAPH_URL"),
+        // Aerodrome Slipstream (CL) — ~90% of Base concentrated-liquidity volume.
+        // The "Aerodrome Base Full" subgraph uses the Uniswap-V3 schema (no
+        // `tickSpacing` field); the Slipstream discovery detects that and falls back
+        // to a tickSpacing-less query, defaulting the spacing downstream (only the
+        // execution leg consumes it — CL quoting is off-chain from sqrtPrice/liquidity).
+        DexEntry::with_env("aerodrome_slipstream", DexFamily::Slipstream, "GENunSHWLBXm59mBSgPzQ8metBEp9YDfdqwFr91Av1UM", None, "VELODROME_SUBGRAPH_URL"),
+        // Uniswap V3 on Base — only a Messari-schema subgraph (`liquidityPools`) is
+        // queryable on the gateway, so use the Messari family + on-chain QuoterV2 for
+        // accurate quotes, and carry SwapRouter02 for the execution leg.
+        DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3Messari, "FUbEPQw1oMghy39fwWBFY5fE6MXPXZQtjncQy2cXdrNS", Some(BASE_UNIV3_QUOTER_V2), "V3_SUBGRAPH_URL").with_router(BASE_UNIV3_SWAP_ROUTER),
+        // Aerodrome basic (Solidly vAMM/sAMM) — no usable subgraph, so enumerate the
+        // PoolFactory on-chain. ~28k pools: SOLIDLY_MAX_POOLS caps the scan to the
+        // most-recent N (where meme pairs live). This is where most Base meme
+        // liquidity actually sits (the CL subgraph above is blue-chip).
+        DexEntry::onchain_solidly("aerodrome_v2", AERODROME_POOL_FACTORY),
     ],
 };
 
