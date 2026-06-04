@@ -13,6 +13,7 @@ pub mod revm_sim;
 pub mod accelerator;
 pub mod constants;
 pub mod registry;
+pub mod mempool;
 
 /// A configured retry/backoff transport layer for HTTP RPC clients. Attach it to
 /// an `alloy` RPC client so transient `429`/timeout responses back off and retry

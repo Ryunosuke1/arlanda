@@ -2436,6 +2436,18 @@ async fn main() {
         }
     }
 
+    // --- Ethereum mempool backrun detector (MEMPOOL_BACKRUN=1, monitor-only) ---
+    // Reacts to pending swaps: revm-simulate the pending tx, read the touched pools'
+    // post-tx reserves, solve the backrun on that perturbed snapshot. Needs a WS
+    // endpoint that streams full pending tx bodies (WS_RPC_URL) + RPC_URL for the
+    // revm lazy fork. Never submits.
+    if std::env::var("MEMPOOL_BACKRUN").is_ok() {
+        let ws_url = std::env::var("WS_RPC_URL").unwrap_or_else(|_| "ws://localhost:8545".to_string());
+        let rpc_url = std::env::var("RPC_URL").unwrap_or_else(|_| config.default_rpc_endpoints[0].to_string());
+        arlanda::mempool::run_mempool_backrun(engine, chain, profit_token, ws_url, rpc_url).await;
+        return;
+    }
+
     // --- WebSocket log-subscription mode (WS_SUB=1) ---
     if std::env::var("WS_SUB").is_ok() {
         run_ws_mode(engine, chain, profit_token).await;

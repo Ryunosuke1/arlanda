@@ -297,6 +297,17 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         self.route_from_topology(topology, profit_token, RefreshMode::Full, chain, None).await
     }
 
+    /// Discover + fully refresh the pool topology and return it. For callers that
+    /// drive their own route computation off a perturbed snapshot (the mempool
+    /// backrun detector applies post-pending-tx reserves before solving).
+    pub async fn discover_and_refresh(&self, chain: Chain, profit_token: Address) -> Vec<AnyPool> {
+        let mut pools = self.discover_topology(chain, profit_token).await;
+        if let Err(e) = self.enumerator.refresh_pools(&mut pools).await {
+            tracing::warn!("discover_and_refresh: refresh failed: {e}");
+        }
+        pools
+    }
+
     /// Stateful route finder. Reuses cached pool topology (discovery runs only
     /// once) and applies incremental log refresh. Designed for the hot loop of a
     /// continuously-running bot. Oracle/warm-start removed; the loop solver is
