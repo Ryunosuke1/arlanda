@@ -90,6 +90,8 @@ fn swap_balancer_v3_sentinel() -> Address { sentinel(13) }
 fn swap_curve_crypto_sentinel() -> Address { sentinel(14) }
 fn swap_velo_v2_sentinel() -> Address { sentinel(15) }
 fn swap_velo_v2_fixed_sentinel() -> Address { sentinel(16) }
+fn swap_slipstream_sentinel() -> Address { sentinel(17) }
+fn swap_slipstream_fixed_sentinel() -> Address { sentinel(18) }
 
 /// V4 PoolKey components needed to encode a swap, keyed by the pool's synthetic id.
 #[derive(Clone)]
@@ -243,6 +245,32 @@ fn enc_velo_v2(
     IArbitrageRouter::Call3 { target, data: data.into() }
 }
 
+/// Velodrome Slipstream (CL) leg — keyed by `tickSpacing` (not `fee`). `amount_in
+/// = Some` → fixed variant, `None` → credit-based. Calldata mirrors the router's
+/// `_execSlipstreamSwap` decode.
+fn enc_slipstream(
+    router: Address,
+    token_in: Address,
+    token_out: Address,
+    tick_spacing: i32,
+    amount_in: Option<U256>,
+    block_deadline: u64,
+) -> IArbitrageRouter::Call3 {
+    use alloy::primitives::aliases::I24;
+    let ts = I24::try_from(tick_spacing).unwrap_or(I24::ZERO);
+    let (target, data) = match amount_in {
+        Some(amt) => (
+            swap_slipstream_fixed_sentinel(),
+            (router, token_in, token_out, ts, amt, U256::from(block_deadline)).abi_encode_params(),
+        ),
+        None => (
+            swap_slipstream_sentinel(),
+            (router, token_in, token_out, ts, U256::from(block_deadline)).abi_encode_params(),
+        ),
+    };
+    IArbitrageRouter::Call3 { target, data: data.into() }
+}
+
 fn enc_v4(key: &V4Key, token_in: Address, amount_in: U256, v4_pm: Address) -> IArbitrageRouter::Call3 {
     use alloy::primitives::aliases::{I24, U24, U160};
     use alloy::primitives::I256;
@@ -282,6 +310,10 @@ pub struct ExecContext {
     pub v4_pm: Address,
     /// Velodrome/Aerodrome V2 (Solidly) Router + PoolFactory (zero if unconfigured).
     pub velo_v2: Option<(Address, Address)>,
+    /// Velodrome Slipstream (CL) SwapRouter (None if unconfigured).
+    pub velo_cl: Option<Address>,
+    /// Per-pool CL tickSpacing for Velodrome Slipstream legs (keyed by pool id).
+    pub cl_tick_spacing: HashMap<Address, i32>,
 }
 
 impl ExecContext {
@@ -300,6 +332,11 @@ impl ExecContext {
             v3_router: constants::uniswap_v3_router(chain),
             v4_pm: constants::uniswap_v4_pool_manager(chain),
             velo_v2: constants::velodrome_v2_router(chain),
+            velo_cl: constants::velodrome_cl_router(chain),
+            cl_tick_spacing: pools.iter().filter_map(|p| match p {
+                AnyPool::VelodromeSlipstream(s) => Some((s.id, s.tick_spacing)),
+                _ => None,
+            }).collect(),
         }
     }
 
@@ -400,6 +437,17 @@ impl ExecContext {
                             calls.push(enc_velo_v2(router, factory, leg.token_in, leg.token_out, stable, amt, block_deadline));
                         }
                         None => tracing::debug!("encode_cycle: Velodrome V2 router not configured for chain"),
+                    }
+                }
+                // Velodrome Slipstream (CL) — keyed by tickSpacing (looked up per
+                // pool), routed via the CL SwapRouter.
+                DexType::VelodromeSlipstream => {
+                    match (self.velo_cl, self.cl_tick_spacing.get(&leg.pool_id)) {
+                        (Some(router), Some(&ts)) => {
+                            let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                            calls.push(enc_slipstream(router, leg.token_in, leg.token_out, ts, amt, block_deadline));
+                        }
+                        _ => tracing::debug!("encode_cycle: Slipstream router/tickSpacing missing for {:?}", leg.pool_id),
                     }
                 }
                 _ => {

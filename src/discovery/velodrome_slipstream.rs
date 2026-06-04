@@ -42,6 +42,8 @@ struct SubgraphPool {
     token1: SubgraphToken,
     #[serde(rename = "feeTier")]
     fee_tier: Option<String>,
+    #[serde(rename = "tickSpacing")]
+    tick_spacing: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -134,6 +136,7 @@ impl PoolDiscovery for VelodromeSlipstreamDiscovery {
                     token0 {{ id decimals }}
                     token1 {{ id decimals }}
                     feeTier
+                    tickSpacing
                 }}
             }}"#, limit, skip);
 
@@ -163,9 +166,11 @@ impl PoolDiscovery for VelodromeSlipstreamDiscovery {
                 let fee_ppm = pool.fee_tier
                     .and_then(|f| f.parse::<u32>().ok())
                     .unwrap_or(1u32);
+                // CL tickSpacing (keys the execution swap; default 100 if absent).
+                let tick_spacing = pool.tick_spacing
+                    .and_then(|t| t.parse::<i32>().ok())
+                    .unwrap_or(100);
 
-                // Velodrome pools are either Stable (concentrated) or Volatile (constant product)
-                // For now, treat all as Volatile V2 pools (they handle both)
                 let pool = AnyPool::VelodromeSlipstream(VelodromeSlipstreamPool {
                     id,
                     tokens: [token0, token1],
@@ -173,6 +178,7 @@ impl PoolDiscovery for VelodromeSlipstreamDiscovery {
                     liquidity: 0,
                     tick: 0,
                     fee_ppm,
+                    tick_spacing,
                     token0_decimals,
                     token1_decimals,
                     chain,

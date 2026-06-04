@@ -113,6 +113,22 @@ interface IVelodromeRouter {
     ) external returns (uint256[] memory amounts);
 }
 
+/// Velodrome/Aerodrome Slipstream (CL) SwapRouter — Uniswap-V3-SwapRouter-style,
+/// but `exactInputSingle` keys by `int24 tickSpacing` instead of `uint24 fee`.
+interface ISlipstreamRouter {
+    struct ExactInputSingleParams {
+        address tokenIn;
+        address tokenOut;
+        int24 tickSpacing;
+        address recipient;
+        uint256 deadline;
+        uint256 amountIn;
+        uint256 amountOutMinimum;
+        uint160 sqrtPriceLimitX96;
+    }
+    function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
+}
+
 /// Maker/Sky LitePSM — 1:1 DAI↔gem (USDC). `sellGem` gives DAI for gem;
 /// `buyGem(usr, gemAmt)` takes `gemAmt * to18ConversionFactor` DAI for gemAmt gem.
 interface ILitePsm {
@@ -228,6 +244,11 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
     /// balance; `_FIXED` adds an explicit `amountIn` before `deadline`.
     address constant SWAP_VELO_V2 = address(uint160(15));
     address constant SWAP_VELO_V2_FIXED = address(uint160(16));
+    /// Sentinel: Velodrome Slipstream (CL) swap. `data` (dynamic) =
+    /// (router, tokenIn, tokenOut, int24 tickSpacing, deadline) → swap full
+    /// balance; `_FIXED` adds an explicit `amountIn` before `deadline`.
+    address constant SWAP_SLIPSTREAM = address(uint160(17));
+    address constant SWAP_SLIPSTREAM_FIXED = address(uint160(18));
     /// Canonical Permit2 (Balancer V3 pulls token-in through it).
     address constant PERMIT2 = 0x000000000022D473030F116dDEE9F6B43aC78BA3;
 
@@ -340,6 +361,10 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
                 _execVelodromeV2Swap(calls[i].data, false);
             } else if (calls[i].target == SWAP_VELO_V2_FIXED) {
                 _execVelodromeV2Swap(calls[i].data, true);
+            } else if (calls[i].target == SWAP_SLIPSTREAM) {
+                _execSlipstreamSwap(calls[i].data, false);
+            } else if (calls[i].target == SWAP_SLIPSTREAM_FIXED) {
+                _execSlipstreamSwap(calls[i].data, true);
             } else {
                 _execExternal(calls[i], i);
             }
@@ -556,6 +581,41 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
         IVelodromeRouter.Route[] memory routes = new IVelodromeRouter.Route[](1);
         routes[0] = IVelodromeRouter.Route({ from: tokenIn, to: tokenOut, stable: stable, factory: factory });
         IVelodromeRouter(router).swapExactTokensForTokens(amountIn, 0, routes, address(this), deadline);
+    }
+
+    /// Execute a Velodrome Slipstream (CL) swap via its SwapRouter's
+    /// `exactInputSingle` (keyed by `tickSpacing`, not `fee`).
+    /// data (dynamic): (router, tokenIn, tokenOut, int24 tickSpacing, deadline)
+    /// data (fixed):   (router, tokenIn, tokenOut, int24 tickSpacing, amountIn, deadline)
+    function _execSlipstreamSwap(bytes memory data, bool fixedAmount) internal {
+        address router;
+        address tokenIn;
+        address tokenOut;
+        int24 tickSpacing;
+        uint256 amountIn;
+        uint256 deadline;
+        if (fixedAmount) {
+            (router, tokenIn, tokenOut, tickSpacing, amountIn, deadline) =
+                abi.decode(data, (address, address, address, int24, uint256, uint256));
+        } else {
+            (router, tokenIn, tokenOut, tickSpacing, deadline) =
+                abi.decode(data, (address, address, address, int24, uint256));
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IERC20(tokenIn).forceApprove(router, amountIn);
+        ISlipstreamRouter(router).exactInputSingle(
+            ISlipstreamRouter.ExactInputSingleParams({
+                tokenIn: tokenIn,
+                tokenOut: tokenOut,
+                tickSpacing: tickSpacing,
+                recipient: address(this),
+                deadline: deadline,
+                amountIn: amountIn,
+                amountOutMinimum: 0,
+                sqrtPriceLimitX96: 0
+            })
+        );
     }
 
     /// Execute a Balancer V2 single-pool swap via the Vault.

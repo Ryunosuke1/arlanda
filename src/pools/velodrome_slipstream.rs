@@ -27,12 +27,15 @@ pub struct VelodromeSlipstreamPool {
     pub liquidity: u128,
     pub tick: i32,
     pub fee_ppm: u32,
+    /// CL tick spacing — Velodrome's CL SwapRouter keys swaps by `tickSpacing`
+    /// (not `fee` like Uniswap V3). Needed for the execution leg.
+    pub tick_spacing: i32,
     pub stale: bool,
 }
 
 impl VelodromeSlipstreamPool {
-    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, sqrt_price_x96: U256, liquidity: u128, tick: i32, fee_ppm: u32) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_ppm, stale: false }
+    pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, sqrt_price_x96: U256, liquidity: u128, tick: i32, fee_ppm: u32, tick_spacing: i32) -> Self {
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_ppm, tick_spacing, stale: false }
     }
 
     pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
@@ -154,6 +157,7 @@ mod tests {
             liquidity,
             tick: 0,
             fee_ppm,
+            tick_spacing: 100,
             token0_decimals: 18,
             token1_decimals: 18,
             chain: crate::engine::Chain::Ethereum,
@@ -190,7 +194,7 @@ mod tests {
         let t0 = Address::repeat_byte(1);
         let t1 = Address::repeat_byte(2);
         let sqrt_p_96 = U256::from(1) << 96;
-        let pool = VelodromeSlipstreamPool::new(crate::engine::Chain::Optimism, Address::ZERO, t0, t1, 18, 18, sqrt_p_96, 1000 * 10u128.pow(18), 0, 3000);
+        let pool = VelodromeSlipstreamPool::new(crate::engine::Chain::Optimism, Address::ZERO, t0, t1, 18, 18, sqrt_p_96, 1000 * 10u128.pow(18), 0, 3000, 60);
         let amount_in = U256::from(10u128.pow(18));
         let res = pool.quote_swap(t0, t1, amount_in).unwrap();
         assert!(res.amount_out > U256::ZERO);
