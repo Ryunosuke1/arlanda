@@ -88,6 +88,8 @@ fn swap_litepsm_sentinel() -> Address { sentinel(11) }
 fn swap_daiusds_sentinel() -> Address { sentinel(12) }
 fn swap_balancer_v3_sentinel() -> Address { sentinel(13) }
 fn swap_curve_crypto_sentinel() -> Address { sentinel(14) }
+fn swap_velo_v2_sentinel() -> Address { sentinel(15) }
+fn swap_velo_v2_fixed_sentinel() -> Address { sentinel(16) }
 
 /// V4 PoolKey components needed to encode a swap, keyed by the pool's synthetic id.
 #[derive(Clone)]
@@ -215,6 +217,32 @@ fn enc_wrap(wrapper: Address, underlying: Address, token_in: Address, amount_in:
     let data: Vec<u8> = (wrapper, underlying, token_in, amount_in.unwrap_or(U256::ZERO)).abi_encode_params();
     IArbitrageRouter::Call3 { target: swap_wrap_sentinel(), data: data.into() }
 }
+/// Velodrome/Aerodrome V2 (Solidly) leg. `amount_in = Some` → fixed-amount
+/// variant (cycles with a V4 leg need explicit per-leg amounts); `None` →
+/// credit-based (router swaps the full current balance). Calldata layout mirrors
+/// the router's `_execVelodromeV2Swap` decode.
+fn enc_velo_v2(
+    router: Address,
+    factory: Address,
+    token_in: Address,
+    token_out: Address,
+    stable: bool,
+    amount_in: Option<U256>,
+    block_deadline: u64,
+) -> IArbitrageRouter::Call3 {
+    let (target, data) = match amount_in {
+        Some(amt) => (
+            swap_velo_v2_fixed_sentinel(),
+            (router, token_in, token_out, stable, factory, amt, U256::from(block_deadline)).abi_encode_params(),
+        ),
+        None => (
+            swap_velo_v2_sentinel(),
+            (router, token_in, token_out, stable, factory, U256::from(block_deadline)).abi_encode_params(),
+        ),
+    };
+    IArbitrageRouter::Call3 { target, data: data.into() }
+}
+
 fn enc_v4(key: &V4Key, token_in: Address, amount_in: U256, v4_pm: Address) -> IArbitrageRouter::Call3 {
     use alloy::primitives::aliases::{I24, U24, U160};
     use alloy::primitives::I256;
@@ -252,6 +280,8 @@ pub struct ExecContext {
     pub v4_keys: HashMap<Address, V4Key>,
     pub v3_router: Address,
     pub v4_pm: Address,
+    /// Velodrome/Aerodrome V2 (Solidly) Router + PoolFactory (zero if unconfigured).
+    pub velo_v2: Option<(Address, Address)>,
 }
 
 impl ExecContext {
@@ -269,6 +299,7 @@ impl ExecContext {
             v4_keys: build_v4_keys(pools),
             v3_router: constants::uniswap_v3_router(chain),
             v4_pm: constants::uniswap_v4_pool_manager(chain),
+            velo_v2: constants::velodrome_v2_router(chain),
         }
     }
 
@@ -355,6 +386,20 @@ impl ExecContext {
                         Some(SkyExec::LitePsm { psm, dai, gem }) => calls.push(enc_litepsm(psm, dai, gem, leg.token_in, amt)),
                         Some(SkyExec::DaiUsds { converter, dai, usds }) => calls.push(enc_daiusds(converter, dai, usds, leg.token_in, amt)),
                         Some(SkyExec::Psm) | None => tracing::debug!("encode_cycle: Sky leg not executable"),
+                    }
+                }
+                // Velodrome/Aerodrome V2 (Solidly) — separate stable/volatile pool
+                // variants give the `stable` flag. Routed via the Velodrome Router's
+                // Route[]-based swap (NOT the Uniswap V2 path). Fixed amount when the
+                // cycle has a V4 leg, else credit-based (full balance).
+                DexType::VelodromeV2Volatile | DexType::VelodromeV2Stable => {
+                    let stable = matches!(dex_type, DexType::VelodromeV2Stable);
+                    match self.velo_v2 {
+                        Some((router, factory)) => {
+                            let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                            calls.push(enc_velo_v2(router, factory, leg.token_in, leg.token_out, stable, amt, block_deadline));
+                        }
+                        None => tracing::debug!("encode_cycle: Velodrome V2 router not configured for chain"),
                     }
                 }
                 _ => {
