@@ -654,6 +654,19 @@ pub fn velodrome_v2_router(chain: Chain) -> Option<(Address, Address)> {
     }
 }
 
+/// Velodrome Slipstream (CL) SwapRouter on Optimism. Uniswap-V3-SwapRouter-style
+/// but its `exactInputSingle` params key by `int24 tickSpacing` (not `uint24
+/// fee`). Verified on-chain (code present).
+pub const VELODROME_CL_SWAP_ROUTER_OP: Address = address!("0792a633F0c19c351081CF4B211F68F79bCc9676");
+
+/// Velodrome/Aerodrome Slipstream (CL) SwapRouter for `chain`, or `None`.
+pub fn velodrome_cl_router(chain: Chain) -> Option<Address> {
+    match chain {
+        Chain::Optimism => Some(VELODROME_CL_SWAP_ROUTER_OP),
+        _ => None,
+    }
+}
+
 /// Uniswap V4 PoolManager per chain. The V4 swap-leg target MUST equal the
 /// address the deployed ArbitrageRouter was constructed with, otherwise the
 /// `target == poolManager` check fails and the leg falls through to a no-op.
