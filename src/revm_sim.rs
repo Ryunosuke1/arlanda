@@ -19,7 +19,27 @@ use revm::{
     primitives::{address, Address, TxKind},
     ExecuteCommitEvm, ExecuteEvm, MainBuilder, MainContext,
 };
+use revm::inspector::{Inspector, InspectEvm};
+use revm::interpreter::{CallInputs, CallOutcome, InterpreterTypes};
 use alloy_provider::ProviderBuilder;
+
+/// Diagnostic inspector: records the INNERMOST sub-call that reverted (its target
+/// + revert output). On a revert the deepest frame's `call_end` fires first, so
+/// the first recorded one is the origin — pinpoints which contract emits the
+/// router's empty `0x` revert (the V4 settle path). Only records when `enabled`
+/// (REVM_TRACE); otherwise a cheap depth counter.
+#[derive(Default)]
+struct RevertTracer {
+    enabled: bool,
+    origin: Option<(Address, Vec<u8>)>,
+}
+impl<CTX, INTR: InterpreterTypes> Inspector<CTX, INTR> for RevertTracer {
+    fn call_end(&mut self, _ctx: &mut CTX, inputs: &CallInputs, outcome: &mut CallOutcome) {
+        if self.enabled && self.origin.is_none() && outcome.result.result.is_revert() {
+            self.origin = Some((inputs.target_address, outcome.output().to_vec()));
+        }
+    }
+}
 
 alloy::sol! {
     #[sol(rpc)]
@@ -199,7 +219,11 @@ impl RevmValidator {
         }
         self.v4_prefetch = None; // single-use hint
 
-        let mut evm = Context::mainnet().with_db(cache_db).build_mainnet();
+        // Build with a revert tracer (records the innermost reverting sub-call's
+        // target+output when REVM_TRACE is set, to pinpoint the empty `0x` revert).
+        let trace_on = std::env::var("REVM_TRACE").is_ok() && target.is_none();
+        let mut evm = Context::mainnet().with_db(cache_db)
+            .build_mainnet_with_inspector(RevertTracer { enabled: trace_on, origin: None });
 
         // Resolve the call target. `None` ⇒ deploy the router in-revm (once per
         // warm-session) and target the deployed address.
@@ -248,7 +272,9 @@ impl RevmValidator {
                 .gas_price(0)
                 .build()
                 .map_err(|e| format!("tx build: {e:?}"))?;
-            match evm.transact(tx) {
+            if trace_on { evm.inspector.origin = None; }
+            let res = if trace_on { evm.inspect_tx(tx) } else { evm.transact(tx) };
+            match res {
                 Ok(r) => {
                     let gas = r.result.tx_gas_used();
                     match r.result {
@@ -266,6 +292,14 @@ impl RevmValidator {
                                         "REVM_DIAG halt {:?}", reason
                                     ),
                                     _ => {}
+                                }
+                                // Innermost reverting sub-call (the origin of an
+                                // otherwise-empty top-level revert).
+                                if let Some((tgt_addr, outp)) = evm.inspector.origin.take() {
+                                    tracing::warn!(
+                                        "REVM_TRACE deepest-revert target={:?} output=0x{}",
+                                        tgt_addr, alloy::hex::encode(&outp)
+                                    );
                                 }
                             }
                             out.push(None)
