@@ -21,6 +21,7 @@ pub mod onchain_v3;
 pub mod onchain_solidly;
 pub mod syncswap;
 pub mod izumi;
+pub mod maverick;
 pub mod klayswap;
 pub mod balancer;
 pub mod messari_v3;
@@ -74,6 +75,8 @@ pub enum AnyDiscovery {
     SyncSwap(syncswap::SyncSwapDiscovery),
     /// iZiSwap (iZUMi DL-AMM, ZKsync) — subgraph discovery; emits Izumi legs.
     Izumi(izumi::IzumiDiscovery),
+    /// Maverick V2 (bin AMM, ZKsync) — on-chain factory enumeration; emits Maverick legs.
+    Maverick(maverick::MaverickDiscovery),
     /// Balancer V2 weighted-pool discovery via the Balancer GraphQL API.
     Balancer(balancer::BalancerDiscovery),
     /// Uniswap-V3-fork discovery via a Messari-schema subgraph (e.g. SushiSwap V3).
@@ -117,6 +120,7 @@ impl AnyDiscovery {
             Self::SolidlySwapFactory(d) => d.discover(provider, chain).await,
             Self::SyncSwap(d) => d.discover(provider, chain).await,
             Self::Izumi(d) => d.discover(provider, chain).await,
+            Self::Maverick(d) => d.discover(provider, chain).await,
             Self::Balancer(d) => d.discover(provider, chain).await,
             Self::MessariV3(d) => d.discover(provider, chain).await,
             Self::CurveFactory(d) => d.discover(provider, chain).await,
