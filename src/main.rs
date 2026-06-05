@@ -2407,6 +2407,35 @@ async fn main() {
 
     let mut engine = Engine::new(provider);
     wire_discovery(&mut engine, config, chain);
+
+    // --- Lending liquidations (LIQUIDATIONS=1) ---------------------------------
+    // No-principal flash-liquidation legs (`AnyPool::Liquidation`): the loop-solver
+    // closes `flash(debt) -> liquidationCall -> DEX(collateral->debt) -> repay`.
+    // Morpho uses its public GraphQL API and Comet reads on-chain (both work out of
+    // the box); Aave/Spark need a borrower subgraph (`AAVE_LIQ_SUBGRAPH`). Tunables:
+    // LIQ_MAX_USERS, LIQ_HF_MAX. NOTE: long-tail collateral legs may be dropped by the
+    // discovery token allow-list — broaden it for full liquidation coverage.
+    if std::env::var("LIQUIDATIONS").is_ok() {
+        use arlanda::discovery::AnyDiscovery;
+        use arlanda::discovery::morpho_liquidation::MorphoLiquidationDiscovery;
+        use arlanda::discovery::comet_liquidation::CometLiquidationDiscovery;
+        use arlanda::discovery::aave_liquidation::AaveLiquidationDiscovery;
+        use arlanda::pools::LiquidationProtocol;
+        engine.add_discovery(AnyDiscovery::MorphoLiquidation(MorphoLiquidationDiscovery::new()));
+        engine.add_discovery(AnyDiscovery::CometLiquidation(CometLiquidationDiscovery::for_chain(chain)));
+        if let Ok(sub) = std::env::var("AAVE_LIQ_SUBGRAPH") {
+            if chain == Chain::Ethereum {
+                if let (Ok(pool), Ok(ap)) = (
+                    "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2".parse::<Address>(),
+                    "0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e".parse::<Address>(),
+                ) {
+                    engine.add_discovery(AnyDiscovery::AaveLiquidation(
+                        AaveLiquidationDiscovery::from_addresses_provider(LiquidationProtocol::AaveV3, pool, ap, &sub)));
+                }
+            }
+        }
+        tracing::info!("LIQUIDATIONS=1: lending-liquidation discoveries registered (chain={:?})", chain);
+    }
     // Validate candidates via one whole-cycle eth_call to a real deployed router
     // (fork/testnet). On mainnet there is no deployed router, so this is skipped
     // and revm injection (below) handles validation.

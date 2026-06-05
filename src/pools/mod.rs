@@ -33,4 +33,4 @@ pub use velodrome_v2_stable::VelodromeV2StablePool;
 pub use velodrome_slipstream::VelodromeSlipstreamPool;
 pub use klayswap::KlaySwapPool;
 pub use balancer::BalancerPool;
-pub use liquidation::LiquidationPool;
+pub use liquidation::{LiquidationPool, LiquidationProtocol};

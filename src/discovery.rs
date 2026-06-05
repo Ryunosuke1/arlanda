@@ -23,6 +23,9 @@ pub mod klayswap;
 pub mod balancer;
 pub mod messari_v3;
 pub mod curve_factory;
+pub mod aave_liquidation;
+pub mod morpho_liquidation;
+pub mod comet_liquidation;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveryConfig {
@@ -73,6 +76,12 @@ pub enum AnyDiscovery {
     CurveTricryptoFactory(curve_factory::CurveTricryptoNgFactoryDiscovery),
     /// On-chain Curve Twocrypto-NG (2-coin CryptoSwap) factory enumeration.
     CurveTwocryptoFactory(curve_factory::CurveTwocryptoNgFactoryDiscovery),
+    /// Aave-V3-family lending liquidations (Aave V3 + Spark) — emits Liquidation legs.
+    AaveLiquidation(aave_liquidation::AaveLiquidationDiscovery),
+    /// Morpho Blue lending liquidations.
+    MorphoLiquidation(morpho_liquidation::MorphoLiquidationDiscovery),
+    /// Compound V3 (Comet) liquidations (buyCollateral storefront).
+    CometLiquidation(comet_liquidation::CometLiquidationDiscovery),
 }
 
 impl AnyDiscovery {
@@ -101,6 +110,9 @@ impl AnyDiscovery {
             Self::CurveFactory(d) => d.discover(provider, chain).await,
             Self::CurveTricryptoFactory(d) => d.discover(provider, chain).await,
             Self::CurveTwocryptoFactory(d) => d.discover(provider, chain).await,
+            Self::AaveLiquidation(d) => d.discover(provider, chain).await,
+            Self::MorphoLiquidation(d) => d.discover(provider, chain).await,
+            Self::CometLiquidation(d) => d.discover(provider, chain).await,
         }?;
 
         if let Some(allowed) = &config.allowed_tokens {

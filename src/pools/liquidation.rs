@@ -16,13 +16,25 @@ use crate::errors::ArlandaError;
 /// collateral-out (in collateral smallest-units) per 1e18 debt smallest-units, with the
 /// liquidation bonus and the oracle price already baked in by the discovery — so the
 /// quote is a single capped multiply, off the true block state.
+/// Which lending protocol a liquidation leg belongs to — selects the execution call
+/// shape (Aave/Spark `liquidationCall`, Morpho `liquidate`, Compound `buyCollateral`,
+/// Venus `liquidateBorrow`). The contract address is resolved per-chain at execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiquidationProtocol {
+    AaveV3,
+    Spark,
+    MorphoBlue,
+    CometV3,
+    Venus,
+}
+
 #[derive(Debug, Clone)]
 pub struct LiquidationPool {
     pub chain: Chain,
     /// Synthetic id for keying/dedup (e.g. truncated keccak(protocol ++ user ++ pair)).
     pub id: Address,
-    /// The lending pool contract that `liquidationCall` targets (Aave V3 Pool, etc.).
-    pub protocol: Address,
+    /// Which lending protocol this position is on (selects the execution call shape).
+    pub protocol: LiquidationProtocol,
     /// The borrower being liquidated.
     pub user: Address,
     /// `[debt, collateral]`.
@@ -45,7 +57,7 @@ impl LiquidationPool {
     pub fn new(
         chain: Chain,
         id: Address,
-        protocol: Address,
+        protocol: LiquidationProtocol,
         user: Address,
         debt: Address,
         collateral: Address,
@@ -135,7 +147,7 @@ mod tests {
         // it abstract: 1e18 debt-in -> rate_e18 collateral-out.
         let rate_e18 = U256::from(500_000_000_000_000u128); // 5e14
         let cap = U256::from(1_000_000u128); // 1 USDC
-        let p = LiquidationPool::new(Chain::Ethereum, Address::ZERO, Address::ZERO, Address::ZERO,
+        let p = LiquidationPool::new(Chain::Ethereum, Address::ZERO, LiquidationProtocol::AaveV3, Address::ZERO,
             debt, coll, 6, 18, cap, rate_e18, 500);
 
         // debt -> collateral, under cap
