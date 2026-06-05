@@ -1980,6 +1980,7 @@ fn parse_chain() -> Chain {
             "polygon" => Chain::Polygon,
             "monad" => Chain::Monad,
             "unichain" => Chain::Unichain,
+            "zksync" | "era" | "zksync-era" => Chain::Zksync,
             "sepolia" => Chain::Sepolia,
             "kaia" | "klaytn" | "cypress" => Chain::Kaia,
             "kairos" | "baobab" => Chain::KaiaKairos,

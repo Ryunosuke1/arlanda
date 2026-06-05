@@ -88,6 +88,12 @@ pub enum Chain {
     Monad,
     /// Unichain mainnet (Uniswap's OP Stack L2; chain id 130, ~1s blocks).
     Unichain,
+    /// ZKsync Era mainnet (Matter Labs zkEVM; chain id 324). Markedly higher
+    /// cross-DEX arbitrage inefficiency than the OP-stack L2s — thinner bot
+    /// competition (zkEVM tooling friction) leaves cross-DEX dislocations open for
+    /// multiple blocks. EVM-read-compatible (alloy/Multicall3 work); revm cannot
+    /// simulate its VM, so detection is off-chain and execution needs a zksolc path.
+    Zksync,
     Sepolia,
     /// Kaia mainnet (formerly Klaytn; chain id 8217).
     Kaia,
