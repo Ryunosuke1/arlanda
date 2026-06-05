@@ -44,6 +44,8 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
         let mut uniswap_v4 = Vec::new();
         let mut klayswap = Vec::new();
         let mut balancer = Vec::new();
+        let mut iziswap = Vec::new();
+        let mut maverick = Vec::new();
 
         for pool in pools.iter_mut() {
             match pool {
@@ -64,6 +66,8 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
                 // Liquidation legs carry rate/cap supplied by their discovery (from
                 // the latest oracle + position read) — nothing to batch-refresh here.
                 AnyPool::Liquidation(_) => {}
+                AnyPool::IziSwap(p) => iziswap.push(p),
+                AnyPool::Maverick(p) => maverick.push(p),
             }
         }
 
@@ -185,6 +189,20 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
             timeout(Duration::from_secs(30), crate::pools::VelodromeSlipstreamPool::refresh_many(&self.provider, velo_slip.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during VelodromeSlipstream refresh".to_string()))??;
+        }
+
+        // iZiSwap + Maverick (ZKsync custom CL). Their refresh_many is tolerant
+        // (per-pool errors → stale, never Err), and these are optional venues, so a
+        // batch timeout is non-fatal: keep last state rather than abort the tick.
+        if !iziswap.is_empty() {
+            if timeout(refresh_timeout(60), crate::pools::IziSwapPool::refresh_many(&self.provider, iziswap.as_mut_slice())).await.is_err() {
+                tracing::warn!("iZiSwap pool refresh timed out — keeping last state");
+            }
+        }
+        if !maverick.is_empty() {
+            if timeout(refresh_timeout(60), crate::pools::MaverickPool::refresh_many(&self.provider, maverick.as_mut_slice())).await.is_err() {
+                tracing::warn!("Maverick pool refresh timed out — keeping last state");
+            }
         }
 
         Ok(())

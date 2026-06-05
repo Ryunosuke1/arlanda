@@ -155,12 +155,17 @@ pub const BASE_CONFIG: ChainConfig = ChainConfig {
 pub const ZKSYNC_KOI_FACTORY: Address     = address!("40be1cba6c5b47cdf9da7f963b6f761f4c60627d");
 pub const ZKSYNC_SPACEFI_FACTORY: Address = address!("0700fb51560cfc8f896b2c812499d17c5b0bf6a7");
 pub const ZKSYNC_GEMSWAP_FACTORY: Address = address!("065c8703132f2a38be3d2dbf7be6be455930560c");
-// PancakeSwap V3 on ZKsync (UniV3 fork; verified on-chain). from_block = the factory's
-// deploy block (binary-searched: empty at 8639213, code at 8639214) so the PoolCreated
-// scan is bounded. fee tiers 100/500/2500/10000 (Pancake's set, incl. the 0.25% tier).
+// PancakeSwap V3 on ZKsync (UniV3 fork; all addresses verified on-chain by name).
+// Discovered via SUBGRAPH (the on-chain PoolCreated scan spans 62M+ blocks and overruns
+// public-RPC eth_getLogs limits — unstable: hangs or returns 0). The Graph decentralized
+// network hosts "exchange v3 zksync" (standard Uniswap-V3 schema: pools{token0,token1,
+// feeTier,...}); same QuoterV2 as Uniswap V3, fee tiers 100/500/2500/10000. Resolved with
+// the baked gateway key; override the endpoint with ZKSYNC_PANCAKE_V3_SUBGRAPH if desired.
 pub const ZKSYNC_PANCAKESWAP_V3_FACTORY: Address   = address!("1bb72e0cbbea93c08f535fc7856e0338d7f7a8ab");
 pub const ZKSYNC_PANCAKESWAP_V3_QUOTER_V2: Address = address!("3d146fce6c1006857750cbe8af44f76a28041ccc");
 pub const ZKSYNC_PANCAKESWAP_V3_FROM_BLOCK: u64    = 8_639_214;
+// The Graph decentralized-network subgraph id for PancakeSwap V3 on ZKsync Era.
+pub const ZKSYNC_PANCAKESWAP_V3_SUBGRAPH_ID: &str  = "3dKr3tYxTuwiRLkU9vPj3MvZeUmeuGgWURbFC72ZBpYY";
 // SyncSwap — ZKsync's largest DEX ($23M+). Vault-based; enumerated from its global
 // PoolMaster (poolsLength/pools(i)). poolType 1=classic→UniswapV2, 2=stable→Solidly.
 pub const ZKSYNC_SYNCSWAP_MASTER: Address = address!("bb05918e9b4ba9fe2c8384d223f0844867909ffb");
@@ -181,8 +186,14 @@ pub const ZKSYNC_CONFIG: ChainConfig = ChainConfig {
         DexEntry::onchain_v2("koi", ZKSYNC_KOI_FACTORY),
         DexEntry::onchain_v2("spacefi", ZKSYNC_SPACEFI_FACTORY),
         DexEntry::onchain_v2("gemswap", ZKSYNC_GEMSWAP_FACTORY),
-        DexEntry::onchain_v3("pancakeswap_v3", ZKSYNC_PANCAKESWAP_V3_FACTORY, ZKSYNC_PANCAKESWAP_V3_QUOTER_V2, ZKSYNC_PANCAKESWAP_V3_FROM_BLOCK),
+        // PancakeSwap V3 via subgraph (UniV3 family + ZKsync QuoterV2). The on-chain
+        // PoolCreated scan is unstable on public RPCs (62M-block range), so we use the
+        // decentralized-network subgraph; ZKSYNC_PANCAKE_V3_SUBGRAPH overrides the URL.
+        DexEntry::with_env("pancakeswap_v3", DexFamily::UniswapV3, ZKSYNC_PANCAKESWAP_V3_SUBGRAPH_ID, Some(ZKSYNC_PANCAKESWAP_V3_QUOTER_V2), "ZKSYNC_PANCAKE_V3_SUBGRAPH"),
         DexEntry::syncswap("syncswap", ZKSYNC_SYNCSWAP_MASTER),
+        // iZiSwap (iZUMi DL-AMM) + Maverick V2 (bin AMM) — custom CL pool types,
+        // discovered via subgraph / on-chain factory, quoted via their own eth_call
+        // Quoters. Registered in main.rs (env-gated) since they're not DexFamily forks.
     ],
 };
 
