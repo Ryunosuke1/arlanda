@@ -8,7 +8,7 @@ use crate::errors::ArlandaError;
 sol! {
     #[sol(rpc)]
     interface IVelodromeV2Pair {
-        function getReserves() external view returns (uint256 reserve0, uint256 reserve1, uint256 blockTimestampLast);
+        function getReserves() external view returns (uint256 reserve0, uint256 reserve1);
         function token0() external view returns (address);
         function token1() external view returns (address);
     }
