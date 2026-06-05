@@ -61,10 +61,24 @@ run(flashAsset, flashAmount, hops, minProfit)
 `amountOut` per hop is recomputed in-contract from live reserves, so the trade prices
 itself off the true block state. Profit accrues in the contract; `withdraw(token, amt)`.
 
+## Verification (`forge test test/ZksyncFlashArb.t.sol`)
+- **6/6 pass.** Logic (revm, mock pools enforcing the real 0.3% UniV2 K-invariant —
+  so a wrong `amountOut` reverts): profitable cycle captures **+4.00 WETH** and repays
+  the lender + premium; an unprofitable cycle **reverts fail-closed** (no funds
+  stranded); `minProfit` floor, `onlyOwner`, and pool-only `executeOperation` all hold.
+- **Fork (real Aave V3 on an Ethereum fork, `ETH_RPC_URL` set):** borrows real WETH
+  from the ACTUAL Aave V3 Pool, runs the cycle, repays flash + premium, captures
+  **+2.08 real WETH** — proving the live Aave `flashLoanSimple`/`executeOperation`/
+  approve-repay integration. (Ethereum fork because revm can't run ZKsync's zkEVM;
+  the contract is chain-agnostic Solidity, so logic + Aave integration carry over. A
+  true zkEVM fork needs foundry-zksync — `foundryup-zksync` + `forge test --zksync
+  --fork-url <era>`.)
+
 ## Status / follow-ups
 - Detection: **done** (engine, `CHAIN=zksync`).
-- Executor contract: **written** (`ZksyncFlashArb.sol`), pending zksolc compile + deploy
-  by the operator (needs their key + gas — the bot stays detection-only by policy).
+- Executor contract: **written + verified** (`ZksyncFlashArb.sol`, 6/6 forge tests incl.
+  a real-Aave fork). Pending zksolc compile + deploy by the operator (needs their key +
+  gas — the bot stays detection-only by policy).
 - Next: SyncSwap (largest TVL, non-standard vault interface) for more coverage;
   per-pool fee accuracy (Koi/Mute can be < 0.30%); an auto-submit path
   (detector → build Hop[] → ZKsync tx) behind an explicit operator opt-in.
