@@ -2066,6 +2066,11 @@ async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync + 'static>(
         full_validate, if confirm_usd.is_finite() { format!("${:.0}", confirm_usd) } else { "off".into() }
     );
 
+    // EraVM sidecar for exact on-hit confirmation — spawned lazily on the first
+    // analytic hit that clears WS_CONFIRM_USD, then reused (warm fork) across ticks.
+    let eravm_bin = arlanda::eravm_client::EravmClient::default_bin();
+    let mut eravm: Option<arlanda::eravm_client::EravmClient> = None;
+
     for i in 1..=ticks {
         let started = std::time::Instant::now();
         if full_validate {
@@ -2083,14 +2088,34 @@ async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync + 'static>(
                 "Tick {}: ANALYTIC best=${:.2} ({:.0} wei, {}-leg) | {} cycles, {} profitable | {:?}",
                 i, usd, t.best_profit_wei, t.best_cycle_len, t.n_cycles, t.n_profitable, started.elapsed()
             );
-            if usd >= confirm_usd {
+            if usd >= confirm_usd && !t.best_cycle.is_empty() {
                 let c0 = std::time::Instant::now();
-                match engine.find_best_route_async(chain, profit_token).await {
-                    Ok(r) => println!(
-                        "   ↳ CONFIRM (${:.0}+ hit): validated cycles={}, est_profit={} in {:?}",
-                        confirm_usd, r.instructions.len(), r.estimated_net_profit, c0.elapsed()
-                    ),
-                    Err(e) => println!("   ↳ CONFIRM: {} (in {:?})", e, c0.elapsed()),
+                // Lazily spawn the EraVM sidecar on the first hit.
+                if eravm.is_none() {
+                    match arlanda::eravm_client::EravmClient::spawn(&eravm_bin).await {
+                        Ok(cl) => eravm = Some(cl),
+                        Err(e) => eprintln!(
+                            "   ↳ CONFIRM: eravm sidecar spawn failed ({}); set ERAVM_VALIDATOR_BIN to the built binary",
+                            e
+                        ),
+                    }
+                }
+                if let Some(cl) = eravm.as_mut() {
+                    let block = engine.current_block().await;
+                    match engine.confirm_cycle_via_sidecar(&t.best_cycle, cl, block, &[]).await {
+                        Some((inp, out)) => {
+                            let profit = out.saturating_sub(inp);
+                            let pusd = arlanda::pool::u256_to_f64(profit) / 1e18 * 3000.0;
+                            println!(
+                                "   ↳ CONFIRM (EraVM sidecar, ${:.0}+ analytic): in={} out={} REAL profit={} wei (~${:.2}) in {:?}",
+                                confirm_usd, inp, out, profit, pusd, c0.elapsed()
+                            );
+                        }
+                        None => println!(
+                            "   ↳ CONFIRM (EraVM sidecar): cycle reverted / unquotable in {:?}",
+                            c0.elapsed()
+                        ),
+                    }
                 }
             }
         }

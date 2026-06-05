@@ -169,6 +169,10 @@ pub struct AnalyticTick {
     pub n_cycles: usize,
     /// How many candidates have a positive analytic profit.
     pub n_profitable: usize,
+    /// The best cycle's legs, with `leg[0].amount_in` set to the analytic optimal
+    /// `x*` — ready to hand to `confirm_cycle_via_sidecar` for an exact recheck.
+    /// Empty if no profitable cycle.
+    pub best_cycle: Vec<TradeInstruction>,
 }
 
 /// Apply a single Sync/Swap log to the matching pool in `pools`. Returns the
@@ -458,6 +462,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         let mut best_input = U256::ZERO;
         let mut best_cycle_len = 0usize;
         let mut n_profitable = 0usize;
+        let mut best_cycle: Vec<TradeInstruction> = Vec::new();
         for c in &sol.cycles {
             if let Some((x, p)) = tx_decomposer::analytic_optimal_input(c, pools_ref) {
                 if p > 0.0 { n_profitable += 1; }
@@ -465,10 +470,65 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                     best_profit_wei = p;
                     best_input = x;
                     best_cycle_len = c.len();
+                    // Capture the winning cycle sized at the analytic optimum.
+                    let mut bc = c.clone();
+                    if let Some(first) = bc.first_mut() { first.amount_in = x; }
+                    best_cycle = bc;
                 }
             }
         }
-        AnalyticTick { best_profit_wei, best_input, best_cycle_len, n_cycles: sol.cycles.len(), n_profitable }
+        AnalyticTick {
+            best_profit_wei, best_input, best_cycle_len,
+            n_cycles: sol.cycles.len(), n_profitable, best_cycle,
+        }
+    }
+
+    /// Current chain head (pins the sidecar fork for a confirm).
+    pub async fn current_block(&self) -> u64 {
+        self.enumerator.provider.get_block_number().await.unwrap_or(0)
+    }
+
+    /// Confirm a candidate cycle's EXACT absolute profit by threading its optimal
+    /// input through the legs against the **EraVM sidecar** (exact local execution,
+    /// no per-leg RPC): concentrated-liquidity legs (V3/iZiSwap/Maverick) are quoted
+    /// by the sidecar's in-process `eth_call` to their Quoter; V2-style legs use the
+    /// off-chain constant-product math on the WS-fresh cached reserves. Returns
+    /// `(input, output)` in profit_token wei, or `None` if any leg reverts / has no
+    /// quote. `evict` (the WS changed-pool set) is applied to the sidecar's warm fork
+    /// on the first CL call so it re-fetches only what moved. Monitor-only.
+    pub async fn confirm_cycle_via_sidecar(
+        &self,
+        cycle: &[TradeInstruction],
+        client: &mut crate::eravm_client::EravmClient,
+        block: u64,
+        evict: &[Address],
+    ) -> Option<(U256, U256)> {
+        if cycle.is_empty() { return None; }
+        let pools = { self.incremental.lock().await.topology.clone().unwrap_or_default() };
+        let by_id: HashMap<Address, &AnyPool> =
+            pools.iter().map(|p| (p.metadata().id, p)).collect();
+        let input = cycle[0].amount_in;
+        let mut current = input;
+        let mut first_cl = true;
+        for leg in cycle {
+            let pool = by_id.get(&leg.pool_id)?;
+            match pool.quote_call(leg.token_in, leg.token_out, current) {
+                // CL leg → exact via the sidecar's in-process EraVM Quoter eth_call.
+                Some((target, calldata)) => {
+                    let ev: &[Address] = if first_cl { evict } else { &[] };
+                    first_cl = false;
+                    let outs = client.eth_call_batch(block, &[(target, calldata)], ev).await.ok()?;
+                    let bytes = outs.into_iter().next().flatten()?;
+                    current = pool.decode_quote(&bytes)?;
+                }
+                // V2-style leg → off-chain CP math on WS-fresh cached reserves.
+                None => {
+                    current = pool.quote_swap(leg.token_in, leg.token_out, current).ok()?.amount_out;
+                }
+            }
+            if current.is_zero() { return None; }
+        }
+        Some((input, current))
     }
 
     /// Discovery + dedup + BFS reachability filter. Returns the unrefreshed
