@@ -25,6 +25,7 @@ use crate::discovery::onchain_v2::UniswapV2FactoryDiscovery;
 use crate::discovery::onchain_v3::UniswapV3FactoryDiscovery;
 use crate::discovery::klayswap::KlaySwapDiscovery;
 use crate::discovery::onchain_solidly::SolidlySwapFactoryDiscovery;
+use crate::discovery::syncswap::SyncSwapDiscovery;
 use crate::discovery::sky::SkyDiscovery;
 use crate::discovery::balancer::BalancerDiscovery;
 use crate::discovery::messari_v3::MessariV3Discovery;
@@ -57,6 +58,10 @@ pub enum DexFamily {
     CurveTwocrypto,
     /// KLAYswap (Ozys) — custom constant-product AMM on Kaia, factory-enumerated.
     KlaySwap,
+    /// SyncSwap (ZKsync's largest DEX) — vault-based, non-standard pool ABI.
+    /// Enumerated from its PoolMaster (`factory` carries the master address);
+    /// classic pools become UniswapV2 (xy=k), stable pools VelodromeV2Stable.
+    SyncSwap,
     /// Sky Protocol + Spark fixed-rate legs (PSM 1:1, ERC-4626 savings vaults).
     /// Synthetic — discovered from the chain config's token addresses, no
     /// subgraph or factory.
@@ -149,6 +154,16 @@ impl DexEntry {
         Self {
             name, family: DexFamily::SolidlyV2, subgraph_id: "", quoter: None,
             router: None, env_override: None, factory: Some(factory), from_block: 0,
+        }
+    }
+
+    /// SyncSwap PoolMaster enumeration (ZKsync). `master` is the global pool
+    /// registry shared by the Classic + Stable factories; pools self-describe
+    /// their type via `poolType()`. No subgraph.
+    pub const fn syncswap(name: &'static str, master: Address) -> Self {
+        Self {
+            name, family: DexFamily::SyncSwap, subgraph_id: "", quoter: None,
+            router: None, env_override: None, factory: Some(master), from_block: 0,
         }
     }
 
@@ -259,6 +274,10 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                 DexFamily::SolidlyV2 => {
                     Some(AnyDiscovery::SolidlySwapFactory(SolidlySwapFactoryDiscovery::new(factory)))
                 }
+                DexFamily::SyncSwap => {
+                    // `factory` carries the SyncSwap PoolMaster address.
+                    Some(AnyDiscovery::SyncSwap(SyncSwapDiscovery::new(factory)))
+                }
                 DexFamily::Balancer => {
                     Some(AnyDiscovery::Balancer(BalancerDiscovery::new(factory)))
                 }
@@ -323,6 +342,10 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
             }
             DexFamily::KlaySwap => {
                 tracing::warn!("registry: {} (KlaySwap) needs a factory, not a subgraph — skipped", dex.name);
+                continue;
+            }
+            DexFamily::SyncSwap => {
+                tracing::warn!("registry: {} (SyncSwap) needs a PoolMaster address, not a subgraph — skipped", dex.name);
                 continue;
             }
             DexFamily::Balancer => {
