@@ -27,6 +27,7 @@ use crate::discovery::klayswap::KlaySwapDiscovery;
 use crate::discovery::onchain_solidly::SolidlySwapFactoryDiscovery;
 use crate::discovery::syncswap::SyncSwapDiscovery;
 use crate::discovery::izumi::IzumiDiscovery;
+use crate::discovery::maverick::MaverickDiscovery;
 use crate::discovery::sky::SkyDiscovery;
 use crate::discovery::balancer::BalancerDiscovery;
 use crate::discovery::messari_v3::MessariV3Discovery;
@@ -322,6 +323,14 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                     // `factory` carries the SyncSwap PoolMaster address.
                     Some(AnyDiscovery::SyncSwap(SyncSwapDiscovery::new(factory)))
                 }
+                DexFamily::Maverick => match dex.quoter {
+                    // `factory` = MaverickV2Factory; `quoter` = MaverickV2Quoter.
+                    Some(q) => Some(AnyDiscovery::Maverick(MaverickDiscovery::new(factory, q))),
+                    None => {
+                        tracing::warn!("registry: {} (Maverick) skipped — no quoter set", dex.name);
+                        None
+                    }
+                },
                 DexFamily::Balancer => {
                     Some(AnyDiscovery::Balancer(BalancerDiscovery::new(factory)))
                 }
