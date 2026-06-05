@@ -169,6 +169,15 @@ pub const ZKSYNC_PANCAKESWAP_V3_SUBGRAPH_ID: &str  = "3dKr3tYxTuwiRLkU9vPj3MvZeU
 // SyncSwap — ZKsync's largest DEX ($23M+). Vault-based; enumerated from its global
 // PoolMaster (poolsLength/pools(i)). poolType 1=classic→UniswapV2, 2=stable→Solidly.
 pub const ZKSYNC_SYNCSWAP_MASTER: Address = address!("bb05918e9b4ba9fe2c8384d223f0844867909ffb");
+// iZiSwap (iZUMi) on ZKsync — a Discretized-Liquidity (point-based CL) AMM, #2 by
+// volume on the chain. Discovered via the iZUMi ZKsync subgraph (free Studio
+// endpoint; izumi-fork schema pools{tokenX,tokenY,feeTier}); exact amount-out via
+// the Quoter (no-limit variant). Factory 0x575Bfc57…6957 (unused — subgraph lists pools).
+pub const ZKSYNC_IZISWAP_QUOTER: Address = address!("30c089574551516e5f1169c32c6d429c92bf3cd7");
+pub const ZKSYNC_IZUMI_SUBGRAPH: &str = "https://api.studio.thegraph.com/query/24334/izumi-zksync-subgraph/version/latest";
+// Maverick V2 on ZKsync — bin AMM. Factory enumeration + MaverickV2Quoter.calculateSwap.
+pub const ZKSYNC_MAVERICK_V2_FACTORY: Address = address!("7a6902af768a06bdfab4f076552036bf68d1dc56");
+pub const ZKSYNC_MAVERICK_V2_QUOTER: Address  = address!("3e1c4b57c9d9624f2841f07c6328d3c25ca30c79");
 
 pub const ZKSYNC_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Zksync,
@@ -191,9 +200,11 @@ pub const ZKSYNC_CONFIG: ChainConfig = ChainConfig {
         // decentralized-network subgraph; ZKSYNC_PANCAKE_V3_SUBGRAPH overrides the URL.
         DexEntry::with_env("pancakeswap_v3", DexFamily::UniswapV3, ZKSYNC_PANCAKESWAP_V3_SUBGRAPH_ID, Some(ZKSYNC_PANCAKESWAP_V3_QUOTER_V2), "ZKSYNC_PANCAKE_V3_SUBGRAPH"),
         DexEntry::syncswap("syncswap", ZKSYNC_SYNCSWAP_MASTER),
-        // iZiSwap (iZUMi DL-AMM) + Maverick V2 (bin AMM) — custom CL pool types,
-        // discovered via subgraph / on-chain factory, quoted via their own eth_call
-        // Quoters. Registered in main.rs (env-gated) since they're not DexFamily forks.
+        // iZiSwap (iZUMi DL-AMM, #2 by volume) — subgraph + eth_call Quoter. Custom
+        // CL pool type (AnyPool::IziSwap); V3-style virtual reserves for cycle-finding.
+        DexEntry::izumi("iziswap", ZKSYNC_IZUMI_SUBGRAPH, ZKSYNC_IZISWAP_QUOTER, "ZKSYNC_IZUMI_SUBGRAPH"),
+        // Maverick V2 (bin AMM) — on-chain factory enumeration + calculateSwap Quoter.
+        DexEntry::maverick("maverick_v2", ZKSYNC_MAVERICK_V2_FACTORY, ZKSYNC_MAVERICK_V2_QUOTER),
     ],
 };
 

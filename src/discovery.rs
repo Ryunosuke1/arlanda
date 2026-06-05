@@ -20,6 +20,7 @@ pub mod onchain_v2;
 pub mod onchain_v3;
 pub mod onchain_solidly;
 pub mod syncswap;
+pub mod izumi;
 pub mod klayswap;
 pub mod balancer;
 pub mod messari_v3;
@@ -71,6 +72,8 @@ pub enum AnyDiscovery {
     /// SyncSwap (ZKsync's largest DEX) — PoolMaster enumeration; classic pools
     /// emit as UniswapV2 (xy=k), stable pools as VelodromeV2Stable (Solidly).
     SyncSwap(syncswap::SyncSwapDiscovery),
+    /// iZiSwap (iZUMi DL-AMM, ZKsync) — subgraph discovery; emits Izumi legs.
+    Izumi(izumi::IzumiDiscovery),
     /// Balancer V2 weighted-pool discovery via the Balancer GraphQL API.
     Balancer(balancer::BalancerDiscovery),
     /// Uniswap-V3-fork discovery via a Messari-schema subgraph (e.g. SushiSwap V3).
@@ -113,6 +116,7 @@ impl AnyDiscovery {
             Self::KlaySwap(d) => d.discover(provider, chain).await,
             Self::SolidlySwapFactory(d) => d.discover(provider, chain).await,
             Self::SyncSwap(d) => d.discover(provider, chain).await,
+            Self::Izumi(d) => d.discover(provider, chain).await,
             Self::Balancer(d) => d.discover(provider, chain).await,
             Self::MessariV3(d) => d.discover(provider, chain).await,
             Self::CurveFactory(d) => d.discover(provider, chain).await,
