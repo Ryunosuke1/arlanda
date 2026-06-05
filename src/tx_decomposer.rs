@@ -44,9 +44,32 @@ pub fn analytic_optimal_input(
 ) -> Option<(U256, f64)> {
     // Composite Möbius coefficients for out(x) = A·x / (B·x + C); identity start.
     let (mut a, mut b, mut c) = (1.0f64, 0.0f64, 1.0f64);
-    for leg in cycle {
+    // Hard input cap from any Liquidation leg (`max_debt_to_cover`). Exact when the
+    // liquidation leg is the cycle's first leg (its input == x); otherwise a
+    // conservative bound. Tracked as the min across liquidation legs.
+    let mut cap_on_x: Option<f64> = None;
+    for (i, leg) in cycle.iter().enumerate() {
         let pool = pools.iter().find(|p| p.metadata().id == leg.pool_id)?;
-        // Only constant-product / concentrated-liquidity legs are Möbius.
+        // Liquidation leg: a LINEAR fixed-rate leg `out = rate·x` (no slippage) up to
+        // `max_debt_to_cover`. Möbius (p,q,r)=(rate,0,1) ⇒ A'=rate·A, B'=B, C'=C.
+        if let AnyPool::Liquidation(lp) = pool {
+            let rate = u256_to_f64(lp.rate_e18) / 1e18;
+            if !(rate.is_finite() && rate > 0.0) {
+                return None;
+            }
+            a *= rate; // q=0, r=1 leave B,C unchanged
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                return None;
+            }
+            if i == 0 {
+                let cap = u256_to_f64(lp.max_debt_to_cover);
+                if cap > 0.0 {
+                    cap_on_x = Some(cap_on_x.map_or(cap, |x| x.min(cap)));
+                }
+            }
+            continue;
+        }
+        // Only constant-product / concentrated-liquidity legs are Möbius beyond this.
         let meta = pool.metadata();
         if !matches!(meta.dex_type, DexType::UniswapV2 | DexType::UniswapV3 | DexType::UniswapV4) {
             return None;
@@ -75,22 +98,34 @@ pub fn analytic_optimal_input(
             return None;
         }
     }
-    // Profitable at the margin requires A > C (out'(0) = A/C > 1); B>0 for a
-    // finite optimum.
-    if !(a > c && b > 0.0 && c > 0.0) {
+    // Profitable at the margin requires A > C (out'(0) = A/C > 1) and C > 0.
+    if !(a > c && c > 0.0) {
         return None;
     }
-    let x_star = (( a * c ).sqrt() - c) / b;
-    if !(x_star.is_finite() && x_star > 0.0) {
+    // B>0 ⇒ a finite interior optimum (then clamp to the liquidation cap). B==0 ⇒
+    // profit is linear in x (all fixed-rate legs), so it's bounded only by the cap;
+    // without a cap it's unbounded → reject.
+    let x_star = if b > 0.0 {
+        let xs = ((a * c).sqrt() - c) / b;
+        if !(xs.is_finite() && xs > 0.0) {
+            return None;
+        }
+        match cap_on_x {
+            Some(cap) => xs.min(cap),
+            None => xs,
+        }
+    } else {
+        match cap_on_x {
+            Some(cap) if cap > 0.0 => cap,
+            _ => return None,
+        }
+    };
+    if !(x_star.is_finite() && x_star > 0.0) || x_star >= 1.79e308 {
         return None;
     }
     let out_star = a * x_star / (b * x_star + c);
     let profit = out_star - x_star;
     if !(profit.is_finite() && profit > 0.0) {
-        return None;
-    }
-    // f64 → U256 (wei). Clamp tiny/huge to a sane range.
-    if x_star >= 1.79e308 {
         return None;
     }
     let x_wei = U256::from(x_star.max(1.0) as u128);

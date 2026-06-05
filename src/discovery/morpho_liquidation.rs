@@ -233,7 +233,7 @@ impl MorphoLiquidationDiscovery {
                 items {{
                   healthFactor
                   market {{
-                    marketId
+                    marketId: id
                     lltv
                     oracleAddress
                     loanAsset {{ address decimals }}
