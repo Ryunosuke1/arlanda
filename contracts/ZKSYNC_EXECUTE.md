@@ -61,18 +61,33 @@ run(flashAsset, flashAmount, hops, minProfit)
 `amountOut` per hop is recomputed in-contract from live reserves, so the trade prices
 itself off the true block state. Profit accrues in the contract; `withdraw(token, amt)`.
 
-## Verification (`forge test test/ZksyncFlashArb.t.sol`)
-- **6/6 pass.** Logic (revm, mock pools enforcing the real 0.3% UniV2 K-invariant —
-  so a wrong `amountOut` reverts): profitable cycle captures **+4.00 WETH** and repays
-  the lender + premium; an unprofitable cycle **reverts fail-closed** (no funds
-  stranded); `minProfit` floor, `onlyOwner`, and pool-only `executeOperation` all hold.
-- **Fork (real Aave V3 on an Ethereum fork, `ETH_RPC_URL` set):** borrows real WETH
-  from the ACTUAL Aave V3 Pool, runs the cycle, repays flash + premium, captures
-  **+2.08 real WETH** — proving the live Aave `flashLoanSimple`/`executeOperation`/
-  approve-repay integration. (Ethereum fork because revm can't run ZKsync's zkEVM;
-  the contract is chain-agnostic Solidity, so logic + Aave integration carry over. A
-  true zkEVM fork needs foundry-zksync — `foundryup-zksync` + `forge test --zksync
-  --fork-url <era>`.)
+## Verification — all green
+
+EVM (`forge test test/ZksyncFlashArb.t.sol`, revm):
+- **5 logic tests** — mock pools enforce the real 0.3% UniV2 K-invariant, so a wrong
+  `amountOut` reverts: profitable cycle captures **+4.00 WETH** and repays lender +
+  premium; an unprofitable cycle **reverts fail-closed** (no funds stranded); `minProfit`
+  floor, `onlyOwner`, and pool-only `executeOperation` all hold.
+- **Real-Aave Ethereum fork** (`ETH_RPC_URL`): borrows real WETH from the ACTUAL Aave V3
+  Pool, runs the cycle, repays flash + premium, captures **+2.08 real WETH**.
+
+zkEVM (foundry-zksync — zksolc + the actual EraVM, gas ≈ 1e9 confirms the zkEVM VM):
+- **5 logic tests pass on EraVM** (+4.00 WETH) — proves the contract compiles with zksolc
+  and runs correctly on ZKsync's real VM.
+- **ZKsync mainnet fork + real ZKsync Aave V3** (`ZKSYNC_RPC_URL=https://mainnet.era.zksync.io`,
+  `ZksyncFlashArbZkForkTest`): forks ZKsync Era, borrows real WETH from the REAL ZKsync
+  Aave V3 Pool `0x78e3…43c`, runs the cycle on EraVM, captures **+2.08 real WETH**. The
+  gold-standard proof — real chain state, real VM, real Aave deployment.
+
+Reproduce the zkEVM runs (the full project's V4/router contracts don't compile under
+zksolc, so isolate this contract + test into a minimal foundry project):
+```bash
+FS="$PWD/lib/forge-std/src"
+mkdir -p zk/src zk/test && cp src/ZksyncFlashArb.sol zk/src/ && cp test/ZksyncFlashArb.t.sol zk/test/
+printf '[profile.default]\nsrc="src"\ntest="test"\nsolc_version="0.8.26"\nremappings=["forge-std/=%s/"]\n' "$FS" > zk/foundry.toml
+cd zk && forge test --zksync --match-contract ZksyncFlashArbTest          # EraVM logic
+ZKSYNC_RPC_URL=https://mainnet.era.zksync.io forge test --zksync --match-contract ZksyncFlashArbZkForkTest  # real ZKsync fork
+```
 
 ## Status / follow-ups
 - Detection: **done** (engine, `CHAIN=zksync`).

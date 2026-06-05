@@ -10,3 +10,5 @@ debug_*.json
 #Ignore vscode AI rules
 .github/instructions/codacy.instructions.md
 .gstack/
+contracts/zk/
+contracts/.zktest/
