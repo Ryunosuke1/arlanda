@@ -147,6 +147,34 @@ pub const BASE_CONFIG: ChainConfig = ChainConfig {
     ],
 };
 
+// --- ZKsync Era (chain 324) ---
+// UniV2-fork factories (verified on-chain: factory() reverse-lookup from live
+// WETH/USDC.e pools; each answers allPairsLength()/allPairs() + getReserves()).
+// Multicall3 is at the canonical address on ZKsync, so on-chain enumeration works.
+// SyncSwap (largest TVL) uses a non-standard vault interface — wired separately.
+pub const ZKSYNC_KOI_FACTORY: Address     = address!("40be1cba6c5b47cdf9da7f963b6f761f4c60627d");
+pub const ZKSYNC_SPACEFI_FACTORY: Address = address!("0700fb51560cfc8f896b2c812499d17c5b0bf6a7");
+pub const ZKSYNC_GEMSWAP_FACTORY: Address = address!("065c8703132f2a38be3d2dbf7be6be455930560c");
+
+pub const ZKSYNC_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Zksync,
+    weth: address!("5aea5775959fbc2557cc8789bc1bf90a239d9a91"),
+    // USDC.e (bridged) — the unit every listed pool quotes in. Native USDC exists
+    // too but the deep liquidity / the cross-DEX dislocations are on USDC.e.
+    usdc: address!("3355df6d4c9c3035724fd0e3914de96a5a83aaf4"),
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &[
+        "https://mainnet.era.zksync.io",
+        "https://zksync.drpc.org",
+    ],
+    dexes: &[
+        DexEntry::onchain_v2("koi", ZKSYNC_KOI_FACTORY),
+        DexEntry::onchain_v2("spacefi", ZKSYNC_SPACEFI_FACTORY),
+        DexEntry::onchain_v2("gemswap", ZKSYNC_GEMSWAP_FACTORY),
+    ],
+};
+
 // --- Monad (mainnet, chain id 143, ~400ms blocks, no global public mempool) ---
 // Verified addresses: Uniswap V3 (official) + OctoSwap V2/V3 (native). Discovery
 // is on-chain (factory enumeration) since no decentralized subgraph IDs are
@@ -409,6 +437,7 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Polygon => &POLYGON_CONFIG,
         Chain::Monad => &MONAD_CONFIG,
         Chain::Unichain => &UNICHAIN_CONFIG,
+        Chain::Zksync => &ZKSYNC_CONFIG,
         Chain::Sepolia => &SEPOLIA_CONFIG,
         Chain::Kaia => &KAIA_CONFIG,
         Chain::KaiaKairos => &KAIA_KAIROS_CONFIG,
