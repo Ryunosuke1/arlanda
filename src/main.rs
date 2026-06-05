@@ -2050,14 +2050,49 @@ async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync + 'static>(
     };
     println!("WS subscription spawned; topology now push-updated. Solving on live topology...");
 
+    // Per-tick mode:
+    //  - default: ANALYTIC fast-tick (~40 ms) — loop-solver + closed-form analytic
+    //    on the live (push-updated) topology, NO on-chain validation. On ZKsync the
+    //    Quoter validation is ~110 s/tick of serial eth_calls; the analytic is the
+    //    detection signal (MEMPOOL_BACKRUN pattern). Monitor-only.
+    //  - WS_FULL_VALIDATE=1: old behavior (full validated route per tick).
+    //  - WS_CONFIRM_USD=<n>: in fast mode, run ONE full validation to confirm a tick
+    //    whose analytic best clears $n (so you pay the ~110 s only on a real hit).
+    let full_validate = std::env::var("WS_FULL_VALIDATE").map(|v| v == "1" || v == "true").unwrap_or(false);
+    let confirm_usd: f64 = std::env::var("WS_CONFIRM_USD").ok().and_then(|s| s.parse().ok()).unwrap_or(f64::INFINITY);
+    println!(
+        "tick mode: {} (WS_FULL_VALIDATE={}, WS_CONFIRM_USD={})",
+        if full_validate { "FULL-VALIDATE" } else { "ANALYTIC fast-tick" },
+        full_validate, if confirm_usd.is_finite() { format!("${:.0}", confirm_usd) } else { "off".into() }
+    );
+
     for i in 1..=ticks {
         let started = std::time::Instant::now();
-        match engine.find_best_route_async(chain, profit_token).await {
-            Ok(report) => println!(
-                "Tick {}: solved in {:?} (no refresh — WS-driven), cycles={}, est_profit={}",
-                i, started.elapsed(), report.instructions.len(), report.estimated_net_profit
-            ),
-            Err(e) => println!("Tick {}: {} (in {:?})", i, e, started.elapsed()),
+        if full_validate {
+            match engine.find_best_route_async(chain, profit_token).await {
+                Ok(report) => println!(
+                    "Tick {}: validated in {:?} (no refresh — WS-driven), cycles={}, est_profit={}",
+                    i, started.elapsed(), report.instructions.len(), report.estimated_net_profit
+                ),
+                Err(e) => println!("Tick {}: {} (in {:?})", i, e, started.elapsed()),
+            }
+        } else {
+            let t = engine.analytic_tick(chain, profit_token).await;
+            let usd = t.best_profit_wei / 1e18 * 3000.0;
+            println!(
+                "Tick {}: ANALYTIC best=${:.2} ({:.0} wei, {}-leg) | {} cycles, {} profitable | {:?}",
+                i, usd, t.best_profit_wei, t.best_cycle_len, t.n_cycles, t.n_profitable, started.elapsed()
+            );
+            if usd >= confirm_usd {
+                let c0 = std::time::Instant::now();
+                match engine.find_best_route_async(chain, profit_token).await {
+                    Ok(r) => println!(
+                        "   ↳ CONFIRM (${:.0}+ hit): validated cycles={}, est_profit={} in {:?}",
+                        confirm_usd, r.instructions.len(), r.estimated_net_profit, c0.elapsed()
+                    ),
+                    Err(e) => println!("   ↳ CONFIRM: {} (in {:?})", e, c0.elapsed()),
+                }
+            }
         }
         tokio::time::sleep(Duration::from_secs(tick_secs)).await;
     }

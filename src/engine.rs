@@ -152,6 +152,25 @@ pub struct RouteReport {
     pub pools: Vec<AnyPool>,
 }
 
+/// Result of an analytic-only WS tick (`Engine::analytic_tick`): the best
+/// CLOSED-FORM profit across candidate cycles, with NO on-chain validation.
+/// The detection signal for a fast (~40 ms) transient loop; confirm a hit with
+/// a full `find_best_route_async`.
+#[derive(Debug, Clone)]
+pub struct AnalyticTick {
+    /// Best analytic optimal-size profit across candidates, in profit_token wei
+    /// (as f64 — same units as the `best ANALYTIC … wei` log).
+    pub best_profit_wei: f64,
+    /// The closed-form optimal input `x*` for that best cycle.
+    pub best_input: U256,
+    /// Number of legs in the best cycle (0 if none profitable).
+    pub best_cycle_len: usize,
+    /// Total candidate cycles the loop-solver produced this tick.
+    pub n_cycles: usize,
+    /// How many candidates have a positive analytic profit.
+    pub n_profitable: usize,
+}
+
 /// Apply a single Sync/Swap log to the matching pool in `pools`. Returns the
 /// updated pool's `metadata().id` (the key used by the warm-cache eviction set),
 /// or `None` if no pool matched. Shared by the polling (`refresh_via_logs`) and
@@ -397,6 +416,59 @@ impl<P: Provider + Clone + 'static> Engine<P> {
 
         // Pools are already refreshed → RefreshMode::Skip.
         self.route_from_topology(topology, profit_token, RefreshMode::Skip, chain, changed.as_deref()).await
+    }
+
+    /// Analytic-only tick: read the live (WS push-updated) topology, run the
+    /// loop-solver, and return the best CLOSED-FORM analytic profit across
+    /// candidate cycles — skipping the on-chain Quoter validation entirely.
+    ///
+    /// On ZKsync (no revm), per-tick validation is ~1600 serial Quoter eth_calls
+    /// (~110 s); the loop-solver + analytic is ~40 ms. This is the MEMPOOL_BACKRUN
+    /// pattern: the off-chain analytic on the live snapshot IS the detection
+    /// signal. Monitor-only — computes nothing on-chain, submits nothing.
+    pub async fn analytic_tick(&self, chain: Chain, profit_token: Address) -> AnalyticTick {
+        // Ensure the topology exists (first call discovers; WS keeps it fresh after).
+        {
+            let state = self.incremental.lock().await;
+            if state.topology.is_none() {
+                drop(state);
+                let topo = self.discover_topology(chain, profit_token).await;
+                self.incremental.lock().await.topology = Some(topo);
+            }
+        }
+        let mut pools = {
+            let state = self.incremental.lock().await;
+            state.topology.clone().unwrap_or_default()
+        };
+
+        // Same CL liquidity floor as route_from_topology (drops dust CL pools whose
+        // degenerate virtual reserves would invent phantom analytic edges).
+        let min_v3: u128 = std::env::var("MIN_V3_LIQUIDITY").ok()
+            .and_then(|s| s.parse().ok()).unwrap_or(1_000_000_000_000u128);
+        let min_v4: u128 = std::env::var("MIN_V4_LIQUIDITY").ok()
+            .and_then(|s| s.parse().ok()).unwrap_or(min_v3);
+        pools.retain(|p| passes_cl_liquidity_floor(p, min_v3, min_v4));
+
+        let sol = crate::loop_solver::LoopSolver::new(
+            &pools, profit_token, crate::loop_solver::LoopSolverConfig::from_env(),
+        ).solve();
+
+        let pools_ref = &pools;
+        let mut best_profit_wei = 0.0f64;
+        let mut best_input = U256::ZERO;
+        let mut best_cycle_len = 0usize;
+        let mut n_profitable = 0usize;
+        for c in &sol.cycles {
+            if let Some((x, p)) = tx_decomposer::analytic_optimal_input(c, pools_ref) {
+                if p > 0.0 { n_profitable += 1; }
+                if p > best_profit_wei {
+                    best_profit_wei = p;
+                    best_input = x;
+                    best_cycle_len = c.len();
+                }
+            }
+        }
+        AnalyticTick { best_profit_wei, best_input, best_cycle_len, n_cycles: sol.cycles.len(), n_profitable }
     }
 
     /// Discovery + dedup + BFS reachability filter. Returns the unrefreshed
