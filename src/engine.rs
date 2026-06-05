@@ -111,15 +111,21 @@ pub enum Chain {
 
 /// In-range concentrated-liquidity floor predicate for the topology graph.
 ///
-/// V3 and V4 both expose the same uint128 active `liquidity` (L); a pool below
-/// the floor has dust in-range liquidity and reverts `NotEnoughLiquidity` at
+/// V3, V4 and iZiSwap all expose the same uint128 active `liquidity` (L); a pool
+/// below the floor has dust in-range liquidity and reverts `NotEnoughLiquidity` at
 /// quote time, so admitting it only wastes validation RPC and pollutes the
-/// negative-cycle candidate set. Non-CL pools (V2, Curve, Balancer, …) carry no
-/// comparable L and always pass — their own discovery TVL gate handles them.
+/// negative-cycle candidate set. Critically, a dust CL pool's virtual-reserve
+/// (`reserves()` from sqrtPrice·L) can be so degenerate that the analytic Möbius
+/// invents a giant phantom edge — observed a ~$38.7k phantom from an unfiltered
+/// iZiSwap pool that the on-chain Quoter rejected but that crowded real cycles out
+/// of the candidate budget (validated 8→5). iZiSwap reuses the V3 floor.
+/// Non-CL pools (V2, Curve, Balancer, Maverick, …) carry no comparable L and
+/// always pass — their own discovery TVL gate handles them.
 fn passes_cl_liquidity_floor(pool: &AnyPool, min_v3: u128, min_v4: u128) -> bool {
     match pool {
         AnyPool::UniswapV3(v3) => v3.liquidity >= min_v3,
         AnyPool::UniswapV4(v4) => v4.liquidity >= min_v4,
+        AnyPool::IziSwap(p) => p.liquidity >= min_v3,
         _ => true,
     }
 }
