@@ -84,6 +84,7 @@ impl PoolDiscovery for SkyDiscovery {
                 SDOLA_ADDRESS, DOLA_ADDRESS, STUSD_ADDRESS, USDA_ADDRESS,
                 WUSDM_ADDRESS, USDM_ADDRESS, WOUSD_ADDRESS, OUSD_ADDRESS,
                 STEAKUSDC_ADDRESS, WSTETH_ADDRESS, STETH_ADDRESS, WEETH_ADDRESS, EETH_ADDRESS,
+                RETH_ADDRESS, CBETH_ADDRESS, SUSDE_ADDRESS, USDE_ADDRESS, WETH_ADDRESS,
             };
             let ray = U256::from(RAY);
             // (vault, underlying, vault_dec, underlying_dec) — all 18/18 unless noted.
@@ -113,6 +114,20 @@ impl PoolDiscovery for SkyDiscovery {
                 SkyPool::susds_usds_pair(chain, WEETH_ADDRESS, EETH_ADDRESS, 18, 18, ray)
                     .with_rate_kind(crate::pools::sky::RateKind::NoArg([0x67, 0x9a, 0xef, 0xce])),
             ));
+            // More LSTs vs WETH (rate view exact; redeem NOT atomic → detection-side):
+            //   rETH:  getExchangeRate() (sel 0xe6aa216c) — ETH per rETH, 0-arg.
+            //   cbETH: exchangeRate()    (sel 0x3ba0b9a9) — ETH per cbETH, 0-arg.
+            pools.push(AnyPool::Sky(
+                SkyPool::susds_usds_pair(chain, RETH_ADDRESS, WETH_ADDRESS, 18, 18, ray)
+                    .with_rate_kind(crate::pools::sky::RateKind::NoArg([0xe6, 0xaa, 0x21, 0x6c])),
+            ));
+            pools.push(AnyPool::Sky(
+                SkyPool::susds_usds_pair(chain, CBETH_ADDRESS, WETH_ADDRESS, 18, 18, ray)
+                    .with_rate_kind(crate::pools::sky::RateKind::NoArg([0x3b, 0xa0, 0xb9, 0xa9])),
+            ));
+            // sUSDe ↔ USDe — ERC-4626 (convertToAssets); deposit is atomic, redeem has
+            // an Ethena cooldown (detection-side for the redeem direction).
+            pools.push(AnyPool::Sky(SkyPool::susds_usds_pair(chain, SUSDE_ADDRESS, USDE_ADDRESS, 18, 18, ray)));
         }
 
         Ok(pools)

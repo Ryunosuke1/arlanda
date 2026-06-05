@@ -667,6 +667,13 @@ pub const WSTETH_ADDRESS: Address = address!("7f39C581F595B53c5cb19bD0b3f8dA6c93
 pub const STETH_ADDRESS:  Address = address!("ae7ab96520DE3A18E5e111B5EaAb095312D7fE84");
 pub const WEETH_ADDRESS:  Address = address!("Cd5fE23C85820F7B72D0926FC9b05b43E359b7ee");
 pub const EETH_ADDRESS:   Address = address!("35fA164735182d8395aB8f76Dd25Ce1bA6b6f9E0");
+// Additional LSTs (rate view exact; on-chain redeem is NOT atomic — RocketPool
+// deposit-pool capacity / Coinbase / Ethena cooldown — so these widen DETECTION;
+// the flash-executable wrappers are wstETH/weETH + the instant-redeem 4626 vaults).
+pub const RETH_ADDRESS:   Address = address!("ae78736Cd615f374D3085123A210448E74Fc6393"); // getExchangeRate() 0xe6aa216c
+pub const CBETH_ADDRESS:  Address = address!("Be9895146f7AF43049ca1c1AE358B0541Ea49704"); // exchangeRate() 0x3ba0b9a9
+pub const SUSDE_ADDRESS:  Address = address!("9D39A5DE30e57443BfF2A8307A4256c8797A3497"); // ERC-4626 convertToAssets
+pub const USDE_ADDRESS:   Address = address!("4c9EDD5852cd905f086C759E8383e09bff1E68B3");
 // ERC-4626 savings vaults:
 pub const SFRXETH_ADDRESS: Address = address!("ac3E018457B222d93114458476f3E3416Abbe38F");
 pub const FRXETH_ADDRESS:  Address = address!("5E8422345238F34275888049021821E8E08CAa1f");
