@@ -17,6 +17,7 @@ pub mod velodrome_v2_stable;
 pub mod velodrome_slipstream;
 pub mod klayswap;
 pub mod balancer;
+pub mod liquidation;
 
 pub use curve::CurvePool;
 pub use identity::IdentityPool;
@@ -32,3 +33,4 @@ pub use velodrome_v2_stable::VelodromeV2StablePool;
 pub use velodrome_slipstream::VelodromeSlipstreamPool;
 pub use klayswap::KlaySwapPool;
 pub use balancer::BalancerPool;
+pub use liquidation::LiquidationPool;
