@@ -2420,9 +2420,12 @@ async fn main() {
         use arlanda::discovery::morpho_liquidation::MorphoLiquidationDiscovery;
         use arlanda::discovery::comet_liquidation::CometLiquidationDiscovery;
         use arlanda::discovery::aave_liquidation::AaveLiquidationDiscovery;
+        use arlanda::discovery::venus_liquidation::VenusLiquidationDiscovery;
         use arlanda::pools::LiquidationProtocol;
         engine.add_discovery(AnyDiscovery::MorphoLiquidation(MorphoLiquidationDiscovery::new()));
         engine.add_discovery(AnyDiscovery::CometLiquidation(CometLiquidationDiscovery::for_chain(chain)));
+        // Venus — Compound-V2 fork; for_chain wires zkSync isolated pools (under-served).
+        engine.add_discovery(AnyDiscovery::VenusLiquidation(VenusLiquidationDiscovery::for_chain(chain)));
         if let Ok(sub) = std::env::var("AAVE_LIQ_SUBGRAPH") {
             if chain == Chain::Ethereum {
                 if let (Ok(pool), Ok(ap)) = (

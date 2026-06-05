@@ -26,6 +26,7 @@ pub mod curve_factory;
 pub mod aave_liquidation;
 pub mod morpho_liquidation;
 pub mod comet_liquidation;
+pub mod venus_liquidation;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveryConfig {
@@ -82,6 +83,8 @@ pub enum AnyDiscovery {
     MorphoLiquidation(morpho_liquidation::MorphoLiquidationDiscovery),
     /// Compound V3 (Comet) liquidations (buyCollateral storefront).
     CometLiquidation(comet_liquidation::CometLiquidationDiscovery),
+    /// Venus (Compound-V2 fork) liquidations — BNB Core + zkSync isolated pools.
+    VenusLiquidation(venus_liquidation::VenusLiquidationDiscovery),
 }
 
 impl AnyDiscovery {
@@ -113,6 +116,7 @@ impl AnyDiscovery {
             Self::AaveLiquidation(d) => d.discover(provider, chain).await,
             Self::MorphoLiquidation(d) => d.discover(provider, chain).await,
             Self::CometLiquidation(d) => d.discover(provider, chain).await,
+            Self::VenusLiquidation(d) => d.discover(provider, chain).await,
         }?;
 
         if let Some(allowed) = &config.allowed_tokens {
