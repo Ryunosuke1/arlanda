@@ -323,14 +323,28 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                     // `factory` carries the SyncSwap PoolMaster address.
                     Some(AnyDiscovery::SyncSwap(SyncSwapDiscovery::new(factory)))
                 }
-                DexFamily::Maverick => match dex.quoter {
-                    // `factory` = MaverickV2Factory; `quoter` = MaverickV2Quoter.
-                    Some(q) => Some(AnyDiscovery::Maverick(MaverickDiscovery::new(factory, q))),
-                    None => {
-                        tracing::warn!("registry: {} (Maverick) skipped — no quoter set", dex.name);
-                        None
+                DexFamily::Maverick => {
+                    // Maverick is opt-in (MAVERICK=1). Its cycle-finding price is a CP
+                    // approximation over TOTAL pool balances, but a bin AMM's total
+                    // balance ≠ its active-price liquidity, so the implied price can be
+                    // far off → phantom candidate cycles that waste ranking slots (the
+                    // on-chain calculateSwap Quoter still gates execution, so no false
+                    // trades — but phantoms can crowd real cycles out of the candidate
+                    // budget). Default-off until priced from active state; iZiSwap and
+                    // Pancake V3 (accurate sqrtPrice) stay default-on.
+                    let on = std::env::var("MAVERICK").map(|v| v == "1" || v == "true").unwrap_or(false);
+                    match (on, dex.quoter) {
+                        (false, _) => {
+                            tracing::info!("registry: {} (Maverick) gated off — set MAVERICK=1 to enable (rough bin-AMM price heuristic)", dex.name);
+                            None
+                        }
+                        (true, Some(q)) => Some(AnyDiscovery::Maverick(MaverickDiscovery::new(factory, q))),
+                        (true, None) => {
+                            tracing::warn!("registry: {} (Maverick) skipped — no quoter set", dex.name);
+                            None
+                        }
                     }
-                },
+                }
                 DexFamily::Balancer => {
                     Some(AnyDiscovery::Balancer(BalancerDiscovery::new(factory)))
                 }
