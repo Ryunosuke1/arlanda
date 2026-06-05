@@ -61,6 +61,9 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
                 AnyPool::VelodromeSlipstream(p) => velo_slip.push(p),
                 AnyPool::KlaySwap(p) => klayswap.push(p),
                 AnyPool::Balancer(p) => balancer.push(p),
+                // Liquidation legs carry rate/cap supplied by their discovery (from
+                // the latest oracle + position read) — nothing to batch-refresh here.
+                AnyPool::Liquidation(_) => {}
             }
         }
 
