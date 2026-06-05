@@ -201,3 +201,44 @@ contract ZksyncFlashArbForkTest is Test {
         emit log_named_decimal_uint("fork profit (real WETH) via real Aave flash", profit, 18);
     }
 }
+
+/// ZKsync-fork test — runs ONLY under foundry-zksync (`forge test --zksync`), which
+/// executes the actual EraVM. Forks ZKsync Era, borrows real WETH from the REAL ZKsync
+/// Aave V3 Pool, and runs the cycle through controlled pools holding real ZKsync WETH.
+/// Verifies the contract on the genuine ZKsync VM + chain state + Aave deployment.
+/// Set ZKSYNC_RPC_URL.
+contract ZksyncFlashArbZkForkTest is Test {
+    address constant AAVE = 0x78e30497a3c7527d953c6B1E3541b021A98Ac43c; // Aave V3 Pool (ZKsync Era)
+    address constant WETH = 0x5AEa5775959fBC2557Cc8789bC1bf90A239D9a91; // WETH (ZKsync Era)
+
+    function test_zksync_fork_real_aave() public {
+        string memory rpc = vm.envOr("ZKSYNC_RPC_URL", string(""));
+        if (bytes(rpc).length == 0) {
+            emit log("ZKSYNC_RPC_URL not set -> skipping ZKsync fork test");
+            return;
+        }
+        vm.createSelectFork(rpc);
+
+        MockERC20 tkn = new MockERC20("TKN");
+        ZksyncFlashArb arb = new ZksyncFlashArb(AAVE);
+
+        MockV2Pair a = new MockV2Pair(WETH, address(tkn));
+        deal(WETH, address(a), 1000 ether);
+        tkn.mint(address(a), 1200 ether);
+        a.sync();
+        MockV2Pair b = new MockV2Pair(address(tkn), WETH);
+        tkn.mint(address(b), 1000 ether);
+        deal(WETH, address(b), 1200 ether);
+        b.sync();
+
+        ZksyncFlashArb.Hop[] memory hops = new ZksyncFlashArb.Hop[](2);
+        hops[0] = ZksyncFlashArb.Hop(address(a), WETH, address(tkn), 30);
+        hops[1] = ZksyncFlashArb.Hop(address(b), address(tkn), WETH, 30);
+
+        arb.run(WETH, 5 ether, hops, 0);
+
+        uint256 profit = MockERC20(WETH).balanceOf(address(arb));
+        assertGt(profit, 0, "profit captured via the REAL ZKsync Aave V3 flash on EraVM");
+        emit log_named_decimal_uint("zksync-fork profit (real WETH) via real Aave flash", profit, 18);
+    }
+}
