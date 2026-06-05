@@ -26,6 +26,7 @@ use crate::discovery::onchain_v3::UniswapV3FactoryDiscovery;
 use crate::discovery::klayswap::KlaySwapDiscovery;
 use crate::discovery::onchain_solidly::SolidlySwapFactoryDiscovery;
 use crate::discovery::syncswap::SyncSwapDiscovery;
+use crate::discovery::izumi::IzumiDiscovery;
 use crate::discovery::sky::SkyDiscovery;
 use crate::discovery::balancer::BalancerDiscovery;
 use crate::discovery::messari_v3::MessariV3Discovery;
@@ -62,6 +63,13 @@ pub enum DexFamily {
     /// Enumerated from its PoolMaster (`factory` carries the master address);
     /// classic pools become UniswapV2 (xy=k), stable pools VelodromeV2Stable.
     SyncSwap,
+    /// iZiSwap (iZUMi) — a Discretized-Liquidity AMM on ZKsync. Subgraph-discovered
+    /// (`subgraph_id` carries the full GraphQL URL); quoted via the iZiSwap Quoter
+    /// (`quoter`) at validation time, V3-style virtual reserves for cycle-finding.
+    Izumi,
+    /// Maverick V2 — a bin AMM on ZKsync. On-chain factory enumeration (`factory`);
+    /// quoted via MaverickV2Quoter (`quoter`), CP approximation for cycle-finding.
+    Maverick,
     /// Sky Protocol + Spark fixed-rate legs (PSM 1:1, ERC-4626 savings vaults).
     /// Synthetic — discovered from the chain config's token addresses, no
     /// subgraph or factory.
@@ -167,6 +175,25 @@ impl DexEntry {
         }
     }
 
+    /// iZiSwap (iZUMi) subgraph discovery on ZKsync. `subgraph_url` is the full
+    /// GraphQL endpoint (stored in `subgraph_id`); `quoter` is the iZiSwap Quoter;
+    /// `env` overrides the URL at runtime.
+    pub const fn izumi(name: &'static str, subgraph_url: &'static str, quoter: Address, env: &'static str) -> Self {
+        Self {
+            name, family: DexFamily::Izumi, subgraph_id: subgraph_url, quoter: Some(quoter),
+            router: None, env_override: Some(env), factory: None, from_block: 0,
+        }
+    }
+
+    /// Maverick V2 on-chain factory enumeration. `factory` is the MaverickV2Factory;
+    /// `quoter` is the MaverickV2Quoter used for exact eth_call quotes.
+    pub const fn maverick(name: &'static str, factory: Address, quoter: Address) -> Self {
+        Self {
+            name, family: DexFamily::Maverick, subgraph_id: "", quoter: Some(quoter),
+            router: None, env_override: None, factory: Some(factory), from_block: 0,
+        }
+    }
+
     /// Sky + Spark synthetic legs (PSM 1:1 + ERC-4626 savings vaults). Built from
     /// the chain config's token addresses; needs neither subgraph nor factory.
     pub const fn sky(name: &'static str) -> Self {
@@ -249,6 +276,23 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
         if dex.family == DexFamily::Sky {
             tracing::info!("registry: {} (Sky) synthetic discovery enabled", dex.name);
             out.push(AnyDiscovery::Sky(SkyDiscovery::new(chain)));
+            continue;
+        }
+        // iZiSwap: subgraph-discovered, but `subgraph_id` carries the FULL GraphQL
+        // URL (not a decentralized-gateway id), so handle it here rather than via
+        // `resolve_url`. Env override wins over the baked default URL.
+        if dex.family == DexFamily::Izumi {
+            let url = dex.env_override
+                .and_then(|v| std::env::var(v).ok())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| dex.subgraph_id.to_string());
+            match dex.quoter {
+                Some(q) => {
+                    tracing::info!("registry: {} (iZiSwap) subgraph discovery enabled", dex.name);
+                    out.push(AnyDiscovery::Izumi(IzumiDiscovery::new(&url, q)));
+                }
+                None => tracing::warn!("registry: {} (iZiSwap) skipped — no quoter set", dex.name),
+            }
             continue;
         }
         // On-chain factory enumeration takes precedence (no subgraph needed).
@@ -350,6 +394,11 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
             }
             DexFamily::Balancer => {
                 tracing::warn!("registry: {} (Balancer) needs a Vault address, not a subgraph — skipped", dex.name);
+                continue;
+            }
+            DexFamily::Izumi => unreachable!("Izumi handled before the factory/subgraph split"),
+            DexFamily::Maverick => {
+                tracing::warn!("registry: {} (Maverick) needs a factory, not a subgraph — skipped", dex.name);
                 continue;
             }
             DexFamily::Sky => unreachable!("Sky handled before the factory/subgraph split"),
