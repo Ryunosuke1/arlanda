@@ -70,8 +70,12 @@ pub fn analytic_optimal_input(
             continue;
         }
         // Only constant-product / concentrated-liquidity legs are Möbius beyond this.
+        // iZiSwap (DL-AMM) and Maverick (bin AMM) both expose a `reserves()` in the
+        // right form — iZiSwap as V3-style virtual reserves (sqrtPrice·liquidity),
+        // Maverick as CP reserves (pool balances) — so the same CP Möbius local
+        // linearization applies; the exact eth_call Quoter remains the profit gate.
         let meta = pool.metadata();
-        if !matches!(meta.dex_type, DexType::UniswapV2 | DexType::UniswapV3 | DexType::UniswapV4) {
+        if !matches!(meta.dex_type, DexType::UniswapV2 | DexType::UniswapV3 | DexType::UniswapV4 | DexType::IziSwap | DexType::Maverick) {
             return None;
         }
         let (r0, r1) = pool.reserves();
