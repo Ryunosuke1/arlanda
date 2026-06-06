@@ -87,9 +87,19 @@ impl PoolDiscovery for UniswapV2FactoryDiscovery {
         }
         tracing::info!("onchain_v2: factory {:?} reports {} pairs", self.factory, len);
 
+        // Cap enumeration for dust-heavy chains — e.g. Arc testnet's no-code token
+        // factories spawn 25k+ throwaway UnitFlow pairs. `ONCHAIN_V2_MAX_POOLS` keeps
+        // the NEWEST N pairs (highest indices = most recently created, likelier to be
+        // live); the post-refresh liquidity filter drops any remaining zero-reserve dust.
+        let cap: u64 = std::env::var("ONCHAIN_V2_MAX_POOLS").ok().and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
+        let start = self.start_index.max(len.saturating_sub(cap));
+        if start > self.start_index {
+            tracing::info!("onchain_v2: capping to newest {} of {} pairs (ONCHAIN_V2_MAX_POOLS={})", len - start, len, cap);
+        }
+
         // 1. allPairs(i) -> pair addresses (multicall batches).
-        let mut pairs: Vec<Address> = Vec::with_capacity(len as usize);
-        let mut i = self.start_index;
+        let mut pairs: Vec<Address> = Vec::with_capacity((len - start) as usize);
+        let mut i = start;
         while i < len {
             let end = (i + BATCH as u64).min(len);
             let mut mc = provider.multicall().dynamic();
