@@ -149,6 +149,24 @@ impl DexEntry {
         }
     }
 
+    /// On-chain V3-fork discovery whose QuoterV2 is UNVERIFIED — `env` names an
+    /// env var (e.g. `ARC_V3_QUOTER`) that supplies/overrides the quoter address
+    /// at runtime. `quoter` is an optional baked default (`None` = the V3 leg is
+    /// skipped until the env is set). Discovery (PoolCreated scan) runs regardless
+    /// of the quoter; only the exact-quote validation needs it.
+    pub const fn onchain_v3_env(
+        name: &'static str,
+        factory: Address,
+        quoter: Option<Address>,
+        from_block: u64,
+        env: &'static str,
+    ) -> Self {
+        Self {
+            name, family: DexFamily::UniswapV3, subgraph_id: "", quoter,
+            router: None, env_override: Some(env), factory: Some(factory), from_block,
+        }
+    }
+
     /// KLAYswap factory enumeration (custom AMM; on-chain `estimatePos` quotes).
     pub const fn klayswap(name: &'static str, factory: Address) -> Self {
         Self {
@@ -304,15 +322,27 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                     if let Some(r) = dex.router { d = d.with_router(r); }
                     Some(AnyDiscovery::UniswapV2Factory(d))
                 }
-                DexFamily::UniswapV3 => match dex.quoter {
-                    Some(q) => Some(AnyDiscovery::UniswapV3Factory(
-                        UniswapV3FactoryDiscovery::new(factory, q, dex.from_block),
-                    )),
-                    None => {
-                        tracing::warn!("registry: {} (onchain V3) skipped — no quoter set", dex.name);
-                        None
+                DexFamily::UniswapV3 => {
+                    // The QuoterV2 may be UNVERIFIED on some chains (e.g. Arc's
+                    // Synthra V3 fork); `env_override` names an env var that
+                    // supplies/overrides the quoter address at runtime (e.g.
+                    // ARC_V3_QUOTER). Env wins over the baked default.
+                    let quoter = dex.env_override
+                        .and_then(|v| std::env::var(v).ok())
+                        .filter(|s| !s.trim().is_empty())
+                        .and_then(|s| s.trim().parse::<Address>().ok())
+                        .or(dex.quoter);
+                    match quoter {
+                        Some(q) => Some(AnyDiscovery::UniswapV3Factory(
+                            UniswapV3FactoryDiscovery::new(factory, q, dex.from_block),
+                        )),
+                        None => {
+                            tracing::warn!("registry: {} (onchain V3) skipped — no quoter set (set {})",
+                                dex.name, dex.env_override.unwrap_or("a quoter env"));
+                            None
+                        }
                     }
-                },
+                }
                 DexFamily::KlaySwap => {
                     Some(AnyDiscovery::KlaySwap(KlaySwapDiscovery::new(factory)))
                 }

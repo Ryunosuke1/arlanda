@@ -107,6 +107,14 @@ pub enum Chain {
     Tempo,
     /// Tempo Moderato testnet (chain id 42431).
     TempoTestnet,
+    /// Circle Arc testnet (EVM L1; chain id 5042002). USDC is the native gas
+    /// token (ERC-20 iface, 6 decimals). Plain EVM (alloy/Multicall3/revm all
+    /// work) — wired like ZKsync's on-chain-factory venues but with no EraVM
+    /// caveat. Monitor-only (no execution path). `eth_getLogs` is capped at a
+    /// 10k-block range, so the V3 PoolCreated scan must page in ≤10k chunks
+    /// (the onchain_v3 discovery already does; set `V3_FROM_BLOCK` for a fast
+    /// partial scan on the ~45.7M-block head).
+    Arc,
 }
 
 /// In-range concentrated-liquidity floor predicate for the topology graph.
