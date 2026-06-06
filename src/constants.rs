@@ -231,6 +231,9 @@ pub const ZKSYNC_CONFIG: ChainConfig = ChainConfig {
 // in 10k chunks. The chain head is ~45.7M and the V3 factory deployed at block
 // 8_195_415, so a from-deploy scan is ~3.7k windows (slow but correct). For a fast
 // partial scan set `V3_FROM_BLOCK=<head-N>` (e.g. head-200000). V2 needs no scan.
+// arc_v2 is "AxphaAMMFactory" (verified on Blockscout) — a UniswapV2 fork, NOT
+// UnitFlow. arc_v3 is "SynthraV3Factory". UnitFlow is a wholly separate DEX
+// (its own V2.5/V3 forks) wired below; no double-wiring.
 pub const ARC_V2_FACTORY: Address      = address!("63830a168bba4bdfc7b83e17b462d1ae86f9ce0a");
 pub const ARC_V3_FACTORY: Address      = address!("0fb6eeda6e90e90797083861a75d15752a27f59c");
 /// SynthraV3Factory deploy block (verified via the factory's creation tx on the
@@ -241,6 +244,40 @@ pub const ARC_V3_FROM_BLOCK: u64       = 8_195_415;
 pub const ARC_USDC: Address            = address!("3600000000000000000000000000000000000000");
 /// Arc EURC (6 decimals) — the most-traded base in the live pools.
 pub const ARC_EURC: Address            = address!("89b50855aa3be2f677cd6303cec089b5f319d72a");
+
+// --- Curve on Arc testnet (verified LIVE + active: 2807 StableSwap + 320
+// CryptoSwap exchange logs / 10k blocks via on-chain probe) ---
+// Both factories enumerate via `pool_count()` + `pool_list(i)` (no event scan,
+// so no from_block needed). The exact get_dy gate runs on-chain per pool.
+//
+// StableSwap-NG factory (verified, Blockscout name "factory"): pools answer
+// `coins(i)`/`A()`/int128 `get_dy`; `get_coins(pool)` returns a dynamic
+// `address[]` — exactly the shape CurveStableNgFactoryDiscovery reads. The NG
+// pools (e.g. 0x269b…fcfe, 0x74d8…25d4, 0x86e5…2474) do NOT expose `factory()`;
+// this is the deployer that created them (pool_count() = 0xb70 ≈ 2928 pools).
+pub const ARC_CURVE_STABLE_NG_FACTORY: Address = address!("8271e06E5887FE5ba05234f5315c19f3Ec90E8aD");
+// CryptoSwap factory (verified: pool 0x05b2…84de's factory() returns it).
+// It is **Twocrypto-NG**, not Tricrypto: `get_coins(pool)` returns a fixed
+// `address[2]` (2 words, no array header) and `coins(2)` reverts → 2-coin pools.
+// pool_count() = 0x20f ≈ 527 pools; crypto get_dy is uint256-indexed.
+pub const ARC_CURVE_TWOCRYPTO_NG_FACTORY: Address = address!("e7fbd704b938cb8fe26313c3464d4b7b7348c88c");
+
+// --- UnitFlow Finance on Arc testnet (multi-AMM DEX, app.unitflow.finance) ---
+// Distinct from arc_v2 (Axpha) / arc_v3 (Synthra). Addresses from
+// docs.unitflow.finance/docs/dev/contracts, each verified on-chain.
+//
+// V2.5 factory "ArcFlowV25Factory" (verified): standard allPairsLength()/
+// allPairs(i) UniV2 enumeration (allPairsLength = 0x63d1 ≈ 25553 pairs).
+pub const ARC_UNITFLOW_V2_FACTORY: Address = address!("d67F63A4F26a497b364d1C82e6747Aec8B5743a5");
+// V3 factory "UnitFlowV3Factory" (verified): UniV3 fork — feeAmountTickSpacing
+// 500→10, 3000→60. Its Quoter (below) is VERIFIED — Quoter.factory() returns
+// this factory, so exact V3 quotes are enabled by default (unlike Synthra).
+pub const ARC_UNITFLOW_V3_FACTORY: Address = address!("Ab6A8AAb7d490007634ef59d424b5d89688a1971");
+// UnitFlow V3 Quoter (verified: factory() == ARC_UNITFLOW_V3_FACTORY).
+pub const ARC_UNITFLOW_V3_QUOTER: Address  = address!("121aeB6DEf00F6F67665008CaC1C19805886ed1a");
+// UnitFlowV3Factory deploy block (creation tx 0xbb78…b16e on Blockscout) — the
+// lower bound for the 10k-paged PoolCreated scan (head ~45.7M → ~1.2k windows).
+pub const ARC_UNITFLOW_V3_FROM_BLOCK: u64  = 34_039_102;
 
 pub const ARC_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Arc,
@@ -257,6 +294,17 @@ pub const ARC_CONFIG: ChainConfig = ChainConfig {
         // supply it via ARC_V3_QUOTER to enable exact V3 quotes. Discovery runs
         // without it; without a quoter the V3 leg is skipped at build_discoveries.
         DexEntry::onchain_v3_env("arc_v3", ARC_V3_FACTORY, None, ARC_V3_FROM_BLOCK, "ARC_V3_QUOTER"),
+        // Curve StableSwap-NG — factory enumeration (pool_count/pool_list, no scan).
+        // int128 get_dy gate; 2-coin pools only. EURC/USDC/arc-token stable pairs.
+        DexEntry::curve_onchain("arc_curve_stableswap_ng", ARC_CURVE_STABLE_NG_FACTORY),
+        // Curve Twocrypto-NG (CryptoSwap, 2-coin) — factory enumeration. uint256
+        // get_dy gate; emits the single [0,1] crypto pair per pool.
+        DexEntry::curve_twocrypto_onchain("arc_curve_twocrypto_ng", ARC_CURVE_TWOCRYPTO_NG_FACTORY),
+        // UnitFlow V2.5 fork — on-chain allPairs enumeration (no log scan).
+        DexEntry::onchain_v2("unitflow_v2", ARC_UNITFLOW_V2_FACTORY),
+        // UnitFlow V3 fork — PoolCreated scan (10k-chunk paged). Quoter VERIFIED
+        // (baked default), still overridable via UNITFLOW_V3_QUOTER.
+        DexEntry::onchain_v3_env("unitflow_v3", ARC_UNITFLOW_V3_FACTORY, Some(ARC_UNITFLOW_V3_QUOTER), ARC_UNITFLOW_V3_FROM_BLOCK, "UNITFLOW_V3_QUOTER"),
     ],
 };
 
