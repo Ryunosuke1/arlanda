@@ -2084,38 +2084,58 @@ async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync + 'static>(
             }
         } else {
             let t = engine.analytic_tick(chain, profit_token).await;
-            let usd = t.best_profit_wei / 1e18 * 3000.0;
+            // Chain-correct USD: scale by the profit token's real decimals (18 WETH,
+            // 6 USDC) and a price (PROFIT_TOKEN_USD env, else $1 for ≤8-dec stable
+            // bases / $3000 for 18-dec ETH-like). Without this, a USDC-base chain
+            // (Arc) shows $0.00 and the confirm never fires.
+            let price = std::env::var("PROFIT_TOKEN_USD").ok().and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(if t.profit_token_decimals <= 8 { 1.0 } else { 3000.0 });
+            let usd = t.best_profit_wei / 10f64.powi(t.profit_token_decimals as i32) * price;
             println!(
-                "Tick {}: ANALYTIC best=${:.2} ({:.0} wei, {}-leg) | {} cycles, {} profitable | {:?}",
-                i, usd, t.best_profit_wei, t.best_cycle_len, t.n_cycles, t.n_profitable, started.elapsed()
+                "Tick {}: ANALYTIC best=${:.2} ({:.0} base-units @ {}dec, {}-leg) | {} cycles, {} profitable | {:?}",
+                i, usd, t.best_profit_wei, t.profit_token_decimals, t.best_cycle_len, t.n_cycles, t.n_profitable, started.elapsed()
             );
             if usd >= confirm_usd && !t.best_cycle.is_empty() {
                 let c0 = std::time::Instant::now();
-                // Lazily spawn the EraVM sidecar on the first hit.
-                if eravm.is_none() {
-                    match arlanda::eravm_client::EravmClient::spawn(&eravm_bin).await {
-                        Ok(cl) => eravm = Some(cl),
-                        Err(e) => eprintln!(
-                            "   ↳ CONFIRM: eravm sidecar spawn failed ({}); set ERAVM_VALIDATOR_BIN to the built binary",
-                            e
+                if engine.has_revm_validator() {
+                    // EVM chain (Ethereum/Arc/Base/…): confirm in-process via revm — the
+                    // full revm-validated route (exact contract math, no per-leg RPC, no
+                    // sidecar). This is what makes the WS fast-tick usable on Ethereum.
+                    match engine.find_best_route_async(chain, profit_token).await {
+                        Ok(r) => println!(
+                            "   ↳ CONFIRM (revm in-process, ${:.0}+ analytic): validated cycles={} est_profit={} in {:?}",
+                            confirm_usd, r.instructions.len(), r.estimated_net_profit, c0.elapsed()
                         ),
+                        Err(e) => println!("   ↳ CONFIRM (revm): {} in {:?}", e, c0.elapsed()),
                     }
-                }
-                if let Some(cl) = eravm.as_mut() {
-                    let block = engine.current_block().await;
-                    match engine.confirm_cycle_via_sidecar(&t.best_cycle, cl, block, &[]).await {
-                        Some((inp, out)) => {
-                            let profit = out.saturating_sub(inp);
-                            let pusd = arlanda::pool::u256_to_f64(profit) / 1e18 * 3000.0;
-                            println!(
-                                "   ↳ CONFIRM (EraVM sidecar, ${:.0}+ analytic): in={} out={} REAL profit={} wei (~${:.2}) in {:?}",
-                                confirm_usd, inp, out, profit, pusd, c0.elapsed()
-                            );
+                } else {
+                    // ZKsync (zkEVM, no revm): confirm via the out-of-process EraVM sidecar.
+                    if eravm.is_none() {
+                        match arlanda::eravm_client::EravmClient::spawn(&eravm_bin).await {
+                            Ok(cl) => eravm = Some(cl),
+                            Err(e) => eprintln!(
+                                "   ↳ CONFIRM: eravm sidecar spawn failed ({}); set ERAVM_VALIDATOR_BIN to the built binary",
+                                e
+                            ),
                         }
-                        None => println!(
-                            "   ↳ CONFIRM (EraVM sidecar): cycle reverted / unquotable in {:?}",
-                            c0.elapsed()
-                        ),
+                    }
+                    if let Some(cl) = eravm.as_mut() {
+                        let block = engine.current_block().await;
+                        match engine.confirm_cycle_via_sidecar(&t.best_cycle, cl, block, &[]).await {
+                            Some((inp, out)) => {
+                                let profit = out.saturating_sub(inp);
+                                let pusd = arlanda::pool::u256_to_f64(profit)
+                                    / 10f64.powi(t.profit_token_decimals as i32) * price;
+                                println!(
+                                    "   ↳ CONFIRM (EraVM sidecar, ${:.0}+ analytic): in={} out={} REAL profit={} base-units (~${:.2}) in {:?}",
+                                    confirm_usd, inp, out, profit, pusd, c0.elapsed()
+                                );
+                            }
+                            None => println!(
+                                "   ↳ CONFIRM (EraVM sidecar): cycle reverted / unquotable in {:?}",
+                                c0.elapsed()
+                            ),
+                        }
                     }
                 }
             }

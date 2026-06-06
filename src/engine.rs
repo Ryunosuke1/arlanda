@@ -181,6 +181,10 @@ pub struct AnalyticTick {
     /// `x*` — ready to hand to `confirm_cycle_via_sidecar` for an exact recheck.
     /// Empty if no profitable cycle.
     pub best_cycle: Vec<TradeInstruction>,
+    /// Decimals of the profit token (so the caller can convert `best_profit_wei`
+    /// to a human/USD figure correctly — e.g. 18 for WETH, 6 for USDC). Chains
+    /// whose base token isn't 18-dec WETH (Arc = USDC-6) need this.
+    pub profit_token_decimals: u32,
 }
 
 /// Apply a single Sync/Swap log to the matching pool in `pools`. Returns the
@@ -309,6 +313,13 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         self.revm_validator = Some(tokio::sync::Mutex::new(
             crate::revm_sim::RevmValidator::new(rpc_url, router_init_code),
         ));
+    }
+
+    /// Whether an in-process revm validator is configured (set by `REVM_SIM=1` on
+    /// EVM chains). The WS fast-tick confirm uses revm in-process here, and the
+    /// out-of-process EraVM sidecar only where revm can't run (ZKsync/zkEVM).
+    pub fn has_revm_validator(&self) -> bool {
+        self.revm_validator.is_some()
     }
 
     /// Add a discovery target to the engine.
@@ -485,9 +496,17 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 }
             }
         }
+        // Profit-token decimals (for a correct USD figure on non-WETH-base chains).
+        let profit_token_decimals: u32 = pools.iter().find_map(|p| {
+            p.tokens().iter().position(|t| *t == profit_token).map(|idx| {
+                let m = p.metadata();
+                if idx == 0 { m.token0_decimals } else { m.token1_decimals }
+            })
+        }).unwrap_or(18) as u32;
+
         AnalyticTick {
             best_profit_wei, best_input, best_cycle_len,
-            n_cycles: sol.cycles.len(), n_profitable, best_cycle,
+            n_cycles: sol.cycles.len(), n_profitable, best_cycle, profit_token_decimals,
         }
     }
 
