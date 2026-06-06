@@ -1988,6 +1988,7 @@ fn parse_chain() -> Chain {
             "kava-testnet" | "kavatestnet" => Chain::KavaTestnet,
             "tempo" => Chain::Tempo,
             "tempo-testnet" | "moderato" => Chain::TempoTestnet,
+            "arc" | "5042002" => Chain::Arc,
             _ => Chain::Ethereum,
         })
         .unwrap_or(Chain::Ethereum)

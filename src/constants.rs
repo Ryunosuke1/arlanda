@@ -208,6 +208,58 @@ pub const ZKSYNC_CONFIG: ChainConfig = ChainConfig {
     ],
 };
 
+// --- Circle Arc testnet (chain id 5042002, EVM L1) ---
+// Plain EVM (alloy/Multicall3/revm all work) — wired like ZKsync's on-chain
+// factory venues, NO EraVM caveat. Monitor-only (no execution path). Multicall3
+// is at the canonical address. USDC is the native gas token, exposed as a 6-dec
+// ERC-20 at 0x3600…0000; EURC (0x89b5…d72a, 6 dec) is the most-traded base.
+//
+// DEX #1: a UniswapV2 fork (factory verified on-chain — pools answer
+// factory()/token0()/token1(), emit standard Sync/Swap). Enumerated via
+// allPairsLength/allPairs (no log scan), so V2 discovery is robust.
+//
+// DEX #2: "Synthra" — a UniswapV3 fork (factory verified on-chain:
+// SynthraV3Factory, pools answer factory()/token0()/token1()/fee(), fee tier
+// 3000, standard V3 Swap). Its QuoterV2 is UNVERIFIED: the explorer name-search
+// surfaces several QuoterV2/SwapRouter contracts but none whose factory() returns
+// the Synthra factory, and the factory's deploy era (~block 8.2M) is too deep to
+// page the deployer's tx history to. So the quoter is left env-overridable via
+// `ARC_V3_QUOTER` (set it to the verified Synthra QuoterV2 to enable exact V3
+// quotes; discovery/PoolCreated scan runs regardless).
+//
+// `eth_getLogs` is capped at a 10k-block range on Arc; `onchain_v3` already pages
+// in 10k chunks. The chain head is ~45.7M and the V3 factory deployed at block
+// 8_195_415, so a from-deploy scan is ~3.7k windows (slow but correct). For a fast
+// partial scan set `V3_FROM_BLOCK=<head-N>` (e.g. head-200000). V2 needs no scan.
+pub const ARC_V2_FACTORY: Address      = address!("63830a168bba4bdfc7b83e17b462d1ae86f9ce0a");
+pub const ARC_V3_FACTORY: Address      = address!("0fb6eeda6e90e90797083861a75d15752a27f59c");
+/// SynthraV3Factory deploy block (verified via the factory's creation tx on the
+/// Blockscout explorer) — the correct lower bound for the PoolCreated scan.
+pub const ARC_V3_FROM_BLOCK: u64       = 8_195_415;
+/// Arc USDC — native gas token, ERC-20 interface, **6 decimals** (NOT 18). Base
+/// + profit token. The `PROFIT_TOKEN` env can swap in EURC for testing.
+pub const ARC_USDC: Address            = address!("3600000000000000000000000000000000000000");
+/// Arc EURC (6 decimals) — the most-traded base in the live pools.
+pub const ARC_EURC: Address            = address!("89b50855aa3be2f677cd6303cec089b5f319d72a");
+
+pub const ARC_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Arc,
+    // Arc has no WETH; USDC (native gas token) is the unit every pool quotes in.
+    weth: ARC_USDC,
+    usdc: ARC_USDC,
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://rpc.testnet.arc.network"],
+    dexes: &[
+        // UniswapV2 fork — robust on-chain allPairs enumeration (no log scan).
+        DexEntry::onchain_v2("arc_v2", ARC_V2_FACTORY),
+        // Synthra V3 fork — PoolCreated scan (10k-chunk paged). QuoterV2 UNVERIFIED:
+        // supply it via ARC_V3_QUOTER to enable exact V3 quotes. Discovery runs
+        // without it; without a quoter the V3 leg is skipped at build_discoveries.
+        DexEntry::onchain_v3_env("arc_v3", ARC_V3_FACTORY, None, ARC_V3_FROM_BLOCK, "ARC_V3_QUOTER"),
+    ],
+};
+
 // --- Monad (mainnet, chain id 143, ~400ms blocks, no global public mempool) ---
 // Verified addresses: Uniswap V3 (official) + OctoSwap V2/V3 (native). Discovery
 // is on-chain (factory enumeration) since no decentralized subgraph IDs are
@@ -478,6 +530,7 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::KavaTestnet => &KAVA_TESTNET_CONFIG,
         Chain::Tempo => &TEMPO_CONFIG,
         Chain::TempoTestnet => &TEMPO_TESTNET_CONFIG,
+        Chain::Arc => &ARC_CONFIG,
     }
 }
 
