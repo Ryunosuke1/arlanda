@@ -73,7 +73,12 @@ impl PoolDiscovery for CurveStableNgFactoryDiscovery {
 
         // 1. pool_list(i) -> addresses.
         let mut pool_addrs: Vec<Address> = Vec::with_capacity(count as usize);
-        let mut i = 0u64;
+        // CURVE_MAX_POOLS: enumerate only the NEWEST N pools (highest indices) on
+        // dust-heavy chains — Arc testnet has 2700+ throwaway Curve pools. The
+        // post-refresh balance filter drops remaining empty pools.
+        let cap: u64 = std::env::var("CURVE_MAX_POOLS").ok().and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
+        let mut i = count.saturating_sub(cap);
+        if i > 0 { tracing::info!("curve: capping to newest {} of {} pools (CURVE_MAX_POOLS={})", count - i, count, cap); }
         while i < count {
             let end = (i + BATCH as u64).min(count);
             let mut mc = provider.multicall().dynamic();
@@ -165,7 +170,12 @@ impl PoolDiscovery for CurveTricryptoNgFactoryDiscovery {
 
         // 1. pool_list(i) -> addresses.
         let mut pool_addrs: Vec<Address> = Vec::with_capacity(count as usize);
-        let mut i = 0u64;
+        // CURVE_MAX_POOLS: enumerate only the NEWEST N pools (highest indices) on
+        // dust-heavy chains — Arc testnet has 2700+ throwaway Curve pools. The
+        // post-refresh balance filter drops remaining empty pools.
+        let cap: u64 = std::env::var("CURVE_MAX_POOLS").ok().and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
+        let mut i = count.saturating_sub(cap);
+        if i > 0 { tracing::info!("curve: capping to newest {} of {} pools (CURVE_MAX_POOLS={})", count - i, count, cap); }
         while i < count {
             let end = (i + BATCH as u64).min(count);
             let mut mc = provider.multicall().dynamic();
@@ -253,7 +263,12 @@ impl PoolDiscovery for CurveTwocryptoNgFactoryDiscovery {
 
         // 1. pool_list(i) -> addresses.
         let mut pool_addrs: Vec<Address> = Vec::with_capacity(count as usize);
-        let mut i = 0u64;
+        // CURVE_MAX_POOLS: enumerate only the NEWEST N pools (highest indices) on
+        // dust-heavy chains — Arc testnet has 2700+ throwaway Curve pools. The
+        // post-refresh balance filter drops remaining empty pools.
+        let cap: u64 = std::env::var("CURVE_MAX_POOLS").ok().and_then(|s| s.parse().ok()).unwrap_or(u64::MAX);
+        let mut i = count.saturating_sub(cap);
+        if i > 0 { tracing::info!("curve: capping to newest {} of {} pools (CURVE_MAX_POOLS={})", count - i, count, cap); }
         while i < count {
             let end = (i + BATCH as u64).min(count);
             let mut mc = provider.multicall().dynamic();
