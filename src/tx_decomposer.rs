@@ -48,6 +48,12 @@ pub fn analytic_optimal_input(
     // liquidation leg is the cycle's first leg (its input == x); otherwise a
     // conservative bound. Tracked as the min across liquidation legs.
     let mut cap_on_x: Option<f64> = None;
+    // Set when a leg's swap curve is NOT a Möbius transform (a general-weight GAMM
+    // pool whose `out(x)` carries a fractional power). The composite Möbius answer
+    // is then invalid, so we fall back to a tolerance-bounded numeric optimize of
+    // the exact composed cycle. We still run the Möbius loop to (a) reject obvious
+    // non-arb cycles and (b) seed the numeric search.
+    let mut needs_numeric = false;
     for (i, leg) in cycle.iter().enumerate() {
         let pool = pools.iter().find(|p| p.metadata().id == leg.pool_id)?;
         // Liquidation leg: a LINEAR fixed-rate leg `out = rate·x` (no slippage) up to
@@ -66,6 +72,52 @@ pub fn analytic_optimal_input(
                 if cap > 0.0 {
                     cap_on_x = Some(cap_on_x.map_or(cap, |x| x.min(cap)));
                 }
+            }
+            continue;
+        }
+        // Osmosis GAMM (Balancer-style weighted-product) leg.
+        // For w_in == w_out (the common 50/50 pool) the curve collapses to the
+        // constant-product Möbius `out = γ·R_out·x/(R_in + γ·x)` — accumulate it
+        // exactly like a V2 leg. For general weights the curve is
+        // `out = R_out·(1 − (R_in/(R_in+γ·x))^(w_in/w_out))`, which is NOT a Möbius
+        // transform; we still fold in the *linearized* (50/50-equivalent) Möbius to
+        // keep A/B/C meaningful for the profitability screen + seed, then flag the
+        // cycle for a numeric optimize of the exact composed curve.
+        if let crate::pool::AnyPool::Cosmos(crate::pool::CosmosPool::OsmosisGamm(g)) = pool {
+            if g.assets.len() != 2 {
+                return None;
+            }
+            let in_idx = if g.assets[0].token == leg.token_in {
+                0
+            } else if g.assets[1].token == leg.token_in {
+                1
+            } else {
+                return None;
+            };
+            let out_idx = 1 - in_idx;
+            let r_in = g.assets[in_idx].reserve as f64;
+            let r_out = g.assets[out_idx].reserve as f64;
+            let w_in = g.assets[in_idx].weight as f64;
+            let w_out = g.assets[out_idx].weight as f64;
+            if !(r_in > 0.0 && r_out > 0.0 && w_in > 0.0 && w_out > 0.0) {
+                return None;
+            }
+            let gamma = (1.0 - g.swap_fee_bps as f64 / 10_000.0).max(0.0);
+            if gamma <= 0.0 {
+                return None;
+            }
+            // Linearized (CP / 50/50-equivalent) Möbius leg: out = p·i/(q·i + r).
+            // This is exact when w_in == w_out and a first-order seed otherwise.
+            let (p, q, rr) = (gamma * r_out, gamma, r_in);
+            let a_old = a;
+            a = p * a_old;
+            b = q * a_old + rr * b;
+            c = rr * c;
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                return None;
+            }
+            if (w_in - w_out).abs() > 1e-9 {
+                needs_numeric = true;
             }
             continue;
         }
@@ -127,6 +179,68 @@ pub fn analytic_optimal_input(
     if !(x_star.is_finite() && x_star > 0.0) || x_star >= 1.79e308 {
         return None;
     }
+    // General-weight GAMM leg present: the composite Möbius is only a first-order
+    // model, so optimize the EXACT composed cycle numerically. Seed at the Möbius
+    // x_star and refine: a coarse geometric sweep to bracket the peak, then a
+    // golden-section search on the bracket. The cap (if any) bounds the domain.
+    if needs_numeric {
+        let upper = match cap_on_x {
+            Some(cap) if cap > 0.0 => cap.min(x_star * 16.0),
+            _ => x_star * 16.0,
+        };
+        let lower = (x_star / 16.0).max(1.0);
+        if !(upper.is_finite() && upper > lower) {
+            return None;
+        }
+        let profit_at = |x: f64| -> f64 { cycle_out_exact(cycle, pools, x) - x };
+        // Coarse geometric sweep to bracket the argmax.
+        let n = 64usize;
+        let ratio = upper / lower;
+        let (mut bx, mut bp) = (lower, profit_at(lower));
+        for k in 1..=n {
+            let t = k as f64 / n as f64;
+            let x = lower * ratio.powf(t);
+            let p = profit_at(x);
+            if p > bp {
+                bp = p;
+                bx = x;
+            }
+        }
+        // Golden-section refine around the best grid point's neighbours.
+        let step = ratio.powf(1.0 / n as f64);
+        let mut lo = (bx / step).max(lower);
+        let mut hi = (bx * step).min(upper);
+        let phi = 0.5 * (5.0f64.sqrt() - 1.0); // 0.618...
+        let mut x1 = hi - phi * (hi - lo);
+        let mut x2 = lo + phi * (hi - lo);
+        let (mut f1, mut f2) = (profit_at(x1), profit_at(x2));
+        for _ in 0..60 {
+            if (hi - lo).abs() <= 1.0 {
+                break;
+            }
+            if f1 < f2 {
+                lo = x1;
+                x1 = x2;
+                f1 = f2;
+                x2 = lo + phi * (hi - lo);
+                f2 = profit_at(x2);
+            } else {
+                hi = x2;
+                x2 = x1;
+                f2 = f1;
+                x1 = hi - phi * (hi - lo);
+                f1 = profit_at(x1);
+            }
+        }
+        let (x_opt, p_opt) = if f1 >= f2 { (x1, f1) } else { (x2, f2) };
+        // Compare against the bracketing best in case the bracket was off.
+        let (x_opt, p_opt) = if bp > p_opt { (bx, bp) } else { (x_opt, p_opt) };
+        if !(x_opt.is_finite() && x_opt > 0.0 && p_opt.is_finite() && p_opt > 0.0) {
+            return None;
+        }
+        let x_wei = U256::from(x_opt.max(1.0) as u128);
+        return Some((x_wei, p_opt));
+    }
     let out_star = a * x_star / (b * x_star + c);
     let profit = out_star - x_star;
     if !(profit.is_finite() && profit > 0.0) {
@@ -134,6 +248,51 @@ pub fn analytic_optimal_input(
     }
     let x_wei = U256::from(x_star.max(1.0) as u128);
     Some((x_wei, profit))
+}
+
+/// Exact output of a cycle at input `x` (profit-token base units), composing each
+/// leg's true swap curve. Currently only the Osmosis GAMM weighted-product curve
+/// needs the exact (non-Möbius) form; other leg types fall back to their CP/V3
+/// Möbius local model, which is what the analytic seed already uses. Used by the
+/// general-weight GAMM numeric fallback in [`analytic_optimal_input`].
+fn cycle_out_exact(cycle: &[TradeInstruction], pools: &[AnyPool], x: f64) -> f64 {
+    let mut amt = x;
+    if !(amt.is_finite() && amt >= 0.0) {
+        return 0.0;
+    }
+    for leg in cycle {
+        let Some(pool) = pools.iter().find(|p| p.metadata().id == leg.pool_id) else {
+            return 0.0;
+        };
+        match pool {
+            AnyPool::Cosmos(crate::pool::CosmosPool::OsmosisGamm(g)) => {
+                if g.assets.len() != 2 {
+                    return 0.0;
+                }
+                let in_idx = if g.assets[0].token == leg.token_in { 0 } else { 1 };
+                amt = g.quote_out(in_idx, amt.max(0.0) as u128) as f64;
+            }
+            _ => {
+                // CP / V3 / Maverick / iZiSwap local Möbius (matches the seed model).
+                let meta = pool.metadata();
+                let (r0, r1) = pool.reserves();
+                let (r_in, r_out) = if leg.token_in == crate::token_id::TokenId::evm(meta.tokens[0]) {
+                    (u256_to_f64(r0), u256_to_f64(r1))
+                } else {
+                    (u256_to_f64(r1), u256_to_f64(r0))
+                };
+                let gamma = (1.0 - meta.fee_ppm as f64 / 1_000_000.0).max(0.0);
+                if r_in <= 0.0 {
+                    return 0.0;
+                }
+                amt = gamma * r_out * amt / (r_in + gamma * amt);
+            }
+        }
+        if !amt.is_finite() {
+            return 0.0;
+        }
+    }
+    amt
 }
 
 /// Rough L2 execution-gas estimate for executing `legs` as one atomic cycle via
@@ -551,5 +710,138 @@ mod tests {
         let cycle = vec![leg(1, 10, 11), leg(2, 11, 10)];
         // Fee-free balanced round-trip: out(x) < x for x>0, A==C → not profitable.
         assert!(analytic_optimal_input(&cycle, &pools).is_none());
+    }
+
+    // --- Osmosis GAMM (weighted-product) analytic-optimum tests ---
+
+    use crate::cosmos::osmosis::gamm::{GammAsset, OsmosisGammPool};
+    use crate::pool::CosmosPool;
+    use crate::token_id::TokenId;
+
+    /// Build a 2-asset GAMM pool with explicit numeric `pool_id`, denoms, weights,
+    /// reserves, and swap fee. `pool_id` drives the synthesized `metadata().id`.
+    fn gamm(
+        pool_id: u64,
+        d_in: &str,
+        w_in: u64,
+        r_in: u128,
+        d_out: &str,
+        w_out: u64,
+        r_out: u128,
+        fee_bps: u32,
+    ) -> AnyPool {
+        AnyPool::Cosmos(CosmosPool::OsmosisGamm(OsmosisGammPool {
+            pool_id,
+            assets: vec![
+                GammAsset { token: TokenId::cosmos(d_in), weight: w_in, reserve: r_in, exponent: 6 },
+                GammAsset { token: TokenId::cosmos(d_out), weight: w_out, reserve: r_out, exponent: 6 },
+            ],
+            swap_fee_bps: fee_bps,
+        }))
+    }
+
+    /// metadata().id Address synthesized from a numeric Osmosis pool id (matches
+    /// AnyPool::metadata for Cosmos).
+    fn gamm_pool_addr(pool_id: u64) -> Address {
+        let mut id = [0u8; 20];
+        id[12..].copy_from_slice(&pool_id.to_be_bytes());
+        Address::from(id)
+    }
+
+    fn gamm_leg(pool_id: u64, d_in: &str, d_out: &str) -> TradeInstruction {
+        TradeInstruction {
+            pool_id: gamm_pool_addr(pool_id),
+            token_in: TokenId::cosmos(d_in),
+            token_out: TokenId::cosmos(d_out),
+            amount_in: U256::ZERO,
+            amount_out: U256::ZERO,
+        }
+    }
+
+    /// Exact cycle output for a GAMM cycle at input `x` (base units), composing
+    /// each leg's `quote_out`. Mirrors what an on-chain probe would compute.
+    fn gamm_cycle_out(cycle: &[TradeInstruction], pools: &[AnyPool], x: f64) -> f64 {
+        let mut amt = x.max(0.0) as u128;
+        for l in cycle {
+            let pool = pools.iter().find(|p| p.metadata().id == l.pool_id).unwrap();
+            let AnyPool::Cosmos(CosmosPool::OsmosisGamm(g)) = pool else { panic!() };
+            let in_idx = if g.assets[0].token == l.token_in { 0 } else { 1 };
+            amt = g.quote_out(in_idx, amt);
+        }
+        amt as f64
+    }
+
+    /// 50/50 GAMM cycle reduces to constant product: the analytic Möbius optimum
+    /// must be the argmax of the exact GAMM cycle profit (matches a numeric sweep).
+    #[test]
+    fn test_gamm_50_50_optimum_matches_sweep() {
+        // A→B (balanced) then B→A (imbalanced 1:2 → arb). 20 bps swap fee each.
+        let r: u128 = 1_000_000_000_000; // 1e12 base units
+        let pools = vec![
+            gamm(101, "uA", 1, r, "uB", 1, r, 20),
+            gamm(102, "uB", 1, r, "uA", 1, 2 * r, 20),
+        ];
+        let cycle = vec![gamm_leg(101, "uA", "uB"), gamm_leg(102, "uB", "uA")];
+
+        let (x_star, pred) = analytic_optimal_input(&cycle, &pools)
+            .expect("profitable 50/50 GAMM cycle must yield an optimum");
+        let xs = u256_to_f64(x_star);
+        assert!(xs > 0.0);
+
+        // Numeric sweep: x* must beat a wide geometric ladder around it.
+        let p_star = gamm_cycle_out(&cycle, &pools, xs) - xs;
+        assert!(p_star > 0.0, "profit at x* must be positive (got {p_star})");
+        for f in [0.5f64, 0.8, 0.9, 1.1, 1.25, 1.5, 2.0] {
+            let pf = gamm_cycle_out(&cycle, &pools, f * xs) - f * xs;
+            assert!(p_star >= pf - 2.0, "x* not argmax: f={f} p_star={p_star} pf={pf}");
+        }
+        // Predicted profit (Möbius) tracks the exact GAMM profit at x* (rounding tol).
+        assert!((p_star - pred).abs() <= pred.abs() * 1e-3 + 4.0,
+            "pred={pred} actual={p_star}");
+    }
+
+    /// General-weight (80/20 & 20/80) GAMM cycle is NOT a clean Möbius; the
+    /// numeric fallback optimum must match a brute-force numeric sweep maximum.
+    #[test]
+    fn test_gamm_weighted_optimum_matches_sweep() {
+        let r: u128 = 1_000_000_000_000;
+        let pools = vec![
+            // uA(w=8) / uB(w=2), balanced reserves.
+            gamm(201, "uA", 8, r, "uB", 2, r, 20),
+            // uB(w=2) / uA(w=8), uA side richer → round-trip arb.
+            gamm(202, "uB", 2, r, "uA", 8, 3 * r, 20),
+        ];
+        let cycle = vec![gamm_leg(201, "uA", "uB"), gamm_leg(202, "uB", "uA")];
+
+        let (x_star, pred) = analytic_optimal_input(&cycle, &pools)
+            .expect("profitable weighted GAMM cycle must yield an optimum");
+        let xs = u256_to_f64(x_star);
+        assert!(xs > 0.0);
+        let p_star = gamm_cycle_out(&cycle, &pools, xs) - xs;
+        assert!(p_star > 0.0, "profit at x* must be positive (got {p_star})");
+
+        // Brute-force numeric sweep over a wide geometric ladder; x* must be
+        // within a small tolerance of the true sweep maximum.
+        let mut best = f64::NEG_INFINITY;
+        let mut best_x = 0.0;
+        let lo = (xs / 16.0).max(1.0);
+        let n = 4000usize;
+        for k in 0..=n {
+            let t = k as f64 / n as f64;
+            // geometric grid from lo to 16*xs
+            let x = lo * (16.0 * xs / lo).powf(t);
+            let p = gamm_cycle_out(&cycle, &pools, x) - x;
+            if p > best {
+                best = p;
+                best_x = x;
+            }
+        }
+        assert!(best > 0.0, "sweep found no profit");
+        // Analytic optimum profit within 0.5% of the sweep best.
+        assert!(p_star >= best - best.abs() * 5e-3 - 4.0,
+            "analytic p_star={p_star} below sweep best={best} (best_x={best_x}, x*={xs})");
+        // And the predicted profit is in the same ballpark as realized.
+        assert!((p_star - pred).abs() <= pred.abs() * 1e-2 + 8.0,
+            "pred={pred} actual={p_star}");
     }
 }
