@@ -12,3 +12,6 @@ debug_*.json
 .gstack/
 contracts/zk/
 contracts/.zktest/
+
+.DS_Store
+**/.DS_Store
