@@ -2036,6 +2036,7 @@ fn parse_chain() -> Chain {
             "tempo" => Chain::Tempo,
             "tempo-testnet" | "moderato" => Chain::TempoTestnet,
             "arc" | "5042002" => Chain::Arc,
+            "osmosis" | "osmosis-1" => Chain::Osmosis,
             _ => Chain::Ethereum,
         })
         .unwrap_or(Chain::Ethereum)
