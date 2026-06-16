@@ -145,7 +145,7 @@ impl UniswapV2Pool {
 }
 
 impl Pool for UniswapV2Pool {
-    fn tokens(&self) -> &[Address] { &self.tokens }
+    fn tokens(&self) -> Vec<crate::token_id::TokenId> { self.tokens.iter().map(|t| crate::token_id::TokenId::evm(*t)).collect() }
     fn quote_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
         if !self.supports_pair(token_in, token_out) { return Err(ArlandaError::UnsupportedPair(token_in, token_out)); }
         if self.stale { return Err(ArlandaError::InvalidState("stale".into())); }

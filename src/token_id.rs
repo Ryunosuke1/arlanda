@@ -7,7 +7,7 @@ use alloy::primitives::Address;
 use crate::errors::ArlandaError;
 
 /// Interned id for a Cosmos denom string. Wraps a `u32` so it stays `Copy` and small.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, serde::Serialize)]
 pub struct DenomId(u32);
 
 /// Ecosystem-agnostic token identity.
@@ -17,7 +17,7 @@ pub struct DenomId(u32);
 ///
 /// The type is `Copy` so the loop-solver hot loop can keep stack-only keys
 /// in BTreeMap / HashSet without any heap allocation per token.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, serde::Serialize)]
 pub enum TokenId {
     Evm(Address),
     Cosmos(DenomId),

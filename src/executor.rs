@@ -18,6 +18,7 @@ use alloy::sol_types::{SolCall, SolValue};
 use std::collections::HashMap;
 
 use crate::pool::{AnyPool, DexType};
+use crate::token_id::TokenId;
 use crate::{Chain, RouteReport, TradeInstruction, constants};
 
 /// Build the router CREATE bytecode for in-revm injection: the contract's
@@ -354,19 +355,36 @@ impl ExecContext {
         cycle: &[TradeInstruction],
         pool_info: &HashMap<Address, (DexType, u32)>,
         block_deadline: u64,
-        profit_token: Address,
+        profit_token: TokenId,
         min_profit: U256,
     ) -> Vec<u8> {
+        // EVM-only calldata path: recover the raw profit-token address. Fail closed
+        // (empty no-op multicall) if a non-EVM token reaches here — the gross-profit
+        // gate rejects an empty cycle, never an unwrap panic on the money path.
+        let profit_token = match profit_token.as_evm() {
+            Ok(a) => a,
+            Err(e) => { tracing::error!("encode_cycle_calldata: non-EVM profit token: {e}"); return Vec::new(); }
+        };
         let mut calls: Vec<IArbitrageRouter::Call3> = Vec::new();
         let has_v4 = cycle.iter().any(|leg| matches!(pool_info.get(&leg.pool_id), Some((DexType::UniswapV4, _))));
 
         if !cycle.is_empty() && !cycle_starts_with_v4(cycle, pool_info) {
             let first = &cycle[0];
-            let take_data = (first.token_in, first.amount_in).abi_encode_params();
+            let Ok(first_token_in) = first.token_in.as_evm() else {
+                tracing::error!("encode_cycle_calldata: non-EVM entry token");
+                return Vec::new();
+            };
+            let take_data = (first_token_in, first.amount_in).abi_encode_params();
             calls.push(IArbitrageRouter::Call3 { target: take_sentinel(), data: take_data.into() });
         }
 
         for leg in cycle.iter() {
+            // EVM-only consumer: recover leg token addresses; skip a non-EVM leg
+            // (consistent with the missing-exec skip arms below — never on the EVM path).
+            let (Ok(token_in), Ok(token_out)) = (leg.token_in.as_evm(), leg.token_out.as_evm()) else {
+                tracing::error!("encode_cycle_calldata: non-EVM leg token — skipping leg");
+                continue;
+            };
             let (dex_type, fee_bps) = pool_info.get(&leg.pool_id).copied().unwrap_or((DexType::UniswapV2, 0));
             let exec = self.pool_exec(leg.pool_id);
             let v2_router = exec.router.unwrap_or(constants::UNISWAP_V2_ROUTER);
@@ -374,54 +392,54 @@ impl ExecContext {
 
             match dex_type {
                 DexType::UniswapV4 => match self.v4_keys.get(&leg.pool_id) {
-                    Some(key) => calls.push(enc_v4(key, leg.token_in, leg.amount_in, self.v4_pm)),
+                    Some(key) => calls.push(enc_v4(key, token_in, leg.amount_in, self.v4_pm)),
                     None => tracing::debug!("encode_cycle: V4 pool {:?} missing PoolKey", leg.pool_id),
                 },
                 DexType::UniswapV2 if has_v4 => {
-                    let data: Vec<u8> = (v2_router, leg.token_in, leg.token_out, leg.amount_in, U256::from(block_deadline)).abi_encode_params();
+                    let data: Vec<u8> = (v2_router, token_in, token_out, leg.amount_in, U256::from(block_deadline)).abi_encode_params();
                     calls.push(IArbitrageRouter::Call3 { target: swap_v2_fixed_sentinel(), data: data.into() });
                 }
                 DexType::UniswapV2 => {
-                    let data: Vec<u8> = (v2_router, leg.token_in, leg.token_out, U256::from(block_deadline)).abi_encode_params();
+                    let data: Vec<u8> = (v2_router, token_in, token_out, U256::from(block_deadline)).abi_encode_params();
                     calls.push(IArbitrageRouter::Call3 { target: swap_v2_sentinel(), data: data.into() });
                 }
                 DexType::UniswapV3 => {
                     let fee = alloy::primitives::Uint::<24, 1>::from(fee_bps);
                     if exec.router == Some(constants::PANCAKESWAP_V3_ROUTER) {
                         let amt = if has_v4 { leg.amount_in } else { U256::ZERO };
-                        let data: Vec<u8> = (v3_swap_router, leg.token_in, leg.token_out, fee, amt, U256::from(block_deadline)).abi_encode_params();
+                        let data: Vec<u8> = (v3_swap_router, token_in, token_out, fee, amt, U256::from(block_deadline)).abi_encode_params();
                         calls.push(IArbitrageRouter::Call3 { target: swap_v3_deadline_sentinel(), data: data.into() });
                     } else if has_v4 {
-                        let data: Vec<u8> = (v3_swap_router, leg.token_in, leg.token_out, fee, leg.amount_in, U256::from(block_deadline)).abi_encode_params();
+                        let data: Vec<u8> = (v3_swap_router, token_in, token_out, fee, leg.amount_in, U256::from(block_deadline)).abi_encode_params();
                         calls.push(IArbitrageRouter::Call3 { target: swap_v3_fixed_sentinel(), data: data.into() });
                     } else {
-                        let data: Vec<u8> = (v3_swap_router, leg.token_in, leg.token_out, fee, U256::from(block_deadline)).abi_encode_params();
+                        let data: Vec<u8> = (v3_swap_router, token_in, token_out, fee, U256::from(block_deadline)).abi_encode_params();
                         calls.push(IArbitrageRouter::Call3 { target: swap_v3_sentinel(), data: data.into() });
                     }
                 }
                 DexType::Balancer => {
                     let amt = if has_v4 { Some(leg.amount_in) } else { None };
                     let call = if exec.balancer_v3.is_some() {
-                        enc_balancer_v3(exec.balancer_v3, leg.token_in, leg.token_out, amt, block_deadline)
+                        enc_balancer_v3(exec.balancer_v3, token_in, token_out, amt, block_deadline)
                     } else {
-                        enc_balancer(exec.balancer, leg.token_in, leg.token_out, amt, block_deadline)
+                        enc_balancer(exec.balancer, token_in, token_out, amt, block_deadline)
                     };
                     match call { Some(c) => calls.push(c), None => tracing::debug!("encode_cycle: Balancer pool {:?} missing exec", leg.pool_id) }
                 }
                 DexType::Curve => {
                     let amt = if has_v4 { Some(leg.amount_in) } else { None };
                     match exec.curve {
-                        Some((tok0, idx, crypto)) => calls.push(enc_curve(leg.pool_id, tok0, idx, crypto, leg.token_in, amt)),
+                        Some((tok0, idx, crypto)) => calls.push(enc_curve(leg.pool_id, tok0, idx, crypto, token_in, amt)),
                         None => tracing::debug!("encode_cycle: Curve pool {:?} missing exec", leg.pool_id),
                     }
                 }
                 DexType::Sky => {
                     let amt = if has_v4 { Some(leg.amount_in) } else { None };
-                    match self.sky_exec(leg.token_in, leg.token_out) {
-                        Some(SkyExec::Erc4626 { vault, asset }) => calls.push(enc_erc4626(vault, asset, leg.token_in, amt)),
-                        Some(SkyExec::Wrap { wrapper, underlying }) => calls.push(enc_wrap(wrapper, underlying, leg.token_in, amt)),
-                        Some(SkyExec::LitePsm { psm, dai, gem }) => calls.push(enc_litepsm(psm, dai, gem, leg.token_in, amt)),
-                        Some(SkyExec::DaiUsds { converter, dai, usds }) => calls.push(enc_daiusds(converter, dai, usds, leg.token_in, amt)),
+                    match self.sky_exec(token_in, token_out) {
+                        Some(SkyExec::Erc4626 { vault, asset }) => calls.push(enc_erc4626(vault, asset, token_in, amt)),
+                        Some(SkyExec::Wrap { wrapper, underlying }) => calls.push(enc_wrap(wrapper, underlying, token_in, amt)),
+                        Some(SkyExec::LitePsm { psm, dai, gem }) => calls.push(enc_litepsm(psm, dai, gem, token_in, amt)),
+                        Some(SkyExec::DaiUsds { converter, dai, usds }) => calls.push(enc_daiusds(converter, dai, usds, token_in, amt)),
                         Some(SkyExec::Psm) | None => tracing::debug!("encode_cycle: Sky leg not executable"),
                     }
                 }
@@ -434,7 +452,7 @@ impl ExecContext {
                     match self.velo_v2 {
                         Some((router, factory)) => {
                             let amt = if has_v4 { Some(leg.amount_in) } else { None };
-                            calls.push(enc_velo_v2(router, factory, leg.token_in, leg.token_out, stable, amt, block_deadline));
+                            calls.push(enc_velo_v2(router, factory, token_in, token_out, stable, amt, block_deadline));
                         }
                         None => tracing::debug!("encode_cycle: Velodrome V2 router not configured for chain"),
                     }
@@ -445,13 +463,13 @@ impl ExecContext {
                     match (self.velo_cl, self.cl_tick_spacing.get(&leg.pool_id)) {
                         (Some(router), Some(&ts)) => {
                             let amt = if has_v4 { Some(leg.amount_in) } else { None };
-                            calls.push(enc_slipstream(router, leg.token_in, leg.token_out, ts, amt, block_deadline));
+                            calls.push(enc_slipstream(router, token_in, token_out, ts, amt, block_deadline));
                         }
                         _ => tracing::debug!("encode_cycle: Slipstream router/tickSpacing missing for {:?}", leg.pool_id),
                     }
                 }
                 _ => {
-                    let swap_data: Vec<u8> = (leg.token_in, leg.token_out, leg.amount_in, leg.amount_out).abi_encode_params();
+                    let swap_data: Vec<u8> = (token_in, token_out, leg.amount_in, leg.amount_out).abi_encode_params();
                     calls.push(IArbitrageRouter::Call3 { target: leg.pool_id, data: swap_data.into() });
                 }
             }
@@ -468,11 +486,13 @@ impl ExecContext {
         cycles: &[Vec<TradeInstruction>],
         pool_info: &HashMap<Address, (DexType, u32)>,
         block_deadline: u64,
-        profit_token: Address,
+        profit_token: TokenId,
         min_profit: U256,
     ) -> Option<Vec<u8>> {
+        // EVM-only calldata path: recover the raw profit-token address, fail closed.
+        let profit_token = profit_token.as_evm().ok()?;
         let cycles: Vec<&Vec<TradeInstruction>> = cycles.iter()
-            .filter(|c| !c.is_empty() && c[0].token_in == profit_token)
+            .filter(|c| !c.is_empty() && c[0].token_in.as_evm().ok() == Some(profit_token))
             .collect();
         if cycles.is_empty() { return None; }
 
@@ -489,38 +509,43 @@ impl ExecContext {
 
         for cycle in &cycles {
             for leg in cycle.iter() {
+                // EVM-only consumer: recover leg token addresses, skip a non-EVM leg.
+                let (Ok(token_in), Ok(token_out)) = (leg.token_in.as_evm(), leg.token_out.as_evm()) else {
+                    tracing::error!("encode_merged: non-EVM leg token — skipping leg");
+                    continue;
+                };
                 let (dex_type, fee_bps) = pool_info.get(&leg.pool_id).copied().unwrap_or((DexType::UniswapV2, 0));
                 let exec = self.pool_exec(leg.pool_id);
                 match dex_type {
                     DexType::UniswapV4 => match self.v4_keys.get(&leg.pool_id) {
-                        Some(key) => calls.push(enc_v4(key, leg.token_in, leg.amount_in, self.v4_pm)),
+                        Some(key) => calls.push(enc_v4(key, token_in, leg.amount_in, self.v4_pm)),
                         None => tracing::debug!("encode_merged: V4 pool {:?} missing PoolKey", leg.pool_id),
                     },
                     DexType::UniswapV2 => {
-                        let data: Vec<u8> = (exec.router.unwrap_or(constants::UNISWAP_V2_ROUTER), leg.token_in, leg.token_out, leg.amount_in, U256::from(block_deadline)).abi_encode_params();
+                        let data: Vec<u8> = (exec.router.unwrap_or(constants::UNISWAP_V2_ROUTER), token_in, token_out, leg.amount_in, U256::from(block_deadline)).abi_encode_params();
                         calls.push(IArbitrageRouter::Call3 { target: swap_v2_fixed_sentinel(), data: data.into() });
                     }
                     DexType::UniswapV3 => {
                         let fee = alloy::primitives::Uint::<24, 1>::from(fee_bps);
-                        let data: Vec<u8> = (exec.router.unwrap_or(self.v3_router), leg.token_in, leg.token_out, fee, leg.amount_in, U256::from(block_deadline)).abi_encode_params();
+                        let data: Vec<u8> = (exec.router.unwrap_or(self.v3_router), token_in, token_out, fee, leg.amount_in, U256::from(block_deadline)).abi_encode_params();
                         calls.push(IArbitrageRouter::Call3 { target: swap_v3_fixed_sentinel(), data: data.into() });
                     }
                     DexType::Balancer => {
                         let call = if exec.balancer_v3.is_some() {
-                            enc_balancer_v3(exec.balancer_v3, leg.token_in, leg.token_out, Some(leg.amount_in), block_deadline)
+                            enc_balancer_v3(exec.balancer_v3, token_in, token_out, Some(leg.amount_in), block_deadline)
                         } else {
-                            enc_balancer(exec.balancer, leg.token_in, leg.token_out, Some(leg.amount_in), block_deadline)
+                            enc_balancer(exec.balancer, token_in, token_out, Some(leg.amount_in), block_deadline)
                         };
                         match call { Some(c) => calls.push(c), None => tracing::debug!("encode_merged: Balancer missing exec") }
                     }
                     DexType::Curve => if let Some((tok0, idx, crypto)) = exec.curve {
-                        calls.push(enc_curve(leg.pool_id, tok0, idx, crypto, leg.token_in, Some(leg.amount_in)));
+                        calls.push(enc_curve(leg.pool_id, tok0, idx, crypto, token_in, Some(leg.amount_in)));
                     },
-                    DexType::Sky => match self.sky_exec(leg.token_in, leg.token_out) {
-                        Some(SkyExec::Erc4626 { vault, asset }) => calls.push(enc_erc4626(vault, asset, leg.token_in, Some(leg.amount_in))),
-                        Some(SkyExec::Wrap { wrapper, underlying }) => calls.push(enc_wrap(wrapper, underlying, leg.token_in, Some(leg.amount_in))),
-                        Some(SkyExec::LitePsm { psm, dai, gem }) => calls.push(enc_litepsm(psm, dai, gem, leg.token_in, Some(leg.amount_in))),
-                        Some(SkyExec::DaiUsds { converter, dai, usds }) => calls.push(enc_daiusds(converter, dai, usds, leg.token_in, Some(leg.amount_in))),
+                    DexType::Sky => match self.sky_exec(token_in, token_out) {
+                        Some(SkyExec::Erc4626 { vault, asset }) => calls.push(enc_erc4626(vault, asset, token_in, Some(leg.amount_in))),
+                        Some(SkyExec::Wrap { wrapper, underlying }) => calls.push(enc_wrap(wrapper, underlying, token_in, Some(leg.amount_in))),
+                        Some(SkyExec::LitePsm { psm, dai, gem }) => calls.push(enc_litepsm(psm, dai, gem, token_in, Some(leg.amount_in))),
+                        Some(SkyExec::DaiUsds { converter, dai, usds }) => calls.push(enc_daiusds(converter, dai, usds, token_in, Some(leg.amount_in))),
                         _ => tracing::debug!("encode_merged: Sky leg not executable"),
                     },
                     _ => tracing::debug!("encode_merged: unsupported dex for {:?}", leg.pool_id),
@@ -619,7 +644,7 @@ pub async fn optimize_cycle_via_router<P: alloy::providers::Provider>(
     pool_info: &HashMap<Address, (DexType, u32)>,
     ctx: &ExecContext,
     router: Address,
-    profit_token: Address,
+    profit_token: TokenId,
     provider: &P,
 ) -> Option<(U256, U256, Vec<TradeInstruction>)> {
     if cycle.is_empty() || cycle[0].amount_in.is_zero() { return None; }

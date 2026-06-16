@@ -40,6 +40,7 @@ use crate::solver::TradeInstruction;
 use crate::tx_decomposer;
 use crate::pool::{AnyPool, DexType};
 use crate::discovery::{AnyDiscovery, DiscoveryConfig};
+use crate::token_id::TokenId;
 
 sol! {
     /// UniswapV2 `Sync` — emitted on every reserve change; carries the NEW reserves.
@@ -172,7 +173,7 @@ pub struct RouteReport {
     /// fit into any profit_token cycle are preserved here.
     pub raw_mpo_instructions: Vec<TradeInstruction>,
     /// The token in which profit is denominated.
-    pub profit_token: Address,
+    pub profit_token: TokenId,
     /// The estimated net profit (amount out - amount in across the entire route).
     pub estimated_net_profit: U256,
     /// DEX type + fee_bps lookup by pool_id (for calldata encoding).
@@ -364,7 +365,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
     pub async fn find_best_route(
         &self,
         chain: Chain,
-        profit_token: Address,
+        profit_token: TokenId,
     ) -> Result<RouteReport, ArlandaError> {
         let topology = self.discover_topology(chain, profit_token).await;
         if topology.is_empty() {
@@ -376,7 +377,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
     /// Discover + fully refresh the pool topology and return it. For callers that
     /// drive their own route computation off a perturbed snapshot (the mempool
     /// backrun detector applies post-pending-tx reserves before solving).
-    pub async fn discover_and_refresh(&self, chain: Chain, profit_token: Address) -> Vec<AnyPool> {
+    pub async fn discover_and_refresh(&self, chain: Chain, profit_token: TokenId) -> Vec<AnyPool> {
         let mut pools = self.discover_topology(chain, profit_token).await;
         if let Err(e) = self.enumerator.refresh_pools(&mut pools).await {
             tracing::warn!("discover_and_refresh: refresh failed: {e}");
@@ -391,7 +392,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
     pub async fn find_best_route_async(
         &self,
         chain: Chain,
-        profit_token: Address,
+        profit_token: TokenId,
     ) -> Result<RouteReport, ArlandaError> {
         // 1. Topology: discover once, then reuse.
         {
@@ -471,7 +472,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
     /// (~110 s); the loop-solver + analytic is ~40 ms. This is the MEMPOOL_BACKRUN
     /// pattern: the off-chain analytic on the live snapshot IS the detection
     /// signal. Monitor-only — computes nothing on-chain, submits nothing.
-    pub async fn analytic_tick(&self, chain: Chain, profit_token: Address) -> AnalyticTick {
+    pub async fn analytic_tick(&self, chain: Chain, profit_token: TokenId) -> AnalyticTick {
         // Ensure the topology exists (first call discovers; WS keeps it fresh after).
         {
             let state = self.incremental.lock().await;
@@ -561,7 +562,10 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         let mut first_cl = true;
         for leg in cycle {
             let pool = by_id.get(&leg.pool_id)?;
-            match pool.quote_call(leg.token_in, leg.token_out, current) {
+            // EVM-only consumer: recover the raw token addresses, fail closed on Cosmos.
+            let token_in = leg.token_in.as_evm().ok()?;
+            let token_out = leg.token_out.as_evm().ok()?;
+            match pool.quote_call(token_in, token_out, current) {
                 // CL leg → exact via the sidecar's in-process EraVM Quoter eth_call.
                 Some((target, calldata)) => {
                     let ev: &[Address] = if first_cl { evict } else { &[] };
@@ -572,7 +576,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 }
                 // V2-style leg → off-chain CP math on WS-fresh cached reserves.
                 None => {
-                    current = pool.quote_swap(leg.token_in, leg.token_out, current).ok()?.amount_out;
+                    current = pool.quote_swap(token_in, token_out, current).ok()?.amount_out;
                 }
             }
             if current.is_zero() { return None; }
@@ -583,7 +587,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
     /// Discovery + dedup + BFS reachability filter. Returns the unrefreshed
     /// pool set (reserves are stale; caller refreshes). Cacheable across calls
     /// because pool topology rarely changes.
-    async fn discover_topology(&self, chain: Chain, profit_token: Address) -> Vec<AnyPool> {
+    async fn discover_topology(&self, chain: Chain, profit_token: TokenId) -> Vec<AnyPool> {
         let provider = &self.enumerator.provider;
         let mut pools: Vec<AnyPool> = vec![];
 
@@ -617,15 +621,18 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             return vec![];
         }
 
-        // BFS reachability from profit_token.
-        let mut adj_list: HashMap<Address, Vec<Address>> = HashMap::new();
+        // BFS reachability from profit_token. Token-identity (TokenId) space so the
+        // reachability graph is ecosystem-agnostic; EVM pools key on their addresses.
+        let mut adj_list: HashMap<TokenId, Vec<TokenId>> = HashMap::new();
         for pool in &pools {
             let meta = pool.metadata();
-            adj_list.entry(meta.tokens[0]).or_default().push(meta.tokens[1]);
-            adj_list.entry(meta.tokens[1]).or_default().push(meta.tokens[0]);
+            let t0 = TokenId::evm(meta.tokens[0]);
+            let t1 = TokenId::evm(meta.tokens[1]);
+            adj_list.entry(t0).or_default().push(t1);
+            adj_list.entry(t1).or_default().push(t0);
         }
-        let mut reachable: HashSet<Address> = HashSet::new();
-        let mut queue: VecDeque<Address> = VecDeque::new();
+        let mut reachable: HashSet<TokenId> = HashSet::new();
+        let mut queue: VecDeque<TokenId> = VecDeque::new();
         reachable.insert(profit_token);
         queue.push_back(profit_token);
         while let Some(current) = queue.pop_front() {
@@ -639,7 +646,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         }
         pools.retain(|pool| {
             let meta = pool.metadata();
-            reachable.contains(&meta.tokens[0]) && reachable.contains(&meta.tokens[1])
+            reachable.contains(&TokenId::evm(meta.tokens[0])) && reachable.contains(&TokenId::evm(meta.tokens[1]))
         });
         tracing::info!("pools after BFS filter: {} (reachable tokens: {})", pools.len(), reachable.len());
         pools
@@ -759,7 +766,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         self: Arc<Self>,
         ws_provider: W,
         chain: Chain,
-        profit_token: Address,
+        profit_token: TokenId,
     ) -> Result<tokio::task::JoinHandle<()>, ArlandaError>
     where
         // Fully-qualified `core::marker::Sync` — the bare `Sync` is shadowed by
@@ -836,11 +843,16 @@ impl<P: Provider + Clone + 'static> Engine<P> {
     async fn route_from_topology(
         &self,
         mut pools: Vec<AnyPool>,
-        profit_token: Address,
+        profit_token: TokenId,
         refresh: RefreshMode,
         chain: Chain,
         changed: Option<&[Address]>,
     ) -> Result<RouteReport, ArlandaError> {
+        // The routing/validation/execution path here is EVM-only (revm + executor
+        // calldata). Cosmos chains route elsewhere; assert the invariant so a
+        // mis-wired Cosmos chain trips in debug rather than silently building EVM
+        // calldata against a non-EVM token identity.
+        debug_assert_eq!(chain.kind(), crate::engine::ChainKind::Evm);
         let provider = &self.enumerator.provider;
 
         if refresh == RefreshMode::Full {
@@ -1219,7 +1231,7 @@ impl BackgroundRouteFinder {
     pub fn new<P>(
         engine: Engine<P>,
         chain: Chain,
-        profit_token: Address,
+        profit_token: TokenId,
         interval: Duration,
     ) -> Self
     where

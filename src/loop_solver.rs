@@ -4,6 +4,7 @@
 use alloy::primitives::{Address, U256};
 use crate::pool::AnyPool;
 use crate::solver::TradeInstruction;
+use crate::token_id::TokenId;
 use crate::topology::{self, CandidateCycle, TopologyConfig};
 
 #[derive(Debug, Clone)]
@@ -46,7 +47,7 @@ pub struct LoopSolution {
 
 pub struct LoopSolver<'a> {
     pools: &'a [AnyPool],
-    profit_token: Address,
+    profit_token: TokenId,
     cfg: LoopSolverConfig,
     /// Exact spot rates (pool id → (rate_0→1, rate_1→0)) that override the
     /// reserves-based approximation for specific pools (e.g. hooked V4 pools whose
@@ -55,7 +56,7 @@ pub struct LoopSolver<'a> {
 }
 
 impl<'a> LoopSolver<'a> {
-    pub fn new(pools: &'a [AnyPool], profit_token: Address, cfg: LoopSolverConfig) -> Self {
+    pub fn new(pools: &'a [AnyPool], profit_token: TokenId, cfg: LoopSolverConfig) -> Self {
         Self { pools, profit_token, cfg, spot_overrides: std::collections::HashMap::new() }
     }
 
@@ -129,8 +130,8 @@ impl<'a> LoopSolver<'a> {
     fn profit_token_decimals(&self) -> u8 {
         for p in self.pools {
             let m = p.metadata();
-            if m.tokens[0] == self.profit_token { return m.token0_decimals; }
-            if m.tokens[1] == self.profit_token { return m.token1_decimals; }
+            if TokenId::evm(m.tokens[0]) == self.profit_token { return m.token0_decimals; }
+            if TokenId::evm(m.tokens[1]) == self.profit_token { return m.token1_decimals; }
         }
         18
     }
@@ -176,7 +177,7 @@ mod tests {
 
     #[test]
     fn test_sizes_profitable_triangle() {
-        let profit_token = Address::repeat_byte(1); // token A
+        let profit_token = TokenId::evm(Address::repeat_byte(1)); // token A
         let pools = vec![
             v2(1, 1, 2, 1_000_000_000_000_000_000_000u128, 1_050_000_000_000_000_000_000u128),
             v2(2, 2, 3, 1_000_000_000_000_000_000_000u128, 1_050_000_000_000_000_000_000u128),
@@ -193,7 +194,7 @@ mod tests {
 
     #[test]
     fn test_no_arbitrage_returns_empty() {
-        let profit_token = Address::repeat_byte(1);
+        let profit_token = TokenId::evm(Address::repeat_byte(1));
         let pools = vec![
             v2(1, 1, 2, 1_000_000_000_000_000_000_000u128, 1_000_000_000_000_000_000_000u128),
             v2(2, 2, 1, 1_000_000_000_000_000_000_000u128, 1_000_000_000_000_000_000_000u128),

@@ -1,6 +1,7 @@
 use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
 use crate::errors::ArlandaError;
+use crate::token_id::TokenId;
 
 /// Safely convert a U256 to f64 using its limbs to avoid overflow panics.
 pub fn u256_to_f64(u: U256) -> f64 {
@@ -69,7 +70,10 @@ pub trait Pool: Send + Sync {
     fn is_stale(&self) -> bool;
     fn reserves(&self) -> (U256, U256);
     fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64);
-    fn tokens(&self) -> &[Address];
+    /// Token identities for this pool's endpoints. Pools store their tokens as
+    /// `Address` internally; this boundary lifts them into ecosystem-agnostic
+    /// `TokenId`s (EVM pools yield `TokenId::Evm(addr)`).
+    fn tokens(&self) -> Vec<TokenId>;
 }
 
 use crate::pools::{UniswapV2Pool, UniswapV3Pool, UniswapV4Pool, CurvePool, IdentityPool, AavePool, SkyPool,
@@ -249,7 +253,7 @@ impl AnyPool {
         }
     }
 
-    pub fn tokens(&self) -> &[Address] {
+    pub fn tokens(&self) -> Vec<TokenId> {
         match self {
             Self::UniswapV2(p) => p.tokens(),
             Self::UniswapV3(p) => p.tokens(),

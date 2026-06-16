@@ -1,5 +1,6 @@
 use arlanda::{ArlandaError, Chain, Engine, TradeInstruction, constants};
 use arlanda::pool::DexType;
+use arlanda::token_id::TokenId;
 use alloy::primitives::{Address, U256, Bytes, TxKind};
 use alloy::rpc::types::{TransactionRequest, TransactionInput, BlockId};
 use alloy::sol;
@@ -504,9 +505,15 @@ fn encode_cycle_calldata(
     pool_info: &HashMap<Address, (DexType, u32)>,
     v4_keys: &HashMap<Address, V4Key>,
     block_deadline: u64,
-    profit_token: Address,
+    profit_token: TokenId,
     min_profit: U256,
 ) -> Vec<u8> {
+    // EVM-only calldata path: recover the raw profit-token address; fail closed
+    // (empty no-op multicall) on a non-EVM token — never on the EVM money path.
+    let profit_token = match profit_token.as_evm() {
+        Ok(a) => a,
+        Err(e) => { eprintln!("WARN: non-EVM profit token on calldata path: {e}"); return Vec::new(); }
+    };
     let mut calls: Vec<IArbitrageRouter::Call3> = Vec::new();
 
     // A V4 leg swaps on flash-accounting credit: it records an input-token debt
@@ -525,7 +532,11 @@ fn encode_cycle_calldata(
     // would double-borrow the profit token.
     if !cycle.is_empty() && !cycle_starts_with_v4(cycle, pool_info) {
         let first_leg = &cycle[0];
-        let take_data = (first_leg.token_in, first_leg.amount_in).abi_encode_params();
+        let Ok(first_token_in) = first_leg.token_in.as_evm() else {
+            eprintln!("WARN: non-EVM entry token on calldata path — empty calldata");
+            return Vec::new();
+        };
+        let take_data = (first_token_in, first_leg.amount_in).abi_encode_params();
         calls.push(IArbitrageRouter::Call3 {
             target: take_sentinel(),
             data: take_data.into(),
@@ -533,6 +544,12 @@ fn encode_cycle_calldata(
     }
 
     for leg in cycle.iter() {
+        // EVM-only consumer: recover raw token addresses, skip a non-EVM leg
+        // (consistent with the pool-missing skip arms — never on the EVM path).
+        let (Ok(token_in), Ok(token_out)) = (leg.token_in.as_evm(), leg.token_out.as_evm()) else {
+            eprintln!("WARN: non-EVM leg token — skipping leg");
+            continue;
+        };
         let (dex_type, fee_bps) = match pool_info.get(&leg.pool_id) {
             Some(&v) => v,
             None => {
@@ -548,7 +565,7 @@ fn encode_cycle_calldata(
         match dex_type {
             DexType::UniswapV4 => {
                 match v4_keys.get(&leg.pool_id) {
-                    Some(key) => calls.push(encode_v4_swap_call(key, leg.token_in, leg.amount_in)),
+                    Some(key) => calls.push(encode_v4_swap_call(key, token_in, leg.amount_in)),
                     None => eprintln!("WARN: V4 pool {:?} missing PoolKey — skipping leg", leg.pool_id),
                 }
             }
@@ -558,8 +575,8 @@ fn encode_cycle_calldata(
                 // reserve is preserved (see has_v4 note above).
                 let data: Vec<u8> = (
                     v2_router,
-                    leg.token_in,
-                    leg.token_out,
+                    token_in,
+                    token_out,
                     leg.amount_in,
                     U256::from(block_deadline),
                 ).abi_encode_params();
@@ -576,8 +593,8 @@ fn encode_cycle_calldata(
                 // available from the previous hop's swap output.
                 let data: Vec<u8> = (
                     v2_router,
-                    leg.token_in,
-                    leg.token_out,
+                    token_in,
+                    token_out,
                     U256::from(block_deadline),
                 ).abi_encode_params();
                 calls.push(IArbitrageRouter::Call3 {
@@ -594,17 +611,17 @@ fn encode_cycle_calldata(
                     // amountIn == 0 means dynamic (balanceOf at exec time).
                     let amt = if has_v4 { leg.amount_in } else { U256::ZERO };
                     let data: Vec<u8> = (
-                        v3_swap_router, leg.token_in, leg.token_out, fee, amt, U256::from(block_deadline),
+                        v3_swap_router, token_in, token_out, fee, amt, U256::from(block_deadline),
                     ).abi_encode_params();
                     calls.push(IArbitrageRouter::Call3 { target: swap_v3_deadline_sentinel(), data: data.into() });
                 } else if has_v4 {
                     let data: Vec<u8> = (
-                        v3_swap_router, leg.token_in, leg.token_out, fee, leg.amount_in, U256::from(block_deadline),
+                        v3_swap_router, token_in, token_out, fee, leg.amount_in, U256::from(block_deadline),
                     ).abi_encode_params();
                     calls.push(IArbitrageRouter::Call3 { target: swap_v3_fixed_sentinel(), data: data.into() });
                 } else {
                     let data: Vec<u8> = (
-                        v3_swap_router, leg.token_in, leg.token_out, fee, U256::from(block_deadline),
+                        v3_swap_router, token_in, token_out, fee, U256::from(block_deadline),
                     ).abi_encode_params();
                     calls.push(IArbitrageRouter::Call3 { target: swap_v3_sentinel(), data: data.into() });
                 }
@@ -615,12 +632,12 @@ fn encode_cycle_calldata(
                 // reserve, like the V2/V3 arms); dynamic balanceOf otherwise.
                 let amt = if has_v4 { Some(leg.amount_in) } else { None };
                 if exec.balancer_v3.is_some() {
-                    match encode_balancer_v3_call(exec.balancer_v3, leg.token_in, leg.token_out, amt, block_deadline) {
+                    match encode_balancer_v3_call(exec.balancer_v3, token_in, token_out, amt, block_deadline) {
                         Some(call) => calls.push(call),
                         None => eprintln!("WARN: Balancer V3 pool {:?} missing router/pool — skipping leg", leg.pool_id),
                     }
                 } else {
-                    match encode_balancer_swap_call(exec.balancer, leg.token_in, leg.token_out, amt, block_deadline) {
+                    match encode_balancer_swap_call(exec.balancer, token_in, token_out, amt, block_deadline) {
                         Some(call) => calls.push(call),
                         None => eprintln!("WARN: Balancer pool {:?} missing vault/poolId — skipping leg", leg.pool_id),
                     }
@@ -630,26 +647,26 @@ fn encode_cycle_calldata(
             DexType::Curve => {
                 let amt = if has_v4 { Some(leg.amount_in) } else { None };
                 match exec.curve {
-                    Some((tok0, idx, crypto)) => calls.push(encode_curve_swap_call(leg.pool_id, tok0, idx, crypto, leg.token_in, amt)),
+                    Some((tok0, idx, crypto)) => calls.push(encode_curve_swap_call(leg.pool_id, tok0, idx, crypto, token_in, amt)),
                     None => eprintln!("WARN: Curve pool {:?} missing exec info — skipping leg", leg.pool_id),
                 }
             }
 
             DexType::Sky => {
                 let amt = if has_v4 { Some(leg.amount_in) } else { None };
-                match sky_exec_lookup(leg.token_in, leg.token_out) {
-                    Some(SkyExec::Erc4626 { vault, asset }) => calls.push(encode_erc4626_call(vault, asset, leg.token_in, amt)),
-                    Some(SkyExec::Wrap { wrapper, underlying }) => calls.push(encode_wrap_call(wrapper, underlying, leg.token_in, amt)),
-                    Some(SkyExec::LitePsm { psm, dai, gem }) => calls.push(encode_litepsm_call(psm, dai, gem, leg.token_in, amt)),
-                    Some(SkyExec::DaiUsds { converter, dai, usds }) => calls.push(encode_daiusds_call(converter, dai, usds, leg.token_in, amt)),
-                    Some(SkyExec::Psm) | None => eprintln!("WARN: Sky leg {:?}→{:?} not executable (PSM/unknown) — skipping", leg.token_in, leg.token_out),
+                match sky_exec_lookup(token_in, token_out) {
+                    Some(SkyExec::Erc4626 { vault, asset }) => calls.push(encode_erc4626_call(vault, asset, token_in, amt)),
+                    Some(SkyExec::Wrap { wrapper, underlying }) => calls.push(encode_wrap_call(wrapper, underlying, token_in, amt)),
+                    Some(SkyExec::LitePsm { psm, dai, gem }) => calls.push(encode_litepsm_call(psm, dai, gem, token_in, amt)),
+                    Some(SkyExec::DaiUsds { converter, dai, usds }) => calls.push(encode_daiusds_call(converter, dai, usds, token_in, amt)),
+                    Some(SkyExec::Psm) | None => eprintln!("WARN: Sky leg {:?}→{:?} not executable (PSM/unknown) — skipping", token_in, token_out),
                 }
             }
 
             _ => {
                 let swap_data: Vec<u8> = (
-                    leg.token_in,
-                    leg.token_out,
+                    token_in,
+                    token_out,
                     leg.amount_in,
                     leg.amount_out,
                 ).abi_encode_params();
@@ -685,10 +702,15 @@ fn encode_mpo_dag(
     pool_info: &HashMap<Address, (DexType, u32)>,
     v4_keys: &HashMap<Address, V4Key>,
     block_deadline: u64,
-    profit_token: Address,
+    profit_token: TokenId,
     min_profit: U256,
 ) -> Option<Vec<u8>> {
     use std::collections::HashMap as Map;
+
+    // EVM-only calldata path: recover the raw profit-token address up-front, fail
+    // closed. The balance/topo-sort below stays in TokenId space; only the emitted
+    // calldata needs the raw address.
+    let profit_token_addr = profit_token.as_evm().ok()?;
 
     // Filter:
     // 1. Zero-amount instructions (defensive).
@@ -727,9 +749,9 @@ fn encode_mpo_dag(
         .map(|i| u256_to_u128_clamp(i.amount_in))
         .fold(0u128, |a, b| a.saturating_add(b));
 
-    let mut balance: Map<Address, u128> = Map::new();
+    let mut balance: Map<TokenId, u128> = Map::new();
     balance.insert(profit_token, pre_take_pt);
-    let mut takes: Map<Address, u128> = Map::new();
+    let mut takes: Map<TokenId, u128> = Map::new();
     if pre_take_pt > 0 {
         takes.insert(profit_token, pre_take_pt);
     }
@@ -800,7 +822,7 @@ fn encode_mpo_dag(
     let mut calls: Vec<IArbitrageRouter::Call3> = Vec::new();
 
     if pre_take_pt > 0 {
-        let take_data = (profit_token, U256::from(pre_take_pt)).abi_encode_params();
+        let take_data = (profit_token_addr, U256::from(pre_take_pt)).abi_encode_params();
         calls.push(IArbitrageRouter::Call3 {
             target: take_sentinel(),
             data: take_data.into(),
@@ -808,6 +830,11 @@ fn encode_mpo_dag(
     }
 
     for inst in &ordered {
+        // EVM-only consumer: recover raw token addresses, skip a non-EVM leg.
+        let (Ok(token_in), Ok(token_out)) = (inst.token_in.as_evm(), inst.token_out.as_evm()) else {
+            tracing::debug!("encode_mpo_dag: non-EVM leg token — skipping pool {:?}", inst.pool_id);
+            continue;
+        };
         let (dex_type, fee_bps) = pool_info
             .get(&inst.pool_id)
             .copied()
@@ -815,15 +842,15 @@ fn encode_mpo_dag(
         match dex_type {
             DexType::UniswapV4 => {
                 match v4_keys.get(&inst.pool_id) {
-                    Some(key) => calls.push(encode_v4_swap_call(key, inst.token_in, inst.amount_in)),
+                    Some(key) => calls.push(encode_v4_swap_call(key, token_in, inst.amount_in)),
                     None => tracing::debug!("encode_mpo_dag: V4 pool {:?} missing PoolKey", inst.pool_id),
                 }
             }
             DexType::UniswapV2 => {
                 let data: Vec<u8> = (
                     constants::UNISWAP_V2_ROUTER,
-                    inst.token_in,
-                    inst.token_out,
+                    token_in,
+                    token_out,
                     inst.amount_in,
                     U256::from(block_deadline),
                 ).abi_encode_params();
@@ -836,8 +863,8 @@ fn encode_mpo_dag(
                 let fee = alloy::primitives::Uint::<24, 1>::from(fee_bps);
                 let data: Vec<u8> = (
                     v3_router(),
-                    inst.token_in,
-                    inst.token_out,
+                    token_in,
+                    token_out,
                     fee,
                     inst.amount_in,
                     U256::from(block_deadline),
@@ -856,7 +883,7 @@ fn encode_mpo_dag(
 
     let call = IArbitrageRouter::multicallCall {
         calls: calls.into(),
-        profitToken: profit_token,
+        profitToken: profit_token_addr,
         minProfit: min_profit,
     };
     Some(call.abi_encode())
@@ -905,7 +932,7 @@ fn u256_to_u128_clamp(v: U256) -> u128 {
 /// one component, ordered ascending.
 fn partition_cycles_by_component(
     cycles: &[Vec<TradeInstruction>],
-    profit_token: Address,
+    profit_token: TokenId,
 ) -> Vec<Vec<usize>> {
     // Union-Find over cycle indices, joined when intermediate sets overlap.
     let n = cycles.len();
@@ -934,7 +961,7 @@ fn partition_cycles_by_component(
     }
 
     // Build set of intermediate tokens per cycle.
-    let intermediates: Vec<std::collections::HashSet<Address>> = cycles
+    let intermediates: Vec<std::collections::HashSet<TokenId>> = cycles
         .iter()
         .map(|c| {
             let mut s = std::collections::HashSet::new();
@@ -983,9 +1010,11 @@ fn encode_merged_cycles(
     pool_info: &HashMap<Address, (DexType, u32)>,
     v4_keys: &HashMap<Address, V4Key>,
     block_deadline: u64,
-    profit_token: Address,
+    profit_token: TokenId,
     min_profit: U256,
 ) -> Option<Vec<u8>> {
+    // EVM-only calldata path: recover the raw profit-token address, fail closed.
+    let profit_token_addr = profit_token.as_evm().ok()?;
     let cycles: Vec<&Vec<TradeInstruction>> = cycles
         .iter()
         .filter(|c| !c.is_empty() && c[0].token_in == profit_token)
@@ -1006,7 +1035,7 @@ fn encode_merged_cycles(
 
     let mut calls: Vec<IArbitrageRouter::Call3> = Vec::new();
     if total_take > U256::ZERO {
-        let take_data = (profit_token, total_take).abi_encode_params();
+        let take_data = (profit_token_addr, total_take).abi_encode_params();
         calls.push(IArbitrageRouter::Call3 {
             target: take_sentinel(),
             data: take_data.into(),
@@ -1015,6 +1044,11 @@ fn encode_merged_cycles(
 
     for cycle in &cycles {
         for leg in cycle.iter() {
+            // EVM-only consumer: recover raw token addresses, skip a non-EVM leg.
+            let (Ok(token_in), Ok(token_out)) = (leg.token_in.as_evm(), leg.token_out.as_evm()) else {
+                tracing::debug!("encode_merged_cycles: non-EVM leg token — skipping leg");
+                continue;
+            };
             let (dex_type, fee_bps) = pool_info
                 .get(&leg.pool_id)
                 .copied()
@@ -1023,15 +1057,15 @@ fn encode_merged_cycles(
             match dex_type {
                 DexType::UniswapV4 => {
                     match v4_keys.get(&leg.pool_id) {
-                        Some(key) => calls.push(encode_v4_swap_call(key, leg.token_in, leg.amount_in)),
+                        Some(key) => calls.push(encode_v4_swap_call(key, token_in, leg.amount_in)),
                         None => tracing::debug!("encode_merged_cycles: V4 pool {:?} missing PoolKey", leg.pool_id),
                     }
                 }
                 DexType::UniswapV2 => {
                     let data: Vec<u8> = (
                         exec.router.unwrap_or(constants::UNISWAP_V2_ROUTER),
-                        leg.token_in,
-                        leg.token_out,
+                        token_in,
+                        token_out,
                         leg.amount_in,
                         U256::from(block_deadline),
                     ).abi_encode_params();
@@ -1044,8 +1078,8 @@ fn encode_merged_cycles(
                     let fee = alloy::primitives::Uint::<24, 1>::from(fee_bps);
                     let data: Vec<u8> = (
                         exec.router.unwrap_or_else(v3_router),
-                        leg.token_in,
-                        leg.token_out,
+                        token_in,
+                        token_out,
                         fee,
                         leg.amount_in,
                         U256::from(block_deadline),
@@ -1057,9 +1091,9 @@ fn encode_merged_cycles(
                 }
                 DexType::Balancer => {
                     let call = if exec.balancer_v3.is_some() {
-                        encode_balancer_v3_call(exec.balancer_v3, leg.token_in, leg.token_out, Some(leg.amount_in), block_deadline)
+                        encode_balancer_v3_call(exec.balancer_v3, token_in, token_out, Some(leg.amount_in), block_deadline)
                     } else {
-                        encode_balancer_swap_call(exec.balancer, leg.token_in, leg.token_out, Some(leg.amount_in), block_deadline)
+                        encode_balancer_swap_call(exec.balancer, token_in, token_out, Some(leg.amount_in), block_deadline)
                     };
                     match call {
                         Some(c) => calls.push(c),
@@ -1068,14 +1102,14 @@ fn encode_merged_cycles(
                 }
                 DexType::Curve => {
                     if let Some((tok0, idx, crypto)) = exec.curve {
-                        calls.push(encode_curve_swap_call(leg.pool_id, tok0, idx, crypto, leg.token_in, Some(leg.amount_in)));
+                        calls.push(encode_curve_swap_call(leg.pool_id, tok0, idx, crypto, token_in, Some(leg.amount_in)));
                     }
                 }
-                DexType::Sky => match sky_exec_lookup(leg.token_in, leg.token_out) {
-                    Some(SkyExec::Erc4626 { vault, asset }) => calls.push(encode_erc4626_call(vault, asset, leg.token_in, Some(leg.amount_in))),
-                    Some(SkyExec::Wrap { wrapper, underlying }) => calls.push(encode_wrap_call(wrapper, underlying, leg.token_in, Some(leg.amount_in))),
-                    Some(SkyExec::LitePsm { psm, dai, gem }) => calls.push(encode_litepsm_call(psm, dai, gem, leg.token_in, Some(leg.amount_in))),
-                    Some(SkyExec::DaiUsds { converter, dai, usds }) => calls.push(encode_daiusds_call(converter, dai, usds, leg.token_in, Some(leg.amount_in))),
+                DexType::Sky => match sky_exec_lookup(token_in, token_out) {
+                    Some(SkyExec::Erc4626 { vault, asset }) => calls.push(encode_erc4626_call(vault, asset, token_in, Some(leg.amount_in))),
+                    Some(SkyExec::Wrap { wrapper, underlying }) => calls.push(encode_wrap_call(wrapper, underlying, token_in, Some(leg.amount_in))),
+                    Some(SkyExec::LitePsm { psm, dai, gem }) => calls.push(encode_litepsm_call(psm, dai, gem, token_in, Some(leg.amount_in))),
+                    Some(SkyExec::DaiUsds { converter, dai, usds }) => calls.push(encode_daiusds_call(converter, dai, usds, token_in, Some(leg.amount_in))),
                     _ => tracing::debug!("encode_merged_cycles: Sky leg not executable"),
                 },
                 _ => {
@@ -1087,7 +1121,7 @@ fn encode_merged_cycles(
 
     let call = IArbitrageRouter::multicallCall {
         calls: calls.into(),
-        profitToken: profit_token,
+        profitToken: profit_token_addr,
         minProfit: min_profit,
     };
     Some(call.abi_encode())
@@ -1461,13 +1495,16 @@ fn cycle_to_legs(
     for leg in cycle {
         let pool = by_id.get(&leg.pool_id)?;
         let meta = pool.metadata();
+        // EVM-only executor calldata: recover raw token addresses, fail closed.
+        let token_in = leg.token_in.as_evm().ok()?;
+        let token_out = leg.token_out.as_evm().ok()?;
         let kaia_leg = match meta.dex_type {
             DexType::UniswapV2 => IDragonArbExecutor::Leg {
-                kind: 0, router: v2_router, tokenIn: leg.token_in, tokenOut: leg.token_out,
+                kind: 0, router: v2_router, tokenIn: token_in, tokenOut: token_out,
                 fee: alloy::primitives::Uint::<24, 1>::ZERO,
             },
             DexType::UniswapV3 => IDragonArbExecutor::Leg {
-                kind: 1, router: v3_router, tokenIn: leg.token_in, tokenOut: leg.token_out,
+                kind: 1, router: v3_router, tokenIn: token_in, tokenOut: token_out,
                 fee: alloy::primitives::Uint::<24, 1>::from(meta.fee_ppm),
             },
             DexType::KlaySwap => {
@@ -1478,8 +1515,8 @@ fn cycle_to_legs(
                 IDragonArbExecutor::Leg {
                     kind: 2,
                     router: leg.pool_id,
-                    tokenIn: ks.onchain_token(leg.token_in)?,
-                    tokenOut: ks.onchain_token(leg.token_out)?,
+                    tokenIn: ks.onchain_token(token_in)?,
+                    tokenOut: ks.onchain_token(token_out)?,
                     fee: alloy::primitives::Uint::<24, 1>::ZERO,
                 }
             }
@@ -1492,8 +1529,8 @@ fn cycle_to_legs(
                 IDragonArbExecutor::Leg {
                     kind: 3,
                     router,
-                    tokenIn: leg.token_in,
-                    tokenOut: leg.token_out,
+                    tokenIn: token_in,
+                    tokenOut: token_out,
                     fee: alloy::primitives::Uint::<24, 1>::from(if stable { 1u32 } else { 0u32 }),
                 }
             }
@@ -1511,7 +1548,7 @@ fn cycle_to_legs(
 /// meaningful size). Falls back to V2 only if no V3 pool qualifies.
 fn find_flash_pool(
     pools: &[arlanda::pool::AnyPool],
-    profit_token: Address,
+    profit_token: TokenId,
     cycle: &[TradeInstruction],
     need: U256,
 ) -> Option<(Address, bool)> {
@@ -1522,8 +1559,8 @@ fn find_flash_pool(
         let m = p.metadata();
         if in_cycle.contains(&m.id) { return false; }
         let (r0, r1) = p.reserves();
-        let side = if m.tokens[0] == profit_token { Some(r0) }
-            else if m.tokens[1] == profit_token { Some(r1) } else { None };
+        let side = if TokenId::evm(m.tokens[0]) == profit_token { Some(r0) }
+            else if TokenId::evm(m.tokens[1]) == profit_token { Some(r1) } else { None };
         side.map(|r| r >= need2).unwrap_or(false)
     };
     // Prefer V3 (deeper), then V2.
@@ -1563,6 +1600,12 @@ async fn broadcast_cycles_kaia(
         .connect_http(url);
 
     let profit_token = report.profit_token;
+    // EVM-only execution path: recover the raw profit-token address for calldata
+    // targets and executor args; fail closed (abort this broadcast) on a non-EVM token.
+    let profit_token_addr = match profit_token.as_evm() {
+        Ok(a) => a,
+        Err(e) => { eprintln!("Kaia broadcast: non-EVM profit token: {e}; aborting"); return; }
+    };
     let simulate_only = std::env::var("KAIA_SIMULATE_ONLY").is_ok();
     let flash = std::env::var("KAIA_FLASH").is_ok();
     let latest = wprovider.get_block_by_number(alloy::eips::BlockNumberOrTag::Latest).await.ok().flatten();
@@ -1586,7 +1629,7 @@ async fn broadcast_cycles_kaia(
     // mode pulls nothing from the caller, so balance/approval are not required.
     if !flash {
         match wprovider.call(TransactionRequest {
-            to: Some(TxKind::Call(profit_token)),
+            to: Some(TxKind::Call(profit_token_addr)),
             input: TransactionInput::new(IERC20::balanceOfCall { account: from }.abi_encode().into()),
             ..Default::default()
         }).await {
@@ -1612,7 +1655,7 @@ async fn broadcast_cycles_kaia(
     if !simulate_only && !flash {
         let approve_data = IERC20::approveCall { spender: executor, amount: U256::MAX }.abi_encode();
         let approve_tx = TransactionRequest {
-            from: Some(from), to: Some(TxKind::Call(profit_token)),
+            from: Some(from), to: Some(TxKind::Call(profit_token_addr)),
             input: TransactionInput::new(approve_data.into()),
             gas: Some(120_000), nonce: Some(nonce),
             max_fee_per_gas: Some(max_fee), max_priority_fee_per_gas: Some(prio),
@@ -1646,7 +1689,7 @@ async fn broadcast_cycles_kaia(
                     legs,
                     flashPool: pool,
                     borrowAmount: start_amount,
-                    profitToken: profit_token,
+                    profitToken: profit_token_addr,
                     minProfit: U256::ZERO,
                     deadline: U256::from(deadline),
                 }.abi_encode()
@@ -1655,7 +1698,7 @@ async fn broadcast_cycles_kaia(
                     legs,
                     flashPair: pool,
                     borrowAmount: start_amount,
-                    profitToken: profit_token,
+                    profitToken: profit_token_addr,
                     minProfit: U256::ZERO, // executor still reverts if it can't repay + profit
                     deadline: U256::from(deadline),
                 }.abi_encode()
@@ -1664,7 +1707,7 @@ async fn broadcast_cycles_kaia(
             IDragonArbExecutor::executeCycleCall {
                 legs,
                 startAmount: start_amount,
-                profitToken: profit_token,
+                profitToken: profit_token_addr,
                 minOut: start_amount, // no-loss floor; executor reverts below this
                 deadline: U256::from(deadline),
             }.abi_encode()
@@ -1734,7 +1777,7 @@ async fn submit_merged_cycles_tx(
     cycles: &[Vec<TradeInstruction>],
     pool_info: &HashMap<Address, (DexType, u32)>,
     v4_keys: &HashMap<Address, V4Key>,
-    profit_token: Address,
+    profit_token: TokenId,
     min_profit: U256,
 ) -> Result<alloy::primitives::TxHash, ArlandaError> {
     let block = provider
@@ -1777,7 +1820,7 @@ async fn simulate_merged_cycles_onchain(
     cycles: &[Vec<TradeInstruction>],
     pool_info: &HashMap<Address, (DexType, u32)>,
     v4_keys: &HashMap<Address, V4Key>,
-    profit_token: Address,
+    profit_token: TokenId,
     min_profit: U256,
 ) -> Result<U256, ArlandaError> {
     let router_code_len = contract_code_len(provider, router).await?;
@@ -1827,7 +1870,7 @@ async fn simulate_cycle_onchain(
     cycle: &[TradeInstruction],
     pool_info: &HashMap<Address, (DexType, u32)>,
     v4_keys: &HashMap<Address, V4Key>,
-    profit_token: Address,
+    profit_token: TokenId,
     min_profit: U256,
 ) -> Result<U256, ArlandaError> {
     let router_code_len = contract_code_len(provider, router).await?;
@@ -1891,8 +1934,12 @@ async fn refine_mpo_amounts<P: Provider + Clone + 'static>(
         let inst = inst.clone();
         async move {
             let mut new_inst = inst.clone();
-            if let Some(pool) = pool {
-                match pool.eth_call_quote(&provider, inst.token_in, inst.token_out, inst.amount_in).await {
+            // EVM-only consumer: recover raw token addresses; skip refinement on a
+            // non-EVM leg (keeps the original amount — fail closed, no bad quote).
+            if let (Some(pool), Ok(token_in), Ok(token_out)) =
+                (pool, inst.token_in.as_evm(), inst.token_out.as_evm())
+            {
+                match pool.eth_call_quote(&provider, token_in, token_out, inst.amount_in).await {
                     Ok(q) if q.amount_out > U256::ZERO => {
                         new_inst.amount_out = q.amount_out;
                     }
@@ -1919,7 +1966,7 @@ async fn simulate_mpo_dag_onchain<P: Provider + Clone + 'static>(
     raw_instructions: &[TradeInstruction],
     pools: &[arlanda::pool::AnyPool],
     pool_info: &HashMap<Address, (DexType, u32)>,
-    profit_token: Address,
+    profit_token: TokenId,
     min_profit: U256,
 ) -> Result<U256, ArlandaError> {
     let router_code_len = contract_code_len(provider, router).await?;
@@ -2027,7 +2074,7 @@ fn wire_discovery<P: Provider + Clone + 'static>(
 async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync + 'static>(
     engine: Engine<P>,
     chain: Chain,
-    profit_token: Address,
+    profit_token: TokenId,
 ) {
     use std::sync::Arc;
     use std::time::Duration;
@@ -2150,7 +2197,7 @@ async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync + 'static>(
 async fn run_background_mode<P: Provider + Clone + Send + core::marker::Sync + 'static>(
     engine: Engine<P>,
     chain: Chain,
-    profit_token: Address,
+    profit_token: TokenId,
 ) {
     use std::time::Duration;
     let interval_secs: u64 = std::env::var("BG_ROUTE_INTERVAL_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
@@ -2356,8 +2403,14 @@ async fn run_onchain_diagnostics<P: Provider + Clone + 'static>(
                     println!("\n--- Raw submission: component-split → {} txs from {} ---",
                         components.len(), from);
 
+                    // EVM-only balance read: recover the raw profit-token address.
+                    let profit_token_addr = match report.profit_token.as_evm() {
+                        Ok(a) => a,
+                        Err(e) => { eprintln!("Raw submission: non-EVM profit token: {e}; aborting"); return; }
+                    };
+
                     // Read pre-submission profit_token balance to measure profit precisely.
-                    let pre_balance = match read_erc20_balance(&provider_for_tx, report.profit_token, from).await {
+                    let pre_balance = match read_erc20_balance(&provider_for_tx, profit_token_addr, from).await {
                         Ok(b) => b,
                         Err(e) => {
                             println!("pre-submission balance read failed: {}", e);
@@ -2397,7 +2450,7 @@ async fn run_onchain_diagnostics<P: Provider + Clone + 'static>(
                     }
 
                     // Post-submission balance — actual profit landed in `from`.
-                    let post_balance = match read_erc20_balance(&provider_for_tx, report.profit_token, from).await {
+                    let post_balance = match read_erc20_balance(&provider_for_tx, profit_token_addr, from).await {
                         Ok(b) => b,
                         Err(_) => U256::ZERO,
                     };
@@ -2481,10 +2534,14 @@ async fn main() {
     // Clone provider before moving it into Engine — needed for eth_call later.
     let provider_for_tx = provider.clone();
 
-    let profit_token: Address = std::env::var("PROFIT_TOKEN")
-        .ok()
-        .and_then(|s| s.parse::<Address>().ok())
-        .unwrap_or(config.weth);
+    // Profit (base) token identity. Parsed from an EVM address literal; every
+    // current chain is EVM so this is always a `TokenId::Evm`.
+    let profit_token: TokenId = TokenId::evm(
+        std::env::var("PROFIT_TOKEN")
+            .ok()
+            .and_then(|s| s.parse::<Address>().ok())
+            .unwrap_or(config.weth),
+    );
 
     let mut engine = Engine::new(provider);
     wire_discovery(&mut engine, config, chain);
@@ -2803,11 +2860,11 @@ mod tests {
         pool_info.insert(v3_pool, (DexType::UniswapV3, 3000));
 
         let v4_entry = vec![TradeInstruction {
-            pool_id: v4_pool, token_in: weth, token_out: x,
+            pool_id: v4_pool, token_in: arlanda::token_id::TokenId::evm(weth), token_out: arlanda::token_id::TokenId::evm(x),
             amount_in: U256::from(1u64), amount_out: U256::from(2u64),
         }];
         let v3_entry = vec![TradeInstruction {
-            pool_id: v3_pool, token_in: weth, token_out: x,
+            pool_id: v3_pool, token_in: arlanda::token_id::TokenId::evm(weth), token_out: arlanda::token_id::TokenId::evm(x),
             amount_in: U256::from(1u64), amount_out: U256::from(2u64),
         }];
 
@@ -2832,7 +2889,7 @@ mod tests {
         );
         let wkaia = arlanda::constants::get_config(Chain::KaiaKairos).weth;
         let cycle = vec![TradeInstruction {
-            pool_id, token_in: wkaia, token_out: ksp,
+            pool_id, token_in: arlanda::token_id::TokenId::evm(wkaia), token_out: arlanda::token_id::TokenId::evm(ksp),
             amount_in: U256::from(1u64), amount_out: U256::ZERO,
         }];
         let pools = vec![AnyPool::KlaySwap(pool)];

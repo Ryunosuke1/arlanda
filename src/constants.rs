@@ -1007,9 +1007,10 @@ pub const ETHEREUM_DEFAULT_TOKENS: &[Address] = &[
     address!("95aD61b0a150d79219dCF64E1E6Cc01f0B64C4cE"), // SHIB
 ];
 
-/// Returns the default token universe for Ethereum Mainnet as a HashSet.
-pub fn default_ethereum_token_set() -> HashSet<Address> {
-    ETHEREUM_DEFAULT_TOKENS.iter().copied().collect()
+/// Returns the default token universe for Ethereum Mainnet as a HashSet of
+/// ecosystem-agnostic token identities (each an `Evm` address).
+pub fn default_ethereum_token_set() -> HashSet<crate::token_id::TokenId> {
+    ETHEREUM_DEFAULT_TOKENS.iter().map(|a| crate::token_id::TokenId::evm(*a)).collect()
 }
 
 /// Helper to build a Subgraph URL from an ID and an API key.
