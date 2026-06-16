@@ -68,6 +68,9 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
                 AnyPool::Liquidation(_) => {}
                 AnyPool::IziSwap(p) => iziswap.push(p),
                 AnyPool::Maverick(p) => maverick.push(p),
+                // Cosmos pools are refreshed wholesale by LCD discovery, not via
+                // the on-chain batch-refresh path here.
+                AnyPool::Cosmos(_) => {}
             }
         }
 
