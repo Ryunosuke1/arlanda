@@ -82,6 +82,17 @@ use crate::pools::{UniswapV2Pool, UniswapV3Pool, UniswapV4Pool, CurvePool, Ident
     VelodromeSlipstreamPool, KlaySwapPool, BalancerPool, LiquidationPool,
     IziSwapPool, MaverickPool
 };
+use crate::cosmos::osmosis::gamm::OsmosisGammPool;
+
+/// A Cosmos-ecosystem pool. Cosmos pools key their tokens on interned denoms
+/// (`TokenId::Cosmos`) and are quoted through the shared analytic/loop-solver
+/// (their reserves + weights), not the EVM `Address`-keyed `quote_swap` path.
+/// EVM-only dispatchers on [`AnyPool`] fail closed for these — a Cosmos pool is
+/// never reached under an EVM chain.
+#[derive(Debug, Clone)]
+pub enum CosmosPool {
+    OsmosisGamm(OsmosisGammPool),
+}
 
 #[derive(Debug, Clone)]
 pub enum AnyPool {
@@ -102,6 +113,7 @@ pub enum AnyPool {
     Liquidation(LiquidationPool),
     IziSwap(IziSwapPool),
     Maverick(MaverickPool),
+    Cosmos(CosmosPool),
 }
 
 impl AnyPool {
@@ -124,6 +136,10 @@ impl AnyPool {
             Self::Liquidation(p) => p.quote_swap(token_in, token_out, amount_in),
             Self::IziSwap(p) => p.quote_swap(token_in, token_out, amount_in),
             Self::Maverick(p) => p.quote_swap(token_in, token_out, amount_in),
+            // Cosmos pools have no EVM address; the Address-keyed quote path is
+            // never used for them (quoting goes through the analytic). Fail closed.
+            Self::Cosmos(_) => Err(ArlandaError::Internal(
+                "quote_swap on a Cosmos pool — use the analytic GAMM path".into())),
         }
     }
     pub fn supports_pair(&self, token_in: Address, token_out: Address) -> bool {
@@ -145,6 +161,8 @@ impl AnyPool {
             Self::Liquidation(p) => p.supports_pair(token_in, token_out),
             Self::IziSwap(p) => p.supports_pair(token_in, token_out),
             Self::Maverick(p) => p.supports_pair(token_in, token_out),
+            // No EVM address pair to match.
+            Self::Cosmos(_) => false,
         }
     }
     pub fn metadata(&self) -> PoolMetadata {
@@ -166,6 +184,24 @@ impl AnyPool {
             Self::Liquidation(p) => p.metadata(),
             Self::IziSwap(p) => p.metadata(),
             Self::Maverick(p) => p.metadata(),
+            // Cosmos pools carry no EVM address. Synthesize an `Address`-shaped id
+            // from the numeric pool id (the big-endian pool id in the low bytes)
+            // and leave the EVM token addresses zeroed — Cosmos token identity
+            // lives in `tokens()` (interned denoms), not `metadata().tokens`.
+            Self::Cosmos(CosmosPool::OsmosisGamm(p)) => {
+                let mut id = [0u8; 20];
+                id[12..].copy_from_slice(&p.pool_id.to_be_bytes());
+                let dec = |i: usize| p.assets.get(i).map(|a| a.exponent).unwrap_or(0);
+                PoolMetadata {
+                    id: Address::from(id),
+                    dex_type: DexType::Balancer,
+                    tokens: [Address::ZERO, Address::ZERO],
+                    token0_decimals: dec(0),
+                    token1_decimals: dec(1),
+                    // swap fee bps → ppm (1 bp = 100 ppm).
+                    fee_ppm: p.swap_fee_bps * 100,
+                }
+            }
         }
     }
     pub fn pool_type(&self) -> PoolType {
@@ -187,6 +223,8 @@ impl AnyPool {
             Self::Liquidation(p) => p.pool_type(),
             Self::IziSwap(p) => p.pool_type(),
             Self::Maverick(p) => p.pool_type(),
+            // GAMM weighted-product pools are AMMs.
+            Self::Cosmos(CosmosPool::OsmosisGamm(_)) => PoolType::AMM,
         }
     }
     pub fn is_stale(&self) -> bool {
@@ -208,6 +246,8 @@ impl AnyPool {
             Self::Liquidation(p) => p.is_stale(),
             Self::IziSwap(p) => p.is_stale(),
             Self::Maverick(p) => p.is_stale(),
+            // Cosmos pools are refreshed wholesale by LCD discovery; never stale here.
+            Self::Cosmos(CosmosPool::OsmosisGamm(_)) => false,
         }
     }
     pub fn reserves(&self) -> (U256, U256) {
@@ -229,6 +269,10 @@ impl AnyPool {
             Self::Liquidation(p) => p.reserves(),
             Self::IziSwap(p) => p.reserves(),
             Self::Maverick(p) => p.reserves(),
+            Self::Cosmos(CosmosPool::OsmosisGamm(p)) => {
+                let r = |i: usize| p.assets.get(i).map(|a| U256::from(a.reserve)).unwrap_or(U256::ZERO);
+                (r(0), r(1))
+            }
         }
     }
     pub fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
@@ -250,6 +294,9 @@ impl AnyPool {
             Self::Liquidation(p) => p.compute_delta(p0, p1),
             Self::IziSwap(p) => p.compute_delta(p0, p1),
             Self::Maverick(p) => p.compute_delta(p0, p1),
+            // GAMM legs are sized by the analytic (Task 8), not this price-delta
+            // heuristic; return neutral so the Cosmos path is a no-op here.
+            Self::Cosmos(CosmosPool::OsmosisGamm(_)) => (0.0, 0.0),
         }
     }
 
@@ -272,6 +319,8 @@ impl AnyPool {
             Self::Liquidation(p) => p.tokens(),
             Self::IziSwap(p) => p.tokens(),
             Self::Maverick(p) => p.tokens(),
+            // The real (interned Cosmos denom) token identities live on the GAMM assets.
+            Self::Cosmos(CosmosPool::OsmosisGamm(p)) => p.assets.iter().map(|a| a.token).collect(),
         }
     }
 
@@ -294,6 +343,9 @@ impl AnyPool {
             Self::Liquidation(p) => p.refresh(provider).await,
             Self::IziSwap(p) => p.refresh(provider).await,
             Self::Maverick(p) => p.refresh(provider).await,
+            // No EVM provider refresh — Cosmos pools are refreshed wholesale by
+            // LCD discovery, so this is a no-op.
+            Self::Cosmos(CosmosPool::OsmosisGamm(_)) => Ok(()),
         }
     }
 
@@ -316,6 +368,9 @@ impl AnyPool {
             Self::Liquidation(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
             Self::IziSwap(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
             Self::Maverick(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
+            // EVM-only path; never reached under a Cosmos chain. Fail closed.
+            Self::Cosmos(_) => Err(ArlandaError::Internal(
+                "eth_call_quote on a Cosmos pool — EVM-only path".into())),
         }
     }
 
@@ -367,6 +422,9 @@ impl AnyPool {
             Self::Liquidation(p) => p.balance_of(provider, token).await,
             Self::IziSwap(p) => p.balance_of(provider, token).await,
             Self::Maverick(p) => p.balance_of(provider, token).await,
+            // EVM-only ERC20 balance read; never reached under a Cosmos chain.
+            Self::Cosmos(_) => Err(ArlandaError::Internal(
+                "balance_of on a Cosmos pool — EVM-only path".into())),
         }
     }
 }
