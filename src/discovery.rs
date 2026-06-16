@@ -1,5 +1,4 @@
 use std::collections::HashSet;
-use alloy::primitives::Address;
 use alloy::providers::Provider;
 use crate::errors::ArlandaError;
 use crate::engine::Chain;
@@ -33,7 +32,7 @@ pub mod venus_liquidation;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveryConfig {
-    pub allowed_tokens: Option<HashSet<Address>>,
+    pub allowed_tokens: Option<HashSet<crate::token_id::TokenId>>,
 }
 
 impl DiscoveryConfig {

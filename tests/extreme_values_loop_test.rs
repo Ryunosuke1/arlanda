@@ -47,7 +47,8 @@ fn test_extreme_values_loop_solver() {
     ));
 
     let pools = vec![p1, p2, p3];
-    let sol = LoopSolver::new(&pools, weth, LoopSolverConfig::default()).solve();
+    let weth_id = arlanda::token_id::TokenId::evm(weth);
+    let sol = LoopSolver::new(&pools, weth_id, LoopSolverConfig::default()).solve();
 
     println!("loop solver found {} sized cycle(s)", sol.cycles.len());
     assert!(!sol.cycles.is_empty(), "loop solver should find the WETH triangle arb");
@@ -62,14 +63,14 @@ fn test_extreme_values_loop_solver() {
     // input. The solver only seeds; on-chain profitability is the engine's
     // Quoter search, so we verify the found cycle is a genuine arb by simulating
     // it through the pools here.
-    assert_eq!(cyc.first().unwrap().token_in, weth);
-    assert_eq!(cyc.last().unwrap().token_out, weth);
+    assert_eq!(cyc.first().unwrap().token_in, weth_id);
+    assert_eq!(cyc.last().unwrap().token_out, weth_id);
     assert!(cyc[0].amount_in > U256::ZERO, "input should be seeded to a positive amount");
 
     let mut amt = cyc[0].amount_in;
     for leg in cyc {
         let pool = pools.iter().find(|p| p.metadata().id == leg.pool_id).unwrap();
-        amt = pool.quote_swap(leg.token_in, leg.token_out, amt).unwrap().amount_out;
+        amt = pool.quote_swap(leg.token_in.as_evm().unwrap(), leg.token_out.as_evm().unwrap(), amt).unwrap().amount_out;
     }
     println!("round-trip: in={} out={}", cyc[0].amount_in, amt);
     assert!(amt > cyc[0].amount_in, "the cycle the solver found should be a real arb");

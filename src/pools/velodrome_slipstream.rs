@@ -90,7 +90,7 @@ impl VelodromeSlipstreamPool {
 }
 
 impl Pool for VelodromeSlipstreamPool {
-    fn tokens(&self) -> &[Address] { &self.tokens }
+    fn tokens(&self) -> Vec<crate::token_id::TokenId> { self.tokens.iter().map(|t| crate::token_id::TokenId::evm(*t)).collect() }
     fn quote_swap(&self, token_in: Address, _token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
         let sqrt_p = crate::pool::u256_to_f64(self.sqrt_price_x96) / (2.0f64.powi(96));
         let liq = self.liquidity as f64;

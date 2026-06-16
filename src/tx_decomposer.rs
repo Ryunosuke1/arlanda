@@ -79,7 +79,7 @@ pub fn analytic_optimal_input(
             return None;
         }
         let (r0, r1) = pool.reserves();
-        let (r_in, r_out) = if leg.token_in == meta.tokens[0] {
+        let (r_in, r_out) = if leg.token_in == crate::token_id::TokenId::evm(meta.tokens[0]) {
             (u256_to_f64(r0), u256_to_f64(r1))
         } else {
             (u256_to_f64(r1), u256_to_f64(r0))
@@ -216,7 +216,12 @@ pub async fn optimize_cycles_batched<P: Provider>(
         // Batch-quotable only if every leg's pool supports quote_call.
         let batchable = cycle.iter().all(|l| {
             pool_idx.get(&l.pool_id)
-                .map(|p| p.quote_call(l.token_in, l.token_out, U256::from(1u64)).is_some())
+                .and_then(|p| {
+                    // EVM-only consumer: a non-EVM leg is not batch-quotable here.
+                    let ti = l.token_in.as_evm().ok()?;
+                    let to = l.token_out.as_evm().ok()?;
+                    Some(p.quote_call(ti, to, U256::from(1u64)).is_some())
+                })
                 .unwrap_or(false)
         });
         if !batchable {
@@ -248,7 +253,9 @@ pub async fn optimize_cycles_batched<P: Provider>(
         for (ri, run) in runs.iter().enumerate() {
             let leg = &cycles[run.cyc][run.leg];
             let Some(pool) = pool_idx.get(&leg.pool_id) else { continue };
-            let Some((target, data)) = pool.quote_call(leg.token_in, leg.token_out, run.amt) else { continue };
+            // EVM-only consumer: recover raw token addresses, skip a non-EVM leg.
+            let (Ok(ti), Ok(to)) = (leg.token_in.as_evm(), leg.token_out.as_evm()) else { continue };
+            let Some((target, data)) = pool.quote_call(ti, to, run.amt) else { continue };
             calls.push(IMulticall3::Call3 { target, allowFailure: true, callData: data.into() });
             owners.push(ri);
         }
@@ -364,8 +371,11 @@ pub async fn simulate_cycle_amount_onchain<P: Provider>(
             None => return Err(ArlandaError::Internal("pool missing for onchain cycle simulation".to_string())),
         };
 
+        // EVM-only consumer: recover raw token addresses, fail closed on Cosmos.
+        let leg_token_in = leg.token_in.as_evm()?;
+        let leg_token_out = leg.token_out.as_evm()?;
         let q = pool
-            .eth_call_quote(provider, leg.token_in, leg.token_out, current_in)
+            .eth_call_quote(provider, leg_token_in, leg_token_out, current_in)
             .await
             .map_err(|e| {
                 ArlandaError::RpcError(format!(
@@ -481,8 +491,8 @@ mod tests {
     fn leg(pool: u8, t_in: u8, t_out: u8) -> TradeInstruction {
         TradeInstruction {
             pool_id: Address::repeat_byte(pool),
-            token_in: Address::repeat_byte(t_in),
-            token_out: Address::repeat_byte(t_out),
+            token_in: crate::token_id::TokenId::evm(Address::repeat_byte(t_in)),
+            token_out: crate::token_id::TokenId::evm(Address::repeat_byte(t_out)),
             amount_in: U256::ZERO,
             amount_out: U256::ZERO,
         }
@@ -513,7 +523,7 @@ mod tests {
                 let m = p.metadata();
                 let gamma = 1.0 - m.fee_ppm as f64 / 1_000_000.0;
                 let (r0, r1) = p.reserves();
-                let (rin, rout) = if l.token_in == m.tokens[0] {
+                let (rin, rout) = if l.token_in == crate::token_id::TokenId::evm(m.tokens[0]) {
                     (u256_to_f64(r0), u256_to_f64(r1))
                 } else {
                     (u256_to_f64(r1), u256_to_f64(r0))

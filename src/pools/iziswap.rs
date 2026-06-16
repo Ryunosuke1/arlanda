@@ -210,7 +210,7 @@ impl IziSwapPool {
 }
 
 impl Pool for IziSwapPool {
-    fn tokens(&self) -> &[Address] { &self.tokens }
+    fn tokens(&self) -> Vec<crate::token_id::TokenId> { self.tokens.iter().map(|t| crate::token_id::TokenId::evm(*t)).collect() }
 
     // In-memory V3-equivalent approximation (single active range). Used only for
     // the fast cycle search; the trusted profit gate re-quotes via `eth_call_quote`.

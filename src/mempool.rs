@@ -53,7 +53,7 @@ impl ReadKind {
 pub async fn run_mempool_backrun<P>(
     engine: Engine<P>,
     chain: Chain,
-    profit_token: Address,
+    profit_token: crate::token_id::TokenId,
     ws_url: String,
     rpc_url: String,
 ) where
@@ -110,9 +110,9 @@ pub async fn run_mempool_backrun<P>(
         .iter()
         .find_map(|p| {
             let m = p.metadata();
-            if m.tokens[0] == profit_token {
+            if crate::token_id::TokenId::evm(m.tokens[0]) == profit_token {
                 Some(m.token0_decimals as i32)
-            } else if m.tokens[1] == profit_token {
+            } else if crate::token_id::TokenId::evm(m.tokens[1]) == profit_token {
                 Some(m.token1_decimals as i32)
             } else {
                 None

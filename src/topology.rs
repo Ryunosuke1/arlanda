@@ -7,13 +7,14 @@ use wide::f64x4;
 
 use crate::pool::{u256_to_f64, AnyPool};
 use crate::constants::default_ethereum_token_set;
+use crate::token_id::TokenId;
 
 #[derive(Debug, Clone)]
 pub struct TopologyConfig {
     pub max_candidates: usize,
     pub max_hops: usize,
     pub search_budget: usize,
-    pub allowed_tokens: Option<HashSet<Address>>,
+    pub allowed_tokens: Option<HashSet<TokenId>>,
 }
 
 impl TopologyConfig {
@@ -40,8 +41,8 @@ impl Default for TopologyConfig {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GraphEdge {
-    pub from: Address,
-    pub to: Address,
+    pub from: TokenId,
+    pub to: TokenId,
     pub pool_id: Address,
     pub weight: f64,
     pub raw_rate: f64,
@@ -51,13 +52,13 @@ pub struct GraphEdge {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PoolGraph {
-    pub tokens: Vec<Address>,
+    pub tokens: Vec<TokenId>,
     pub edges: Vec<GraphEdge>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CandidateCycle {
-    pub token_path: Vec<Address>,
+    pub token_path: Vec<TokenId>,
     pub pool_path: Vec<Address>,
     pub total_weight: f64,
     pub estimated_multiplier: f64,
@@ -116,8 +117,8 @@ fn neg_ln_into(values: &[f64], weights: &mut Vec<f64>) {
 /// Proto-edge: everything an edge needs except its log-weight, which is filled
 /// in by the SIMD `-ln` pass. `effective_rate` is the value to be log-weighted.
 struct ProtoEdge {
-    from: Address,
-    to: Address,
+    from: TokenId,
+    to: TokenId,
     pool_id: Address,
     raw_rate: f64,
     effective_rate: f64,
@@ -134,7 +135,7 @@ pub fn build_graph(
     // reserve→marginal-rate, fee application — is branchy and embarrassingly
     // parallel across pools, so it fans out across cores; the expensive `ln` is
     // deferred to a single vectorized pass (Phase B).
-    let per_pool: Vec<(Option<(Address, Address)>, Vec<ProtoEdge>)> = pools
+    let per_pool: Vec<(Option<(TokenId, TokenId)>, Vec<ProtoEdge>)> = pools
         .par_iter()
         .map(|pool| {
             if let Some(allowed) = &config.allowed_tokens {
@@ -154,7 +155,7 @@ pub fn build_graph(
             // Token endpoints are recorded as soon as the pool clears the
             // reserves check (matching the original ordering), independent of
             // whether either directed edge survives the fee/finite checks.
-            let tokens = Some((meta.tokens[0], meta.tokens[1]));
+            let tokens = Some((TokenId::evm(meta.tokens[0]), TokenId::evm(meta.tokens[1])));
 
             // Edge rate = the MARGINAL (spot) price, not a probe-swap average.
             // `reserves()` returns the curve's local virtual reserves, so r1/r0
@@ -189,8 +190,8 @@ pub fn build_graph(
             let mut protos = Vec::with_capacity(2);
             if let Some(eff) = effective_rate(rate_0_to_1, fee_for_weight) {
                 protos.push(ProtoEdge {
-                    from: meta.tokens[0],
-                    to: meta.tokens[1],
+                    from: TokenId::evm(meta.tokens[0]),
+                    to: TokenId::evm(meta.tokens[1]),
                     pool_id: meta.id,
                     raw_rate: rate_0_to_1,
                     effective_rate: eff,
@@ -199,8 +200,8 @@ pub fn build_graph(
             }
             if let Some(eff) = effective_rate(rate_1_to_0, fee_for_weight) {
                 protos.push(ProtoEdge {
-                    from: meta.tokens[1],
-                    to: meta.tokens[0],
+                    from: TokenId::evm(meta.tokens[1]),
+                    to: TokenId::evm(meta.tokens[0]),
                     pool_id: meta.id,
                     raw_rate: rate_1_to_0,
                     effective_rate: eff,
@@ -258,12 +259,12 @@ pub fn build_graph(
 pub fn discover_candidates_from(
     graph: &PoolGraph,
     config: &TopologyConfig,
-    source: Address,
+    source: TokenId,
 ) -> Vec<CandidateCycle> {
     if graph.edges.is_empty() {
         return vec![];
     }
-    let mut by_from: HashMap<Address, Vec<usize>> = HashMap::new();
+    let mut by_from: HashMap<TokenId, Vec<usize>> = HashMap::new();
     for (i, e) in graph.edges.iter().enumerate() {
         by_from.entry(e.from).or_default().push(i);
     }
@@ -317,10 +318,10 @@ pub fn discover_candidates_from(
 #[allow(clippy::too_many_arguments)]
 fn dfs_cycles(
     graph: &PoolGraph,
-    by_from: &HashMap<Address, Vec<usize>>,
-    start: Address,
-    current: Address,
-    visited: &mut HashSet<Address>,
+    by_from: &HashMap<TokenId, Vec<usize>>,
+    start: TokenId,
+    current: TokenId,
+    visited: &mut HashSet<TokenId>,
     path_edges: &mut Vec<usize>,
     total_weight: f64,
     max_hops: usize,
@@ -491,7 +492,7 @@ mod tests {
         ];
         let cfg = TopologyConfig::unfiltered();
         let graph = build_graph(&pools, &cfg, &std::collections::HashMap::new());
-        let cycles = discover_candidates_from(&graph, &cfg, Address::repeat_byte(1));
+        let cycles = discover_candidates_from(&graph, &cfg, TokenId::evm(Address::repeat_byte(1)));
         assert!(!cycles.is_empty(), "expected at least one negative cycle");
         assert!(cycles.iter().all(|c| c.total_weight < 0.0));
     }
