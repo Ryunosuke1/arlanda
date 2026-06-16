@@ -117,6 +117,28 @@ pub enum Chain {
     Arc,
 }
 
+/// Ecosystem classification for a chain. Used as the single branch point for
+/// EVM vs Cosmos dispatch — callers branch on `chain.kind()` once rather than
+/// scattering per-chain match arms throughout the codebase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainKind {
+    Evm,
+    Cosmos,
+}
+
+impl Chain {
+    /// Return the ecosystem kind for this chain.
+    ///
+    /// New Cosmos chains add one match arm here (e.g. `Chain::Osmosis`);
+    /// everything else remains `Evm` via the catch-all arm.
+    pub fn kind(&self) -> ChainKind {
+        match self {
+            // Chain::Osmosis => ChainKind::Cosmos,  // uncommented in Task 9
+            _ => ChainKind::Evm,
+        }
+    }
+}
+
 /// In-range concentrated-liquidity floor predicate for the topology graph.
 ///
 /// V3, V4 and iZiSwap all expose the same uint128 active `liquidity` (L); a pool
@@ -1283,6 +1305,12 @@ mod tests {
     async fn test_engine_init() {
         let provider = ProviderBuilder::new().connect_http("http://localhost:8545".parse().unwrap());
         let _engine = Engine::new(provider);
+    }
+
+    #[test]
+    fn chain_kind_classifies() {
+        assert_eq!(Chain::Ethereum.kind(), ChainKind::Evm);
+        assert_eq!(Chain::Zksync.kind(), ChainKind::Evm);
     }
 
     use crate::pools::{UniswapV3Pool, UniswapV4Pool};
