@@ -560,6 +560,27 @@ pub const TEMPO_TESTNET_CONFIG: ChainConfig = ChainConfig {
     dexes: &[], // verify testnet DEX deployments on-chain before wiring
 };
 
+// --- Osmosis mainnet (Cosmos SDK app-chain; chain id `osmosis-1`) ---
+//
+// Cosmos chain — NOT EVM. Pools are GAMM weighted-product AMMs read over the
+// LCD (REST) API; there is no Multicall3, no swap router, and no Uniswap-style
+// quoter. The `weth`/`usdc` Address fields are unused for Cosmos discovery
+// (which keys tokens on `TokenId::cosmos(denom)`); they are set to the zero
+// address as placeholders. The base/profit token is `uosmo` — resolved at the
+// engine layer as `TokenId::cosmos("uosmo")`. `default_rpc_endpoints[0]` holds
+// the LCD base URL (env-overridable via `OSMOSIS_LCD`); `dexes` is empty because
+// Cosmos discovery is dispatched on `Chain::kind() == Cosmos`, not via the
+// EVM `DexEntry`/`build_discoveries` registry.
+pub const OSMOSIS_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Osmosis,
+    weth: Address::ZERO,
+    usdc: Address::ZERO,
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://lcd.osmosis.zone"],
+    dexes: &[],
+};
+
 /// Get the configuration for a specific chain.
 pub fn get_config(chain: Chain) -> &'static ChainConfig {
     match chain {
@@ -579,6 +600,7 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Tempo => &TEMPO_CONFIG,
         Chain::TempoTestnet => &TEMPO_TESTNET_CONFIG,
         Chain::Arc => &ARC_CONFIG,
+        Chain::Osmosis => &OSMOSIS_CONFIG,
     }
 }
 

@@ -116,6 +116,11 @@ pub enum Chain {
     /// (the onchain_v3 discovery already does; set `V3_FROM_BLOCK` for a fast
     /// partial scan on the ~45.7M-block head).
     Arc,
+    /// Osmosis mainnet (Cosmos SDK app-chain; chain id `osmosis-1`). NOT EVM —
+    /// pools are GAMM weighted-product AMMs read over the LCD (REST) API rather
+    /// than via alloy/Multicall3. Classified [`ChainKind::Cosmos`] so the engine
+    /// routes discovery through the LCD path instead of the on-chain enumerator.
+    Osmosis,
 }
 
 /// Ecosystem classification for a chain. Used as the single branch point for
@@ -134,7 +139,7 @@ impl Chain {
     /// everything else remains `Evm` via the catch-all arm.
     pub fn kind(&self) -> ChainKind {
         match self {
-            // Chain::Osmosis => ChainKind::Cosmos,  // uncommented in Task 9
+            Chain::Osmosis => ChainKind::Cosmos,
             _ => ChainKind::Evm,
         }
     }
@@ -584,50 +589,95 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         Some((input, current))
     }
 
+    /// Cosmos discovery dispatch. Builds an LCD client for the chain and runs
+    /// the chain's REST pool discovery (Osmosis GAMM today). Returns the raw
+    /// pool set; the shared BFS/refresh in [`Self::discover_topology`] handles
+    /// the rest. Errors are logged and degrade to an empty set so the engine
+    /// loop keeps running.
+    async fn discover_cosmos(&self, chain: Chain) -> Vec<AnyPool> {
+        let config = crate::constants::get_config(chain);
+        // LCD base URL: env override `OSMOSIS_LCD` else the config's first
+        // endpoint (which for a Cosmos config holds the LCD base URL).
+        let lcd_base = std::env::var("OSMOSIS_LCD")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| config.default_rpc_endpoints.first().copied().unwrap_or("").to_string());
+        let client = crate::cosmos::client::CosmosLcdClient::new(&lcd_base);
+        match chain {
+            Chain::Osmosis => match crate::cosmos::osmosis::discovery::discover_osmosis_gamm(&client).await {
+                Ok(pools) => pools,
+                Err(e) => {
+                    tracing::warn!("osmosis discovery failed: {e} — continuing with empty set");
+                    vec![]
+                }
+            },
+            _ => {
+                tracing::warn!("discover_cosmos called for non-Cosmos chain {:?}", chain);
+                vec![]
+            }
+        }
+    }
+
     /// Discovery + dedup + BFS reachability filter. Returns the unrefreshed
     /// pool set (reserves are stale; caller refreshes). Cacheable across calls
     /// because pool topology rarely changes.
     async fn discover_topology(&self, chain: Chain, profit_token: TokenId) -> Vec<AnyPool> {
-        let provider = &self.enumerator.provider;
         let mut pools: Vec<AnyPool> = vec![];
 
-        let discovery_config = DiscoveryConfig::unfiltered();
-        for (i, discovery) in self.discovery_targets.iter().enumerate() {
-            match discovery.discover(provider, chain, &discovery_config).await {
-                Ok(discovered) => {
-                    tracing::info!("discovery[{}] produced {} pools", i, discovered.len());
-                    pools.extend(discovered);
+        // Single ecosystem branch point: Cosmos chains read pools over the LCD
+        // (REST) API; EVM chains use the on-chain discovery targets + enumerator.
+        match chain.kind() {
+            crate::engine::ChainKind::Cosmos => {
+                pools = self.discover_cosmos(chain).await;
+                tracing::info!("discovered pools: {} (cosmos LCD)", pools.len());
+            }
+            crate::engine::ChainKind::Evm => {
+                let provider = &self.enumerator.provider;
+                let discovery_config = DiscoveryConfig::unfiltered();
+                for (i, discovery) in self.discovery_targets.iter().enumerate() {
+                    match discovery.discover(provider, chain, &discovery_config).await {
+                        Ok(discovered) => {
+                            tracing::info!("discovery[{}] produced {} pools", i, discovered.len());
+                            pools.extend(discovered);
+                        }
+                        Err(e) => {
+                            tracing::warn!("discovery[{}] failed: {} — continuing", i, e);
+                        }
+                    }
                 }
-                Err(e) => {
-                    tracing::warn!("discovery[{}] failed: {} — continuing", i, e);
-                }
+                tracing::info!("discovered pools: {}", pools.len());
+
+                // Deduplicate: if same pool_id appears as both V2 and V3, keep V3.
+                let mut seen: HashSet<Address> = HashSet::new();
+                pools.retain(|p| {
+                    let id = p.metadata().id;
+                    let is_v2 = matches!(p, AnyPool::UniswapV2(_));
+                    if is_v2 && seen.contains(&id) {
+                        false
+                    } else {
+                        seen.insert(id);
+                        true
+                    }
+                });
             }
         }
-        tracing::info!("discovered pools: {}", pools.len());
-
-        // Deduplicate: if same pool_id appears as both V2 and V3, keep V3.
-        let mut seen: HashSet<Address> = HashSet::new();
-        pools.retain(|p| {
-            let id = p.metadata().id;
-            let is_v2 = matches!(p, AnyPool::UniswapV2(_));
-            if is_v2 && seen.contains(&id) {
-                false
-            } else {
-                seen.insert(id);
-                true
-            }
-        });
         if pools.is_empty() {
             return vec![];
         }
 
         // BFS reachability from profit_token. Token-identity (TokenId) space so the
-        // reachability graph is ecosystem-agnostic; EVM pools key on their addresses.
+        // reachability graph is ecosystem-agnostic: EVM pools key on their addresses
+        // (TokenId::Evm) and Cosmos pools on their denoms (TokenId::Cosmos). Use
+        // `pool.tokens()` rather than `metadata().tokens` so the Cosmos placeholder
+        // addresses are not misread as EVM identities.
         let mut adj_list: HashMap<TokenId, Vec<TokenId>> = HashMap::new();
         for pool in &pools {
-            let meta = pool.metadata();
-            let t0 = TokenId::evm(meta.tokens[0]);
-            let t1 = TokenId::evm(meta.tokens[1]);
+            let toks = pool.tokens();
+            if toks.len() < 2 {
+                continue;
+            }
+            let t0 = toks[0];
+            let t1 = toks[1];
             adj_list.entry(t0).or_default().push(t1);
             adj_list.entry(t1).or_default().push(t0);
         }
@@ -645,8 +695,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             }
         }
         pools.retain(|pool| {
-            let meta = pool.metadata();
-            reachable.contains(&TokenId::evm(meta.tokens[0])) && reachable.contains(&TokenId::evm(meta.tokens[1]))
+            let toks = pool.tokens();
+            toks.len() >= 2 && reachable.contains(&toks[0]) && reachable.contains(&toks[1])
         });
         tracing::info!("pools after BFS filter: {} (reachable tokens: {})", pools.len(), reachable.len());
         pools
@@ -1323,6 +1373,7 @@ mod tests {
     fn chain_kind_classifies() {
         assert_eq!(Chain::Ethereum.kind(), ChainKind::Evm);
         assert_eq!(Chain::Zksync.kind(), ChainKind::Evm);
+        assert_eq!(Chain::Osmosis.kind(), ChainKind::Cosmos);
     }
 
     use crate::pools::{UniswapV3Pool, UniswapV4Pool};
