@@ -2535,14 +2535,25 @@ async fn main() {
     // Clone provider before moving it into Engine — needed for eth_call later.
     let provider_for_tx = provider.clone();
 
-    // Profit (base) token identity. Parsed from an EVM address literal; every
-    // current chain is EVM so this is always a `TokenId::Evm`.
-    let profit_token: TokenId = TokenId::evm(
-        std::env::var("PROFIT_TOKEN")
-            .ok()
-            .and_then(|s| s.parse::<Address>().ok())
-            .unwrap_or(config.weth),
-    );
+    // Profit (base) token identity. EVM chains key on an `Address` literal
+    // (`PROFIT_TOKEN`, default `config.weth`); Cosmos chains key on a denom
+    // (`PROFIT_DENOM`, default `uosmo`) so the BFS/loop-solver — which lives in
+    // shared `TokenId` space — has a seed token that actually appears on the
+    // chain's pools.
+    let profit_token: TokenId = match chain.kind() {
+        arlanda::engine::ChainKind::Cosmos => TokenId::cosmos(
+            &std::env::var("PROFIT_DENOM")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "uosmo".to_string()),
+        ),
+        arlanda::engine::ChainKind::Evm => TokenId::evm(
+            std::env::var("PROFIT_TOKEN")
+                .ok()
+                .and_then(|s| s.parse::<Address>().ok())
+                .unwrap_or(config.weth),
+        ),
+    };
 
     let mut engine = Engine::new(provider);
     wire_discovery(&mut engine, config, chain);
@@ -2629,6 +2640,25 @@ async fn main() {
     // --- Background route updater mode (BG_ROUTE_LOOP=1) ---
     if std::env::var("BG_ROUTE_LOOP").is_ok() {
         run_background_mode(engine, chain, profit_token).await;
+        return;
+    }
+
+    // --- Cosmos chains: off-chain analytic detection only -----------------------
+    // The EVM routing/validation/execution path (`find_best_route` ->
+    // `route_from_topology`) builds revm + executor calldata against EVM token
+    // identities and asserts `chain.kind() == Evm`. Cosmos pools key on denoms
+    // (`TokenId::Cosmos`) and have no executor, so we run the shared loop solver
+    // analytically (closed-form GAMM) and report the candidate cycle count.
+    if chain.kind() == arlanda::engine::ChainKind::Cosmos {
+        let tick = engine.analytic_tick(chain, profit_token).await;
+        tracing::info!(
+            "loop solver produced {} candidate cycles ({} profitable, best analytic profit {} wei)",
+            tick.n_cycles, tick.n_profitable, tick.best_profit_wei
+        );
+        println!(
+            "Cosmos analytic tick: candidate_cycles={} profitable={} best_profit_wei={} best_input={}",
+            tick.n_cycles, tick.n_profitable, tick.best_profit_wei, tick.best_input
+        );
         return;
     }
 

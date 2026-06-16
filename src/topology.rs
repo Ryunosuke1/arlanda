@@ -152,10 +152,23 @@ pub fn build_graph(
                 return (None, Vec::new());
             }
 
+            // Token identity comes from `pool.tokens()` (the ecosystem-agnostic
+            // `TokenId` accessor), NOT `meta.tokens` (raw `Address`): Cosmos pools
+            // key on interned denoms (`TokenId::Cosmos`) and carry only an EVM
+            // placeholder address in `meta.tokens`, so keying off `meta` would
+            // collapse every Cosmos pool onto a single zero-address node. The
+            // accessor preserves the same index order as `meta.tokens`, so the
+            // decimals/rate math below (which reads `meta`) stays aligned.
+            let tk = pool.tokens();
+            if tk.len() != 2 {
+                return (None, Vec::new());
+            }
+            let (tok0, tok1) = (tk[0], tk[1]);
+
             // Token endpoints are recorded as soon as the pool clears the
             // reserves check (matching the original ordering), independent of
             // whether either directed edge survives the fee/finite checks.
-            let tokens = Some((TokenId::evm(meta.tokens[0]), TokenId::evm(meta.tokens[1])));
+            let tokens = Some((tok0, tok1));
 
             // Edge rate = the MARGINAL (spot) price, not a probe-swap average.
             // `reserves()` returns the curve's local virtual reserves, so r1/r0
@@ -190,8 +203,8 @@ pub fn build_graph(
             let mut protos = Vec::with_capacity(2);
             if let Some(eff) = effective_rate(rate_0_to_1, fee_for_weight) {
                 protos.push(ProtoEdge {
-                    from: TokenId::evm(meta.tokens[0]),
-                    to: TokenId::evm(meta.tokens[1]),
+                    from: tok0,
+                    to: tok1,
                     pool_id: meta.id,
                     raw_rate: rate_0_to_1,
                     effective_rate: eff,
@@ -200,8 +213,8 @@ pub fn build_graph(
             }
             if let Some(eff) = effective_rate(rate_1_to_0, fee_for_weight) {
                 protos.push(ProtoEdge {
-                    from: TokenId::evm(meta.tokens[1]),
-                    to: TokenId::evm(meta.tokens[0]),
+                    from: tok1,
+                    to: tok0,
                     pool_id: meta.id,
                     raw_rate: rate_1_to_0,
                     effective_rate: eff,

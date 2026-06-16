@@ -156,10 +156,16 @@ pub async fn discover_osmosis_gamm(
         let resp: PoolsResp = client.get_json(&path).await?;
 
         for raw in &resp.pools {
-            // Skip obvious non-balancer types early when the type tag is present.
+            // Skip the pool models we explicitly do not model when the type tag
+            // is present. Classic GAMM balancer pools carry the bare
+            // `/osmosis.gamm.v1beta1.Pool` type (no "balancer" substring), so we
+            // reject by the known non-modeled markers rather than requiring a
+            // positive "balancer" match — `build_pool` then validates the
+            // 2-asset weighted shape for anything that survives.
             if let Some(t) = &raw.type_url {
-                if !t.to_lowercase().contains("balancer") {
-                    // Stableswap / concentrated-liquidity / unknown — not modeled here.
+                let tl = t.to_lowercase();
+                if tl.contains("concentratedliquidity") || tl.contains("stableswap") {
+                    // Concentrated-liquidity / stableswap — not modeled here.
                     continue;
                 }
             }
