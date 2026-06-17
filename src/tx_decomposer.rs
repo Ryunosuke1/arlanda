@@ -121,6 +121,44 @@ pub fn analytic_optimal_input(
             }
             continue;
         }
+        // Osmosis concentrated-liquidity (V3-style) leg. The single-tick virtual
+        // reserves (x = L/sqrtP, y = L·sqrtP) make the in-range curve EXACTLY the
+        // constant-product Möbius `out = γ·R_out·x/(R_in + γ·x)` — same as a V2
+        // leg, no numeric fallback needed. (Tick crossings are deferred to the
+        // confirm-time LCD estimate, like every CL/V3 venue here.)
+        if let crate::pool::AnyPool::Cosmos(crate::pool::CosmosPool::OsmosisCl(cl)) = pool {
+            let in_idx = if cl.token0 == leg.token_in {
+                0usize
+            } else if cl.token1 == leg.token_in {
+                1usize
+            } else {
+                return None;
+            };
+            let sp = cl.sqrt_price;
+            let liq = cl.liquidity;
+            if !(sp > 0.0 && liq > 0.0) {
+                return None;
+            }
+            // Virtual reserves: token0 = L/sqrtP, token1 = L·sqrtP.
+            let (vx, vy) = (liq / sp, liq * sp);
+            let (r_in, r_out) = if in_idx == 0 { (vx, vy) } else { (vy, vx) };
+            if !(r_in > 0.0 && r_out > 0.0 && r_in.is_finite() && r_out.is_finite()) {
+                return None;
+            }
+            let gamma = (1.0 - cl.swap_fee_bps as f64 / 10_000.0).max(0.0);
+            if gamma <= 0.0 {
+                return None;
+            }
+            let (p, q, rr) = (gamma * r_out, gamma, r_in);
+            let a_old = a;
+            a = p * a_old;
+            b = q * a_old + rr * b;
+            c *= rr;
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                return None;
+            }
+            continue;
+        }
         // Only constant-product / concentrated-liquidity legs are Möbius beyond this.
         // iZiSwap (DL-AMM) and Maverick (bin AMM) both expose a `reserves()` in the
         // right form — iZiSwap as V3-style virtual reserves (sqrtPrice·liquidity),
@@ -265,6 +303,10 @@ fn cycle_out_exact(cycle: &[TradeInstruction], pools: &[AnyPool], x: f64) -> f64
             return 0.0;
         };
         match pool {
+            AnyPool::Cosmos(crate::pool::CosmosPool::OsmosisCl(cl)) => {
+                let in_idx = if cl.token0 == leg.token_in { 0 } else { 1 };
+                amt = cl.quote_out(in_idx, amt.max(0.0) as u128) as f64;
+            }
             AnyPool::Cosmos(crate::pool::CosmosPool::OsmosisGamm(g)) => {
                 if g.assets.len() != 2 {
                     return 0.0;

@@ -82,6 +82,7 @@ use crate::pools::{UniswapV2Pool, UniswapV3Pool, UniswapV4Pool, CurvePool, Ident
     VelodromeSlipstreamPool, KlaySwapPool, BalancerPool, LiquidationPool,
     IziSwapPool, MaverickPool
 };
+use crate::cosmos::osmosis::cl::OsmosisClPool;
 use crate::cosmos::osmosis::gamm::OsmosisGammPool;
 
 /// A Cosmos-ecosystem pool. Cosmos pools key their tokens on interned denoms
@@ -92,6 +93,9 @@ use crate::cosmos::osmosis::gamm::OsmosisGammPool;
 #[derive(Debug, Clone)]
 pub enum CosmosPool {
     OsmosisGamm(OsmosisGammPool),
+    /// Osmosis concentrated-liquidity (V3-style) pool; quoted via the
+    /// single-tick virtual-reserve approximation for cycle-finding.
+    OsmosisCl(OsmosisClPool),
 }
 
 #[derive(Debug, Clone)]
@@ -202,6 +206,21 @@ impl AnyPool {
                     fee_ppm: p.swap_fee_bps * 100,
                 }
             }
+            // Osmosis CL: synthesize an `Address`-shaped id from the numeric pool
+            // id (same scheme as GAMM); real token identity lives in `tokens()`.
+            Self::Cosmos(CosmosPool::OsmosisCl(p)) => {
+                let mut id = [0u8; 20];
+                id[12..].copy_from_slice(&p.pool_id.to_be_bytes());
+                PoolMetadata {
+                    id: Address::from(id),
+                    dex_type: DexType::UniswapV3,
+                    tokens: [Address::ZERO, Address::ZERO],
+                    token0_decimals: p.decimals.0,
+                    token1_decimals: p.decimals.1,
+                    // swap fee bps → ppm (1 bp = 100 ppm).
+                    fee_ppm: p.swap_fee_bps * 100,
+                }
+            }
         }
     }
     pub fn pool_type(&self) -> PoolType {
@@ -225,6 +244,8 @@ impl AnyPool {
             Self::Maverick(p) => p.pool_type(),
             // GAMM weighted-product pools are AMMs.
             Self::Cosmos(CosmosPool::OsmosisGamm(_)) => PoolType::AMM,
+            // CL pools are AMMs.
+            Self::Cosmos(CosmosPool::OsmosisCl(_)) => PoolType::AMM,
         }
     }
     pub fn is_stale(&self) -> bool {
@@ -248,6 +269,7 @@ impl AnyPool {
             Self::Maverick(p) => p.is_stale(),
             // Cosmos pools are refreshed wholesale by LCD discovery; never stale here.
             Self::Cosmos(CosmosPool::OsmosisGamm(_)) => false,
+            Self::Cosmos(CosmosPool::OsmosisCl(_)) => false,
         }
     }
     pub fn reserves(&self) -> (U256, U256) {
@@ -273,6 +295,16 @@ impl AnyPool {
                 let r = |i: usize| p.assets.get(i).map(|a| U256::from(a.reserve)).unwrap_or(U256::ZERO);
                 (r(0), r(1))
             }
+            // V3-style virtual reserves (unscaled sqrtP): x = L/sqrtP, y = L·sqrtP.
+            Self::Cosmos(CosmosPool::OsmosisCl(p)) => {
+                if p.liquidity <= 0.0 || p.sqrt_price <= 0.0 {
+                    return (U256::ZERO, U256::ZERO);
+                }
+                let x = (p.liquidity / p.sqrt_price).max(0.0);
+                let y = (p.liquidity * p.sqrt_price).max(0.0);
+                let to_u256 = |v: f64| if v.is_finite() { U256::from(v as u128) } else { U256::ZERO };
+                (to_u256(x), to_u256(y))
+            }
         }
     }
     pub fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
@@ -297,6 +329,8 @@ impl AnyPool {
             // GAMM legs are sized by the analytic (Task 8), not this price-delta
             // heuristic; return neutral so the Cosmos path is a no-op here.
             Self::Cosmos(CosmosPool::OsmosisGamm(_)) => (0.0, 0.0),
+            // CL legs are sized by the analytic seed + numeric optimize; no-op here.
+            Self::Cosmos(CosmosPool::OsmosisCl(_)) => (0.0, 0.0),
         }
     }
 
@@ -321,6 +355,8 @@ impl AnyPool {
             Self::Maverick(p) => p.tokens(),
             // The real (interned Cosmos denom) token identities live on the GAMM assets.
             Self::Cosmos(CosmosPool::OsmosisGamm(p)) => p.assets.iter().map(|a| a.token).collect(),
+            // CL pools carry token0/token1 directly as interned denoms.
+            Self::Cosmos(CosmosPool::OsmosisCl(p)) => vec![p.token0, p.token1],
         }
     }
 
@@ -346,6 +382,7 @@ impl AnyPool {
             // No EVM provider refresh — Cosmos pools are refreshed wholesale by
             // LCD discovery, so this is a no-op.
             Self::Cosmos(CosmosPool::OsmosisGamm(_)) => Ok(()),
+            Self::Cosmos(CosmosPool::OsmosisCl(_)) => Ok(()),
         }
     }
 
