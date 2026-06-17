@@ -272,32 +272,62 @@ pub fn analytic_optimal_input(
     if !(x_star.is_finite() && x_star > 0.0) || x_star >= 1.79e308 {
         return None;
     }
-    // General-weight GAMM leg present: the composite Möbius is only a first-order
-    // model, so optimize the EXACT composed cycle numerically. Seed at the Möbius
-    // x_star and refine: a coarse geometric sweep to bracket the peak, then a
-    // golden-section search on the bracket. The cap (if any) bounds the domain.
+    // General-weight GAMM / stableswap leg present: the composite Möbius is only a
+    // first-order model, so optimize the EXACT composed cycle numerically. Seed at
+    // the Möbius x_star and refine: a coarse geometric sweep to bracket the peak,
+    // then a golden-section search on the bracket. The cap (if any) bounds the
+    // domain.
+    //
+    // The marginal-slope seed can be a poor *scale* estimate, esp. for stableswap:
+    // the Solidly curve stays near 1:1 well past where a constant-product curve
+    // would have priced in the arb, so the true optimum can sit far ABOVE the seed.
+    // We therefore use a wide initial window and, if the coarse sweep's best lands
+    // on the upper edge, expand the window outward and re-sweep until the peak is
+    // interior (or the cap / a finite-arithmetic guard stops us).
     if needs_numeric {
-        let upper = match cap_on_x {
-            Some(cap) if cap > 0.0 => cap.min(x_star * 16.0),
-            _ => x_star * 16.0,
-        };
-        let lower = (x_star / 16.0).max(1.0);
-        if !(upper.is_finite() && upper > lower) {
-            return None;
-        }
         let profit_at = |x: f64| -> f64 { cycle_out_exact(cycle, pools, x) - x };
-        // Coarse geometric sweep to bracket the argmax.
-        let n = 64usize;
-        let ratio = upper / lower;
+        let cap_upper = match cap_on_x {
+            Some(cap) if cap > 0.0 => Some(cap),
+            _ => None,
+        };
+        let lower = (x_star / 64.0).max(1.0);
+        // Coarse geometric sweep to bracket the argmax; widen the upper bound and
+        // re-sweep while the best sits on the top edge (peak not yet bracketed).
+        let n = 96usize;
+        let mut upper = match cap_upper {
+            Some(cap) => cap.min(x_star * 64.0),
+            None => x_star * 64.0,
+        };
         let (mut bx, mut bp) = (lower, profit_at(lower));
-        for k in 1..=n {
-            let t = k as f64 / n as f64;
-            let x = lower * ratio.powf(t);
-            let p = profit_at(x);
-            if p > bp {
-                bp = p;
-                bx = x;
+        let mut ratio = 1.0f64;
+        for _ in 0..8 {
+            if !(upper.is_finite() && upper > lower) {
+                return None;
             }
+            ratio = upper / lower;
+            bx = lower;
+            bp = profit_at(lower);
+            let mut edge_k = 0usize;
+            for k in 1..=n {
+                let t = k as f64 / n as f64;
+                let x = lower * ratio.powf(t);
+                let p = profit_at(x);
+                if p > bp {
+                    bp = p;
+                    bx = x;
+                    edge_k = k;
+                }
+            }
+            // Peak interior, or we've hit the liquidation cap → stop widening.
+            let at_cap = cap_upper.is_some_and(|cap| upper >= cap);
+            if edge_k < n || at_cap {
+                break;
+            }
+            let next = upper * 64.0;
+            upper = match cap_upper {
+                Some(cap) => cap.min(next),
+                None => next,
+            };
         }
         // Golden-section refine around the best grid point's neighbours.
         let step = ratio.powf(1.0 / n as f64);
@@ -945,6 +975,174 @@ mod tests {
         assert!(p_star >= best - best.abs() * 5e-3 - 4.0,
             "analytic p_star={p_star} below sweep best={best} (best_x={best_x}, x*={xs})");
         // And the predicted profit is in the same ballpark as realized.
+        assert!((p_star - pred).abs() <= pred.abs() * 1e-2 + 8.0,
+            "pred={pred} actual={p_star}");
+    }
+
+    // --- Osmosis concentrated-liquidity (V3-style) analytic-optimum tests ---
+
+    use crate::cosmos::osmosis::cl::OsmosisClPool;
+
+    /// Build a CL pool with explicit numeric `pool_id`, token0/token1 denoms,
+    /// `sqrt_price`, `liquidity`, and swap fee. `pool_id` drives `metadata().id`.
+    fn cl(
+        pool_id: u64,
+        d0: &str,
+        d1: &str,
+        sqrt_price: f64,
+        liquidity: f64,
+        fee_bps: u32,
+    ) -> AnyPool {
+        AnyPool::Cosmos(CosmosPool::OsmosisCl(OsmosisClPool {
+            pool_id,
+            token0: TokenId::cosmos(d0),
+            token1: TokenId::cosmos(d1),
+            sqrt_price,
+            liquidity,
+            tick_spacing: 100,
+            swap_fee_bps: fee_bps,
+            decimals: (6, 6),
+        }))
+    }
+
+    /// Exact cycle output for a CL cycle at input `x` (base units), composing each
+    /// leg's `quote_out`. Mirrors what an on-chain probe would compute.
+    fn cl_cycle_out(cycle: &[TradeInstruction], pools: &[AnyPool], x: f64) -> f64 {
+        let mut amt = x.max(0.0) as u128;
+        for l in cycle {
+            let pool = pools.iter().find(|p| p.metadata().id == l.pool_id).unwrap();
+            let AnyPool::Cosmos(CosmosPool::OsmosisCl(c)) = pool else { panic!() };
+            let in_idx = if c.token0 == l.token_in { 0 } else { 1 };
+            amt = c.quote_out(in_idx, amt);
+        }
+        amt as f64
+    }
+
+    /// A 2-leg CL cycle. CL's single-tick virtual reserves make each leg an EXACT
+    /// constant-product Möbius, so the analytic optimum must be the argmax of the
+    /// exact CL cycle profit (matches a numeric sweep, no fallback needed).
+    #[test]
+    fn test_cl_optimum_matches_sweep() {
+        // Pool A: uA(token0) -> uB(token1) at P=1 (sqrtP=1), deep liquidity.
+        // Pool B: uB(token0) -> uA(token1) at P=1.1 (uA cheaper here) -> round-trip arb.
+        let liq = 1.0e15_f64;
+        let pools = vec![
+            cl(301, "uA", "uB", 1.0, liq, 20),
+            cl(302, "uB", "uA", 1.1f64.sqrt(), liq, 20),
+        ];
+        let cycle = vec![gamm_leg(301, "uA", "uB"), gamm_leg(302, "uB", "uA")];
+
+        let (x_star, pred) = analytic_optimal_input(&cycle, &pools)
+            .expect("profitable CL cycle must yield an optimum");
+        let xs = u256_to_f64(x_star);
+        assert!(xs > 0.0);
+
+        let p_star = cl_cycle_out(&cycle, &pools, xs) - xs;
+        assert!(p_star > 0.0, "profit at x* must be positive (got {p_star})");
+
+        // Brute-force numeric sweep over a wide geometric ladder; the analytic x*
+        // must be within a small tolerance of the true sweep maximum.
+        let mut best = f64::NEG_INFINITY;
+        let mut best_x = 0.0;
+        let lo = (xs / 16.0).max(1.0);
+        let n = 4000usize;
+        for k in 0..=n {
+            let t = k as f64 / n as f64;
+            let x = lo * (16.0 * xs / lo).powf(t);
+            let p = cl_cycle_out(&cycle, &pools, x) - x;
+            if p > best {
+                best = p;
+                best_x = x;
+            }
+        }
+        assert!(best > 0.0, "sweep found no profit");
+        assert!(p_star >= best - best.abs() * 5e-3 - 4.0,
+            "analytic p_star={p_star} below sweep best={best} (best_x={best_x}, x*={xs})");
+        // Möbius predicted profit tracks the exact CL profit at x* (rounding tol).
+        assert!((p_star - pred).abs() <= pred.abs() * 1e-3 + 4.0,
+            "pred={pred} actual={p_star}");
+    }
+
+    // --- Osmosis stableswap (Solidly scaled-invariant) analytic-optimum tests ---
+
+    use crate::cosmos::osmosis::stableswap::{OsmosisStablePool, StableAsset};
+
+    /// Build a 2-asset stableswap pool with explicit numeric `pool_id`, denoms,
+    /// reserves, scaling factors, and swap fee. `pool_id` drives `metadata().id`.
+    #[allow(clippy::too_many_arguments)] // test factory needs all stable params for both asset slots
+    fn stable(
+        pool_id: u64,
+        d_in: &str,
+        r_in: u128,
+        sf_in: u64,
+        d_out: &str,
+        r_out: u128,
+        sf_out: u64,
+        fee_bps: u32,
+    ) -> AnyPool {
+        AnyPool::Cosmos(CosmosPool::OsmosisStable(OsmosisStablePool {
+            pool_id,
+            assets: vec![
+                StableAsset { token: TokenId::cosmos(d_in), reserve: r_in, scaling_factor: sf_in, exponent: 6 },
+                StableAsset { token: TokenId::cosmos(d_out), reserve: r_out, scaling_factor: sf_out, exponent: 6 },
+            ],
+            swap_fee_bps: fee_bps,
+        }))
+    }
+
+    /// Exact cycle output for a stableswap cycle at input `x` (base units),
+    /// composing each leg's `quote_out`. Mirrors an on-chain probe.
+    fn stable_cycle_out(cycle: &[TradeInstruction], pools: &[AnyPool], x: f64) -> f64 {
+        let mut amt = x.max(0.0) as u128;
+        for l in cycle {
+            let pool = pools.iter().find(|p| p.metadata().id == l.pool_id).unwrap();
+            let AnyPool::Cosmos(CosmosPool::OsmosisStable(s)) = pool else { panic!() };
+            let in_idx = if s.assets[0].token == l.token_in { 0 } else { 1 };
+            amt = s.quote_out(in_idx, amt);
+        }
+        amt as f64
+    }
+
+    /// A 2-leg stableswap cycle. The Solidly invariant is NOT a clean Möbius, so
+    /// the numeric fallback optimum must match a brute-force numeric sweep maximum.
+    #[test]
+    fn test_stable_optimum_matches_sweep() {
+        // Pool A: uA balanced with uB (symmetric, ~1:1). Pool B: uB->uA where the
+        // uA side is richer, so the round trip uA->uB->uA clears an arb.
+        let r: u128 = 1_000_000_000_000; // 1e12 base units
+        let pools = vec![
+            stable(401, "uA", r, 1, "uB", r, 1, 5),
+            stable(402, "uB", r, 1, "uA", 12 * r / 10, 1, 5),
+        ];
+        let cycle = vec![gamm_leg(401, "uA", "uB"), gamm_leg(402, "uB", "uA")];
+
+        let (x_star, pred) = analytic_optimal_input(&cycle, &pools)
+            .expect("profitable stableswap cycle must yield an optimum");
+        let xs = u256_to_f64(x_star);
+        assert!(xs > 0.0);
+        let p_star = stable_cycle_out(&cycle, &pools, xs) - xs;
+        assert!(p_star > 0.0, "profit at x* must be positive (got {p_star})");
+
+        // Brute-force numeric sweep over a wide geometric ladder; x* must be within
+        // a small tolerance of the true sweep maximum.
+        let mut best = f64::NEG_INFINITY;
+        let mut best_x = 0.0;
+        let lo = (xs / 16.0).max(1.0);
+        let n = 4000usize;
+        for k in 0..=n {
+            let t = k as f64 / n as f64;
+            let x = lo * (16.0 * xs / lo).powf(t);
+            let p = stable_cycle_out(&cycle, &pools, x) - x;
+            if p > best {
+                best = p;
+                best_x = x;
+            }
+        }
+        assert!(best > 0.0, "sweep found no profit");
+        // Analytic optimum profit within 0.5% of the sweep best.
+        assert!(p_star >= best - best.abs() * 5e-3 - 4.0,
+            "analytic p_star={p_star} below sweep best={best} (best_x={best_x}, x*={xs})");
+        // Predicted profit in the same ballpark as realized.
         assert!((p_star - pred).abs() <= pred.abs() * 1e-2 + 8.0,
             "pred={pred} actual={p_star}");
     }
