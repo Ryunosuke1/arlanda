@@ -19,6 +19,7 @@ use serde::Deserialize;
 
 use crate::cosmos::client::CosmosLcdClient;
 use crate::cosmos::osmosis::gamm::{GammAsset, OsmosisGammPool};
+use crate::cosmos::osmosis::stableswap::{OsmosisStablePool, StableAsset};
 use crate::errors::ArlandaError;
 use crate::pool::{AnyPool, CosmosPool};
 use crate::token_id::TokenId;
@@ -59,6 +60,13 @@ struct RawPool {
     pool_params: Option<PoolParams>,
     #[serde(default)]
     pool_assets: Vec<PoolAsset>,
+    /// Stableswap pools list their reserves here (a plain coin array) instead of
+    /// the weighted `pool_assets`.
+    #[serde(default)]
+    pool_liquidity: Vec<Coin>,
+    /// Per-asset scaling factors for stableswap pools (`sdk.Uint` strings).
+    #[serde(default)]
+    scaling_factors: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -127,6 +135,41 @@ fn build_pool(raw: &RawPool) -> Option<OsmosisGammPool> {
     })
 }
 
+/// Build a single [`OsmosisStablePool`] from a raw LCD row, or `None` if the row
+/// is not a usable 2-asset stableswap pool. Stableswap pools carry their
+/// reserves in `pool_liquidity` and a parallel `scaling_factors` array.
+fn build_stable_pool(raw: &RawPool) -> Option<OsmosisStablePool> {
+    // We model the 2-asset stableswap shape.
+    if raw.pool_liquidity.len() != 2 || raw.scaling_factors.len() != 2 {
+        return None;
+    }
+    let pool_id: u64 = raw.id.as_deref()?.parse().ok()?;
+    let swap_fee_bps = swap_fee_bps(raw.pool_params.as_ref()?.swap_fee.as_deref()?)?;
+
+    let mut assets = Vec::with_capacity(2);
+    for (i, c) in raw.pool_liquidity.iter().enumerate() {
+        let reserve: u128 = c.amount.parse().ok()?;
+        let scaling_factor: u64 = raw.scaling_factors[i].parse().ok()?;
+        if scaling_factor == 0 {
+            return None;
+        }
+        assets.push(StableAsset {
+            token: TokenId::cosmos(&c.denom),
+            reserve,
+            scaling_factor,
+            // Denom exponent is not on the pools endpoint; the closed-form quote
+            // works in scaled reserve units and does not need it.
+            exponent: 0,
+        });
+    }
+
+    Some(OsmosisStablePool {
+        pool_id,
+        assets,
+        swap_fee_bps,
+    })
+}
+
 /// Discover Osmosis GAMM (balancer) pools from an LCD endpoint.
 ///
 /// Pages through the pool list, keeps 2-asset weighted pools whose reserves on
@@ -164,8 +207,18 @@ pub async fn discover_osmosis_gamm(
             // 2-asset weighted shape for anything that survives.
             if let Some(t) = &raw.type_url {
                 let tl = t.to_lowercase();
-                if tl.contains("concentratedliquidity") || tl.contains("stableswap") {
-                    // Concentrated-liquidity / stableswap — not modeled here.
+                if tl.contains("concentratedliquidity") {
+                    // Concentrated-liquidity — discovered via its own endpoint.
+                    continue;
+                }
+                if tl.contains("stableswap") {
+                    // Stableswap — modeled via the Solidly scaled-invariant quote.
+                    if let Some(pool) = build_stable_pool(raw) {
+                        let clears = pool.assets.iter().all(|a| a.reserve >= min_liquidity);
+                        if clears {
+                            out.push(AnyPool::Cosmos(CosmosPool::OsmosisStable(pool)));
+                        }
+                    }
                     continue;
                 }
             }
@@ -238,6 +291,8 @@ mod tests {
                     weight: Some("536870912000000".into()),
                 },
             ],
+            pool_liquidity: vec![],
+            scaling_factors: vec![],
         };
         let p = build_pool(&raw).expect("balancer row should build");
         assert_eq!(p.pool_id, 1);
@@ -254,8 +309,46 @@ mod tests {
             id: Some("9".into()),
             pool_params: None,
             pool_assets: vec![],
+            pool_liquidity: vec![],
+            scaling_factors: vec![],
         };
         assert!(build_pool(&raw).is_none());
+    }
+
+    /// A stableswap row builds via `build_stable_pool` (reserves from
+    /// `pool_liquidity`, scaling from `scaling_factors`).
+    #[test]
+    fn build_stable_pool_decodes_stableswap_row() {
+        let raw = RawPool {
+            type_url: Some("/osmosis.gamm.poolmodels.stableswap.v1beta1.Pool".into()),
+            id: Some("1212".into()),
+            pool_params: Some(PoolParams {
+                swap_fee: Some("0.000500000000000000".into()),
+            }),
+            pool_assets: vec![],
+            pool_liquidity: vec![
+                Coin {
+                    denom: "ibc/USDC".into(),
+                    amount: "5000000000".into(),
+                },
+                Coin {
+                    denom: "ibc/USDT".into(),
+                    amount: "5100000000".into(),
+                },
+            ],
+            scaling_factors: vec!["1".into(), "1".into()],
+        };
+        let p = build_stable_pool(&raw).expect("stableswap row should build");
+        assert_eq!(p.pool_id, 1212);
+        assert_eq!(p.swap_fee_bps, 5);
+        assert_eq!(p.assets.len(), 2);
+        assert_eq!(p.assets[0].token, TokenId::cosmos("ibc/USDC"));
+        assert_eq!(p.assets[0].reserve, 5_000_000_000);
+        assert_eq!(p.assets[0].scaling_factor, 1);
+        // Classic balancer builder rejects a stableswap row (no pool_assets).
+        assert!(build_pool(&raw).is_none());
+        // Near-symmetric stable pool quotes ~1:1.
+        assert!(p.quote_out(0, 1_000_000) > 990_000);
     }
 
     #[test]

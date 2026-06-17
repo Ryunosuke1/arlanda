@@ -84,6 +84,7 @@ use crate::pools::{UniswapV2Pool, UniswapV3Pool, UniswapV4Pool, CurvePool, Ident
 };
 use crate::cosmos::osmosis::cl::OsmosisClPool;
 use crate::cosmos::osmosis::gamm::OsmosisGammPool;
+use crate::cosmos::osmosis::stableswap::OsmosisStablePool;
 
 /// A Cosmos-ecosystem pool. Cosmos pools key their tokens on interned denoms
 /// (`TokenId::Cosmos`) and are quoted through the shared analytic/loop-solver
@@ -96,6 +97,9 @@ pub enum CosmosPool {
     /// Osmosis concentrated-liquidity (V3-style) pool; quoted via the
     /// single-tick virtual-reserve approximation for cycle-finding.
     OsmosisCl(OsmosisClPool),
+    /// Osmosis stableswap pool; quoted via the Solidly scaled-invariant
+    /// closed form.
+    OsmosisStable(OsmosisStablePool),
 }
 
 #[derive(Debug, Clone)]
@@ -221,6 +225,23 @@ impl AnyPool {
                     fee_ppm: p.swap_fee_bps * 100,
                 }
             }
+            // Osmosis stableswap: synthesize an `Address`-shaped id from the
+            // numeric pool id (same scheme as GAMM); real token identity lives
+            // in `tokens()`.
+            Self::Cosmos(CosmosPool::OsmosisStable(p)) => {
+                let mut id = [0u8; 20];
+                id[12..].copy_from_slice(&p.pool_id.to_be_bytes());
+                let dec = |i: usize| p.assets.get(i).map(|a| a.exponent).unwrap_or(0);
+                PoolMetadata {
+                    id: Address::from(id),
+                    dex_type: DexType::Curve,
+                    tokens: [Address::ZERO, Address::ZERO],
+                    token0_decimals: dec(0),
+                    token1_decimals: dec(1),
+                    // swap fee bps → ppm (1 bp = 100 ppm).
+                    fee_ppm: p.swap_fee_bps * 100,
+                }
+            }
         }
     }
     pub fn pool_type(&self) -> PoolType {
@@ -246,6 +267,8 @@ impl AnyPool {
             Self::Cosmos(CosmosPool::OsmosisGamm(_)) => PoolType::AMM,
             // CL pools are AMMs.
             Self::Cosmos(CosmosPool::OsmosisCl(_)) => PoolType::AMM,
+            // Stableswap pools are stable-swap curves.
+            Self::Cosmos(CosmosPool::OsmosisStable(_)) => PoolType::StableSwap,
         }
     }
     pub fn is_stale(&self) -> bool {
@@ -270,6 +293,7 @@ impl AnyPool {
             // Cosmos pools are refreshed wholesale by LCD discovery; never stale here.
             Self::Cosmos(CosmosPool::OsmosisGamm(_)) => false,
             Self::Cosmos(CosmosPool::OsmosisCl(_)) => false,
+            Self::Cosmos(CosmosPool::OsmosisStable(_)) => false,
         }
     }
     pub fn reserves(&self) -> (U256, U256) {
@@ -305,6 +329,12 @@ impl AnyPool {
                 let to_u256 = |v: f64| if v.is_finite() { U256::from(v as u128) } else { U256::ZERO };
                 (to_u256(x), to_u256(y))
             }
+            // Raw stableswap reserves (per-asset; scaling factors are applied
+            // inside the quote, not here).
+            Self::Cosmos(CosmosPool::OsmosisStable(p)) => {
+                let r = |i: usize| p.assets.get(i).map(|a| U256::from(a.reserve)).unwrap_or(U256::ZERO);
+                (r(0), r(1))
+            }
         }
     }
     pub fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
@@ -331,6 +361,8 @@ impl AnyPool {
             Self::Cosmos(CosmosPool::OsmosisGamm(_)) => (0.0, 0.0),
             // CL legs are sized by the analytic seed + numeric optimize; no-op here.
             Self::Cosmos(CosmosPool::OsmosisCl(_)) => (0.0, 0.0),
+            // Stableswap legs are sized by the analytic seed + numeric optimize; no-op here.
+            Self::Cosmos(CosmosPool::OsmosisStable(_)) => (0.0, 0.0),
         }
     }
 
@@ -357,6 +389,8 @@ impl AnyPool {
             Self::Cosmos(CosmosPool::OsmosisGamm(p)) => p.assets.iter().map(|a| a.token).collect(),
             // CL pools carry token0/token1 directly as interned denoms.
             Self::Cosmos(CosmosPool::OsmosisCl(p)) => vec![p.token0, p.token1],
+            // The real (interned Cosmos denom) token identities live on the stable assets.
+            Self::Cosmos(CosmosPool::OsmosisStable(p)) => p.assets.iter().map(|a| a.token).collect(),
         }
     }
 
@@ -383,6 +417,7 @@ impl AnyPool {
             // LCD discovery, so this is a no-op.
             Self::Cosmos(CosmosPool::OsmosisGamm(_)) => Ok(()),
             Self::Cosmos(CosmosPool::OsmosisCl(_)) => Ok(()),
+            Self::Cosmos(CosmosPool::OsmosisStable(_)) => Ok(()),
         }
     }
 

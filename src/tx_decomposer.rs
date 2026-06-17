@@ -159,6 +159,61 @@ pub fn analytic_optimal_input(
             }
             continue;
         }
+        // Osmosis stableswap (Solidly scaled-invariant) leg. The stable curve is
+        // NOT a Möbius transform, but near the symmetric point it is locally ~1:1.
+        // We fold in the marginal-price Möbius (out'(0) = γ·(dy/dx)|₀) as a seed
+        // for the profitability screen, then flag the cycle for a numeric optimize
+        // of the EXACT composed curve via `cycle_out_exact`.
+        if let crate::pool::AnyPool::Cosmos(crate::pool::CosmosPool::OsmosisStable(ss)) = pool {
+            if ss.assets.len() != 2 {
+                return None;
+            }
+            let in_idx = if ss.assets[0].token == leg.token_in {
+                0
+            } else if ss.assets[1].token == leg.token_in {
+                1
+            } else {
+                return None;
+            };
+            let out_idx = 1 - in_idx;
+            let sf_in = ss.assets[in_idx].scaling_factor as f64;
+            let sf_out = ss.assets[out_idx].scaling_factor as f64;
+            if !(sf_in > 0.0 && sf_out > 0.0) {
+                return None;
+            }
+            let x_in = ss.assets[in_idx].reserve as f64 / sf_in;
+            let x_out = ss.assets[out_idx].reserve as f64 / sf_out;
+            if !(x_in > 0.0 && x_out > 0.0) {
+                return None;
+            }
+            let gamma = (1.0 - ss.swap_fee_bps as f64 / 10_000.0).max(0.0);
+            if gamma <= 0.0 {
+                return None;
+            }
+            // Marginal price (out per in) at the current scaled reserves, in RAW
+            // out-units per raw in-unit: m = (dy/dx)·sf_out/sf_in. For the Solidly
+            // invariant x³y + xy³ = k, dy/dx = −(3x²y + y³)/(x³ + 3xy²).
+            let num = 3.0 * x_in * x_in * x_out + x_out * x_out * x_out;
+            let den = x_in * x_in * x_in + 3.0 * x_in * x_out * x_out;
+            if !(num > 0.0 && den > 0.0) {
+                return None;
+            }
+            let marginal = (num / den) * (sf_out / sf_in);
+            // Seed Möbius matching the marginal slope at x→0: out ≈ γ·m·i with a
+            // gentle curvature (treat the scaled in-reserve as the CP denom). This
+            // keeps A/B/C meaningful for the screen; the exact value is refined.
+            let r_in_raw = ss.assets[in_idx].reserve as f64;
+            let (p, q, rr) = (gamma * marginal * r_in_raw, gamma, r_in_raw);
+            let a_old = a;
+            a = p * a_old;
+            b = q * a_old + rr * b;
+            c *= rr;
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                return None;
+            }
+            needs_numeric = true;
+            continue;
+        }
         // Only constant-product / concentrated-liquidity legs are Möbius beyond this.
         // iZiSwap (DL-AMM) and Maverick (bin AMM) both expose a `reserves()` in the
         // right form — iZiSwap as V3-style virtual reserves (sqrtPrice·liquidity),
@@ -313,6 +368,13 @@ fn cycle_out_exact(cycle: &[TradeInstruction], pools: &[AnyPool], x: f64) -> f64
                 }
                 let in_idx = if g.assets[0].token == leg.token_in { 0 } else { 1 };
                 amt = g.quote_out(in_idx, amt.max(0.0) as u128) as f64;
+            }
+            AnyPool::Cosmos(crate::pool::CosmosPool::OsmosisStable(ss)) => {
+                if ss.assets.len() != 2 {
+                    return 0.0;
+                }
+                let in_idx = if ss.assets[0].token == leg.token_in { 0 } else { 1 };
+                amt = ss.quote_out(in_idx, amt.max(0.0) as u128) as f64;
             }
             _ => {
                 // CP / V3 / Maverick / iZiSwap local Möbius (matches the seed model).
