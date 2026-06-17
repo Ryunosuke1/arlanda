@@ -369,6 +369,21 @@ pub async fn discover_osmosis_gamm(
     // Also discover concentrated-liquidity pools from their own endpoint.
     out.extend(discover_osmosis_cl(client, min_liquidity).await?);
 
+    // Per-model breakdown so the smoke can report the GAMM/CL/stable split.
+    let (mut gamm, mut cl, mut stable) = (0usize, 0usize, 0usize);
+    for p in &out {
+        match p {
+            AnyPool::Cosmos(CosmosPool::OsmosisGamm(_)) => gamm += 1,
+            AnyPool::Cosmos(CosmosPool::OsmosisCl(_)) => cl += 1,
+            AnyPool::Cosmos(CosmosPool::OsmosisStable(_)) => stable += 1,
+            _ => {}
+        }
+    }
+    tracing::info!(
+        "osmosis discovery: {} pools (gamm={gamm} cl={cl} stable={stable})",
+        out.len()
+    );
+
     Ok(out)
 }
 
