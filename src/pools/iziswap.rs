@@ -73,6 +73,7 @@ pub struct IziSwapPool {
 }
 
 impl IziSwapPool {
+    #[allow(clippy::too_many_arguments)] // pool constructor needs all fields; a builder would add indirection without clarity gain
     pub fn new(
         chain: Chain,
         id: Address,

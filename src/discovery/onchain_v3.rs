@@ -69,10 +69,7 @@ impl PoolDiscovery for UniswapV3FactoryDiscovery {
         if latest < self.from_block {
             for _ in 0..5 {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                match provider.get_block_number().await {
-                    Ok(b) => { latest = latest.max(b); if latest >= self.from_block { break; } }
-                    Err(_) => {}
-                }
+                if let Ok(b) = provider.get_block_number().await { latest = latest.max(b); if latest >= self.from_block { break; } }
             }
             if latest < self.from_block {
                 return Err(ArlandaError::RpcError(format!(

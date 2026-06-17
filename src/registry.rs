@@ -268,13 +268,11 @@ impl DexEntry {
     /// otherwise build from `subgraph_id`. `None` means the entry is inactive
     /// (no env override and no default subgraph id).
     fn resolve_url(&self, api_key: &str) -> Option<String> {
-        if let Some(var) = self.env_override {
-            if let Ok(v) = std::env::var(var) {
-                if !v.is_empty() {
+        if let Some(var) = self.env_override
+            && let Ok(v) = std::env::var(var)
+                && !v.is_empty() {
                     return Some(v);
                 }
-            }
-        }
         if self.subgraph_id.is_empty() {
             None
         } else {

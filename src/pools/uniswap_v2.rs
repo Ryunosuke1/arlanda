@@ -33,6 +33,7 @@ pub struct UniswapV2Pool {
 const MULTICALL_BATCH_SIZE: usize = 128;
 
 impl UniswapV2Pool {
+    #[allow(clippy::too_many_arguments)] // pool constructor needs all fields; a builder would add indirection without clarity gain
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256) -> Self {
         Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, stale: false, router: None }
     }

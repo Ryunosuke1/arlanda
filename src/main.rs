@@ -679,7 +679,7 @@ fn encode_cycle_calldata(
     }
 
         let call = IArbitrageRouter::multicallCall {
-        calls: calls.into(),
+        calls,
         profitToken: profit_token,
         minProfit: min_profit,
     };
@@ -882,7 +882,7 @@ fn encode_mpo_dag(
     }
 
     let call = IArbitrageRouter::multicallCall {
-        calls: calls.into(),
+        calls,
         profitToken: profit_token_addr,
         minProfit: min_profit,
     };
@@ -1120,7 +1120,7 @@ fn encode_merged_cycles(
     }
 
     let call = IArbitrageRouter::multicallCall {
-        calls: calls.into(),
+        calls,
         profitToken: profit_token_addr,
         minProfit: min_profit,
     };
@@ -1770,6 +1770,7 @@ async fn broadcast_cycles_kaia(
     println!("Kaia executeCycle broadcast: {}/{} cycles landed", ok, report.instructions.len());
 }
 
+#[allow(clippy::too_many_arguments)] // transaction submission naturally requires all routing + signing parameters
 async fn submit_merged_cycles_tx(
     provider: &impl Provider,
     router: Address,
@@ -2245,8 +2246,7 @@ async fn run_onchain_diagnostics<P: Provider + Clone + 'static>(
                 println!("Cycle {}: {} steps", i, cycle.len());
                 for (j, step) in cycle.iter().enumerate() {
                     let (dex_type, fee_bps) = report.pool_info
-                        .get(&step.pool_id)
-                        .map(|&v| v)
+                        .get(&step.pool_id).copied()
                         .unwrap_or_else(|| {
                             eprintln!("WARN: cycle {} step {} pool {:?} not in pool_info", i, j, step.pool_id);
                             (DexType::UniswapV2, 0)
@@ -2576,17 +2576,15 @@ async fn main() {
         engine.add_discovery(AnyDiscovery::CometLiquidation(CometLiquidationDiscovery::for_chain(chain)));
         // Venus — Compound-V2 fork; for_chain wires zkSync isolated pools (under-served).
         engine.add_discovery(AnyDiscovery::VenusLiquidation(VenusLiquidationDiscovery::for_chain(chain)));
-        if let Ok(sub) = std::env::var("AAVE_LIQ_SUBGRAPH") {
-            if chain == Chain::Ethereum {
-                if let (Ok(pool), Ok(ap)) = (
+        if let Ok(sub) = std::env::var("AAVE_LIQ_SUBGRAPH")
+            && chain == Chain::Ethereum
+                && let (Ok(pool), Ok(ap)) = (
                     "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2".parse::<Address>(),
                     "0x2f39d218133AFaB8F2B819B1066c7E434Ad94E9e".parse::<Address>(),
                 ) {
                     engine.add_discovery(AnyDiscovery::AaveLiquidation(
                         AaveLiquidationDiscovery::from_addresses_provider(LiquidationProtocol::AaveV3, pool, ap, &sub)));
                 }
-            }
-        }
         tracing::info!("LIQUIDATIONS=1: lending-liquidation discoveries registered (chain={:?})", chain);
     }
     // Validate candidates via one whole-cycle eth_call to a real deployed router

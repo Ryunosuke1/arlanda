@@ -135,14 +135,14 @@ pub fn build_graph(
     // reserve→marginal-rate, fee application — is branchy and embarrassingly
     // parallel across pools, so it fans out across cores; the expensive `ln` is
     // deferred to a single vectorized pass (Phase B).
+    #[allow(clippy::type_complexity)] // inline type is clearer than a one-off type alias here
     let per_pool: Vec<(Option<(TokenId, TokenId)>, Vec<ProtoEdge>)> = pools
         .par_iter()
         .map(|pool| {
-            if let Some(allowed) = &config.allowed_tokens {
-                if !pool.tokens().iter().all(|t| allowed.contains(t)) {
+            if let Some(allowed) = &config.allowed_tokens
+                && !pool.tokens().iter().all(|t| allowed.contains(t)) {
                     return (None, Vec::new());
                 }
-            }
             if pool.is_stale() {
                 return (None, Vec::new());
             }

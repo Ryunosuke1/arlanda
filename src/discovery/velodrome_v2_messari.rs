@@ -119,11 +119,10 @@ impl PoolDiscovery for VelodromeV2MessariDiscovery {
                 .await
                 .map_err(|e| ArlandaError::RpcError(format!("Failed to parse Subgraph response: {}", e)))?;
 
-            if let Some(errors) = &data.errors {
-                if !errors.is_empty() {
+            if let Some(errors) = &data.errors
+                && !errors.is_empty() {
                     return Err(ArlandaError::RpcError(format!("Subgraph returned errors: {:?}", errors)));
                 }
-            }
 
             let subgraph_data = data.data.ok_or_else(|| ArlandaError::RpcError("No data in Subgraph response".to_string()))?;
             let len = subgraph_data.liquidity_pools.len();
@@ -153,7 +152,7 @@ impl PoolDiscovery for VelodromeV2MessariDiscovery {
                 if malformed {
                     continue;
                 }
-                toks.sort_by(|a, b| a.0.cmp(&b.0));
+                toks.sort_by_key(|a| a.0);
                 let (token0, token0_decimals) = toks[0];
                 let (token1, token1_decimals) = toks[1];
 

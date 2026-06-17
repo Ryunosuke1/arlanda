@@ -255,25 +255,22 @@ fn apply_log_to_pools(
     // V2/V3: per-pool address.
     let &i = idx.get(&log.address())?;
     if *topic0 == Sync::SIGNATURE_HASH {
-        if let AnyPool::UniswapV2(v2) = &mut pools[i] {
-            if let Ok(decoded) = Sync::decode_log_data(log.data()) {
+        if let AnyPool::UniswapV2(v2) = &mut pools[i]
+            && let Ok(decoded) = Sync::decode_log_data(log.data()) {
                 v2.reserve0 = U256::from(decoded.reserve0);
                 v2.reserve1 = U256::from(decoded.reserve1);
                 v2.stale = false;
                 return Some(log.address());
             }
-        }
-    } else if *topic0 == Swap::SIGNATURE_HASH {
-        if let AnyPool::UniswapV3(v3) = &mut pools[i] {
-            if let Ok(decoded) = Swap::decode_log_data(log.data()) {
+    } else if *topic0 == Swap::SIGNATURE_HASH
+        && let AnyPool::UniswapV3(v3) = &mut pools[i]
+            && let Ok(decoded) = Swap::decode_log_data(log.data()) {
                 v3.sqrt_price_x96 = U256::from(decoded.sqrtPriceX96);
                 v3.liquidity = decoded.liquidity;
                 v3.tick = decoded.tick.as_i32();
                 v3.stale = false;
                 return Some(log.address());
             }
-        }
-    }
     None
 }
 
@@ -932,8 +929,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         // solver so candidate generation ranks these pools off the real rate.
         let mut spot_overrides: HashMap<Address, (f64, f64)> = HashMap::new();
         let mut evict_done = false;
-        if let Some(validator) = &self.revm_validator {
-            if let Some(quoter) = crate::constants::uniswap_v4_quoter(chain) {
+        if let Some(validator) = &self.revm_validator
+            && let Some(quoter) = crate::constants::uniswap_v4_quoter(chain) {
                 let mut meta_list: Vec<(Address, i32, i32, U256, U256)> = Vec::new();
                 let mut calldatas: Vec<Vec<u8>> = Vec::new();
                 for p in &pools {
@@ -978,7 +975,6 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                     tracing::info!("revm V4-hook spot overrides applied: {}", spot_overrides.len());
                 }
             }
-        }
 
         // Custom-math hooked V4 pools (admitted via V4_INCLUDE_HOOKED) are only
         // trustworthy WITH a revm spot override — their closed-form rate is
@@ -1112,7 +1108,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 .filter(|(_, (net, _))| *net > min_net)
                 .map(|(_, (net, vi))| (net, variants[vi].clone()))
                 .collect();
-            scored.sort_by(|a, b| b.0.cmp(&a.0));
+            scored.sort_by_key(|a| std::cmp::Reverse(a.0));
             let estimated_net_profit = scored.iter()
                 .fold(U256::ZERO, |acc, (n, _)| acc.saturating_add(*n));
             let best_net = scored.first().map(|(n, _)| *n).unwrap_or(U256::ZERO);
@@ -1207,7 +1203,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             if let Some((best_in, best_out, legs)) = res {
                 if debug_cycles {
                     let path: Vec<String> = sol.cycles[ci].iter()
-                        .map(|l| format!("{}", &format!("{:?}", l.pool_id)[..10])).collect();
+                        .map(|l| format!("{:?}", l.pool_id)[..10].to_string()).collect();
                     tracing::info!("cand path={:?} -> in={} out={}", path, best_in, best_out);
                 }
                 let gross = best_out.saturating_sub(best_in);

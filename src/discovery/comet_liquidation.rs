@@ -546,6 +546,6 @@ mod tests {
         // reserves = -10 (negative => below target) => storefront open vs target 0.
         assert!(I256::try_from(-10i64).unwrap() < signed(U256::ZERO));
         // reserves = 100 >= target 50 => closed.
-        assert!(!(signed(U256::from(100u64)) < signed(U256::from(50u64))));
+        assert!(signed(U256::from(100u64)) >= signed(U256::from(50u64)));
     }
 }

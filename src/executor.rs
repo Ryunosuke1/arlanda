@@ -475,7 +475,7 @@ impl ExecContext {
             }
         }
 
-        IArbitrageRouter::multicallCall { calls: calls.into(), profitToken: profit_token, minProfit: min_profit }.abi_encode()
+        IArbitrageRouter::multicallCall { calls, profitToken: profit_token, minProfit: min_profit }.abi_encode()
     }
 
     /// Merge several cycles into ONE `multicall`: a single TAKE of the summed
@@ -553,7 +553,7 @@ impl ExecContext {
             }
         }
 
-        Some(IArbitrageRouter::multicallCall { calls: calls.into(), profitToken: profit_token, minProfit: min_profit }.abi_encode())
+        Some(IArbitrageRouter::multicallCall { calls, profitToken: profit_token, minProfit: min_profit }.abi_encode())
     }
 }
 

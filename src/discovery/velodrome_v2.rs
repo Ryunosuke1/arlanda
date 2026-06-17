@@ -84,11 +84,10 @@ impl PoolDiscovery for VelodromeDiscovery {
                 .await
                 .map_err(|e| ArlandaError::RpcError(format!("Failed to parse Subgraph response: {}", e)))?;
 
-            if let Some(errors) = &data.errors {
-                if !errors.is_empty() {
+            if let Some(errors) = &data.errors
+                && !errors.is_empty() {
                     return Err(ArlandaError::RpcError(format!("Subgraph returned errors: {:?}", errors)));
                 }
-            }
 
             let subgraph_data = data.data.ok_or_else(|| ArlandaError::RpcError("No data in Subgraph response".to_string()))?;
             let len = subgraph_data.pools.len();

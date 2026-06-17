@@ -197,16 +197,14 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
         // iZiSwap + Maverick (ZKsync custom CL). Their refresh_many is tolerant
         // (per-pool errors → stale, never Err), and these are optional venues, so a
         // batch timeout is non-fatal: keep last state rather than abort the tick.
-        if !iziswap.is_empty() {
-            if timeout(refresh_timeout(60), crate::pools::IziSwapPool::refresh_many(&self.provider, iziswap.as_mut_slice())).await.is_err() {
+        if !iziswap.is_empty()
+            && timeout(refresh_timeout(60), crate::pools::IziSwapPool::refresh_many(&self.provider, iziswap.as_mut_slice())).await.is_err() {
                 tracing::warn!("iZiSwap pool refresh timed out — keeping last state");
             }
-        }
-        if !maverick.is_empty() {
-            if timeout(refresh_timeout(60), crate::pools::MaverickPool::refresh_many(&self.provider, maverick.as_mut_slice())).await.is_err() {
+        if !maverick.is_empty()
+            && timeout(refresh_timeout(60), crate::pools::MaverickPool::refresh_many(&self.provider, maverick.as_mut_slice())).await.is_err() {
                 tracing::warn!("Maverick pool refresh timed out — keeping last state");
             }
-        }
 
         Ok(())
     }

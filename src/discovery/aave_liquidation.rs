@@ -396,7 +396,7 @@ impl AaveLiquidationDiscovery {
                 _ => continue, // whole batch failed -> skip it, keep going
             };
 
-            for (c, res) in batch.iter().zip(results.into_iter()) {
+            for (c, res) in batch.iter().zip(results) {
                 let Ok(data) = res else { continue };
                 let hf = data.healthFactor;
                 // HF == 0 can mean "no debt / undefined"; require a real debt.
@@ -439,11 +439,10 @@ fn candidate_from_account(acc: SgAccount) -> Option<Candidate> {
             if best_debt.as_ref().map(|b| balance > b.balance).unwrap_or(true) {
                 best_debt = Some(rb);
             }
-        } else if is_collateral || side.contains("COLLATERAL") || side.contains("LENDER") || side.contains("SUPPLI") {
-            if best_collateral.as_ref().map(|b| balance > b.balance).unwrap_or(true) {
+        } else if (is_collateral || side.contains("COLLATERAL") || side.contains("LENDER") || side.contains("SUPPLI"))
+            && best_collateral.as_ref().map(|b| balance > b.balance).unwrap_or(true) {
                 best_collateral = Some(rb);
             }
-        }
     }
 
     Some(Candidate {

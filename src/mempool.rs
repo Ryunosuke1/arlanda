@@ -8,6 +8,7 @@
 //!   2. reads the POST-tx reserves of the pools the tx touched,
 //!   3. applies them to a snapshot of the topology,
 //!   4. runs the loop-solver + analytic optimal-input on that PERTURBED state,
+//!
 //! and logs any net-of-gas-positive cycle as a backrun candidate. It never submits
 //! (monitor-only); the atomic `[pending-tx ++ backrun]` bundle validation and the
 //! Flashbots submission are the follow-up.
@@ -219,33 +220,29 @@ pub async fn run_mempool_backrun<P>(
                 let addr = perturbed[i].metadata().id;
                 match *k {
                     ReadKind::V2Reserves(_) => {
-                        if bytes.len() >= 64 {
-                            if let AnyPool::UniswapV2(v2) = &mut perturbed[i] {
+                        if bytes.len() >= 64
+                            && let AnyPool::UniswapV2(v2) = &mut perturbed[i] {
                                 v2.reserve0 = U256::from_be_slice(&bytes[0..32]);
                                 v2.reserve1 = U256::from_be_slice(&bytes[32..64]);
                                 v2.stale = false;
                                 changed.insert(addr);
                             }
-                        }
                     }
                     ReadKind::V3Slot0(_) => {
-                        if bytes.len() >= 32 {
-                            if let AnyPool::UniswapV3(v3) = &mut perturbed[i] {
+                        if bytes.len() >= 32
+                            && let AnyPool::UniswapV3(v3) = &mut perturbed[i] {
                                 // sqrtPriceX96 is the first 32-byte word (uint160, right-aligned).
                                 v3.sqrt_price_x96 = U256::from_be_slice(&bytes[0..32]);
                                 v3.stale = false;
                                 changed.insert(addr);
                             }
-                        }
                     }
                     ReadKind::V3Liquidity(_) => {
-                        if bytes.len() >= 32 {
-                            if let AnyPool::UniswapV3(v3) = &mut perturbed[i] {
-                                if let Ok(b16) = <[u8; 16]>::try_from(&bytes[16..32]) {
+                        if bytes.len() >= 32
+                            && let AnyPool::UniswapV3(v3) = &mut perturbed[i]
+                                && let Ok(b16) = <[u8; 16]>::try_from(&bytes[16..32]) {
                                     v3.liquidity = u128::from_be_bytes(b16);
                                 }
-                            }
-                        }
                     }
                 }
             }
@@ -286,8 +283,8 @@ pub async fn run_mempool_backrun<P>(
                 }
             }
 
-            if let Some((ci, opt_input, profit, g, net)) = best {
-                if net > 0 {
+            if let Some((ci, opt_input, profit, g, net)) = best
+                && net > 0 {
                     let c = &sol.cycles[ci];
                     let path: Vec<String> =
                         c.iter().map(|l| format!("{:?}", l.pool_id)).collect();
@@ -306,7 +303,6 @@ pub async fn run_mempool_backrun<P>(
                         path.join(" -> ")
                     );
                 }
-            }
         });
     }
 
