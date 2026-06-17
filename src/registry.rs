@@ -528,15 +528,18 @@ mod tests {
         assert!(matches!(disc[11], AnyDiscovery::UniswapV2Factory(_)));  // fraxswap
     }
 
-    // Base's velodrome entries are env-only (empty subgraph id) — inactive
-    // unless VELODROME_* env vars are set, so the default set has exactly one
-    // V3 discovery and no V2/V4, matching old behavior. (Asserted on V3 presence
-    // rather than total count so a velodrome env var in the test shell can't
-    // flake this.)
+    // Base has exactly one Uniswap-V3-family discovery and no plain V2/V4. NOTE:
+    // Base's Uniswap V3 is served by a MESSARI-schema subgraph (DexFamily::
+    // UniswapV3Messari -> AnyDiscovery::MessariV3), not the Uniswap-schema
+    // AnyDiscovery::UniswapV3 — so the V3 count must include MessariV3. The other
+    // Base entries are Aerodrome Slipstream (VelodromeSlipstream) + Aerodrome basic
+    // (SolidlySwapFactory); none are UniswapV2/UniswapV4.
     #[test]
     fn base_config_default_has_v3_no_v2_v4() {
         let disc = build_discoveries(crate::constants::BASE_CONFIG.dexes, "k", Chain::Base);
-        let v3 = disc.iter().filter(|d| matches!(d, AnyDiscovery::UniswapV3(_))).count();
+        let v3 = disc.iter()
+            .filter(|d| matches!(d, AnyDiscovery::UniswapV3(_) | AnyDiscovery::MessariV3(_)))
+            .count();
         assert_eq!(v3, 1);
         assert!(!disc.iter().any(|d| matches!(d, AnyDiscovery::UniswapV2(_) | AnyDiscovery::UniswapV4(_))));
     }
