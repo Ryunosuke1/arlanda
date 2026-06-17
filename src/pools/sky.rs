@@ -53,6 +53,7 @@ const RAY: u128 = 1_000_000_000_000_000_000_000_000_000u128;
 const ONE_E18: u128 = 1_000_000_000_000_000_000u128;
 
 impl SkyPool {
+    #[allow(clippy::too_many_arguments)] // pool constructor needs all fields; a builder would add indirection without clarity gain
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, fee_ppm: u32) -> Self {
         Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, fee_ppm, stale: false, rate: None, rate_kind: RateKind::ConvertToAssets }
     }
@@ -267,7 +268,7 @@ impl Pool for SkyPool {
         };
 
         Ok(QuoteResponse {
-            amount_out: amount_out,
+            amount_out,
             fee,
             price_impact_bps: 0,
         })

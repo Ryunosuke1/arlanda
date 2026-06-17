@@ -89,13 +89,12 @@ async fn fetch_page(
                 .await
                 .map_err(|e| (ArlandaError::RpcError(format!("Failed to parse Subgraph response: {}", e)), true))?;
 
-            if let Some(errors) = &data.errors {
-                if !errors.is_empty() {
+            if let Some(errors) = &data.errors
+                && !errors.is_empty() {
                     let msg = format!("{:?}", errors);
                     let transient = is_transient_subgraph_error(&msg);
                     return Err((ArlandaError::RpcError(format!("Subgraph returned errors: {}", msg)), transient));
                 }
-            }
 
             data.data.ok_or_else(|| (ArlandaError::RpcError("No data in Subgraph response".to_string()), true))
         }

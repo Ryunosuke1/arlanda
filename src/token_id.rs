@@ -133,7 +133,7 @@ mod tests {
         let mut s = std::collections::HashSet::new();
         s.insert(t);
         assert!(s.contains(&t));
-        let mut v = vec![TokenId::cosmos("b"), TokenId::cosmos("a")];
+        let mut v = [TokenId::cosmos("b"), TokenId::cosmos("a")];
         v.sort();
     }
 }

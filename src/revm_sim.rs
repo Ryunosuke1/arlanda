@@ -23,11 +23,11 @@ use revm::inspector::{Inspector, InspectEvm};
 use revm::interpreter::{CallInputs, CallOutcome, InterpreterTypes};
 use alloy_provider::ProviderBuilder;
 
-/// Diagnostic inspector: records the INNERMOST sub-call that reverted (its target
-/// + revert output). On a revert the deepest frame's `call_end` fires first, so
-/// the first recorded one is the origin — pinpoints which contract emits the
-/// router's empty `0x` revert (the V4 settle path). Only records when `enabled`
-/// (REVM_TRACE); otherwise a cheap depth counter.
+/// Diagnostic inspector: records the INNERMOST sub-call that reverted (target
+/// address and revert output). On a revert the deepest frame's `call_end` fires
+/// first, so the first recorded one is the origin — pinpoints which contract emits
+/// the router's empty `0x` revert (the V4 settle path). Only records when
+/// `enabled` (REVM_TRACE); otherwise a cheap depth counter.
 #[derive(Default)]
 struct RevertTracer {
     enabled: bool,
@@ -134,6 +134,7 @@ impl RevmValidator {
     /// raw `[u8; 20]` and the value as big-endian `[u8; 32]`, matching this module's
     /// bytes-only bridge. Used by the mempool backrun detector (read-only; the
     /// router is never deployed here, so `init_code` is irrelevant).
+    #[allow(clippy::too_many_arguments)] // simulation entry point needs all EVM context parameters
     pub async fn simulate_tx_then_read_pools(
         &self,
         block: u64,
@@ -283,16 +284,23 @@ impl RevmValidator {
         // pool's fixed state slots (slot0, feeGrowthGlobal0/1, liquidity) from the
         // PoolManager via `extsload` in a few calls and seed them, so the swap
         // simulations run warm. `REVM_NO_PREFETCH` disables it.
-        if warm_before == 0 && std::env::var("REVM_NO_PREFETCH").is_err() {
-            if let Some((pm, pool_ids)) = self.v4_prefetch.clone() {
+        if warm_before == 0 && std::env::var("REVM_NO_PREFETCH").is_err()
+            && let Some((pm, pool_ids)) = self.v4_prefetch.clone() {
                 match prefetch_v4_pool_slots(&prefetch_provider, block, pm, &pool_ids).await {
                     Some((code, balance, nonce, kv)) => {
                         let bytecode = revm::bytecode::Bytecode::new_raw(code.into());
-                        let mut info = revm::state::AccountInfo::default();
-                        info.balance = balance;
-                        info.nonce = nonce;
-                        info.code_hash = bytecode.hash_slow();
-                        info.code = Some(bytecode);
+                        // code_hash must be computed from bytecode after construction;
+                        // using a struct literal would require computing the hash inline,
+                        // making the order of evaluation harder to audit.
+                        #[allow(clippy::field_reassign_with_default)]
+                        let info = {
+                            let mut i = revm::state::AccountInfo::default();
+                            i.balance = balance;
+                            i.nonce = nonce;
+                            i.code_hash = bytecode.hash_slow();
+                            i.code = Some(bytecode);
+                            i
+                        };
                         cache_db.insert_account_info(pm, info);
                         for (slot, val) in &kv {
                             let _ = cache_db.insert_account_storage(pm, *slot, *val);
@@ -305,7 +313,6 @@ impl RevmValidator {
                     None => tracing::warn!("revm V4 prefetch: extsload returned nothing — falling back to lazy"),
                 }
             }
-        }
         self.v4_prefetch = None; // single-use hint
 
         // Build with a revert tracer (records the innermost reverting sub-call's
@@ -463,7 +470,7 @@ where
         match ext.extsload(chunk.to_vec()).block(block_id).call().await {
             Ok(values) => {
                 got_any = true;
-                for (slot, val) in chunk.iter().zip(values.into_iter()) {
+                for (slot, val) in chunk.iter().zip(values) {
                     kv.push((
                         U256::from_be_bytes(slot.0),
                         U256::from_be_bytes(val.0),

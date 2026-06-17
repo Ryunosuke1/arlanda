@@ -116,11 +116,10 @@ impl PoolDiscovery for UniswapV4Discovery {
                 .await
                 .map_err(|e| ArlandaError::RpcError(format!("Failed to parse V4 Subgraph response: {}", e)))?;
 
-            if let Some(errors) = &data.errors {
-                if !errors.is_empty() {
+            if let Some(errors) = &data.errors
+                && !errors.is_empty() {
                     return Err(ArlandaError::RpcError(format!("V4 Subgraph errors: {:?}", errors)));
                 }
-            }
             let subgraph_data = data.data.ok_or_else(|| ArlandaError::RpcError("No data in V4 Subgraph response".to_string()))?;
             let len = subgraph_data.pools.len();
             // Advance the cursor to the last id in this page before consuming it.

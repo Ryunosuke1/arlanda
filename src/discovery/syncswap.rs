@@ -22,7 +22,7 @@
 //!   - Vault              `0x621425a1Ef6abE91058E9712575dcc4258F8d091`
 //!   - Live WETH/USDC.e classic pool `0x80115c708E12eDd42E504c1cD52Aea96C547c05c`
 //!     -> master()=0xbB05…, vault()=0x621425…, poolType()=1, factory() REVERTS,
-//!        getReserves()=(uint256,uint256), getSwapFee(…)=250.
+//!     getReserves()=(uint256,uint256), getSwapFee(…)=250.
 //!   - USDC.e/USDT stable pool `0x0E595bfcAfb552F83E25d24e8a383F88c1Ab48A4`
 //!     -> poolType()=2, getSwapFee(…)=10.
 //!     master.poolsLength()=3821 at the time of verification.
@@ -76,8 +76,8 @@ sol! {
 /// default registry when no explicit master is supplied.
 pub const SYNCSWAP_MASTER_ZKSYNC: Address =
     Address::new([
-        0xbB, 0x05, 0x91, 0x8E, 0x9B, 0x4b, 0xA9, 0xFe, 0x2c, 0x83,
-        0x84, 0xd2, 0x23, 0xf0, 0x84, 0x48, 0x67, 0x90, 0x9F, 0xFb,
+        0xBB, 0x05, 0x91, 0x8E, 0x9B, 0x4B, 0xA9, 0xFE, 0x2C, 0x83,
+        0x84, 0xD2, 0x23, 0xF0, 0x84, 0x48, 0x67, 0x90, 0x9F, 0xFB,
     ]);
 
 const POOL_TYPE_CLASSIC: u16 = 1;

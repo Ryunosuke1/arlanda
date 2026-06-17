@@ -34,6 +34,7 @@ pub struct VelodromeSlipstreamPool {
 }
 
 impl VelodromeSlipstreamPool {
+    #[allow(clippy::too_many_arguments)] // pool constructor needs all fields; a builder would add indirection without clarity gain
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, sqrt_price_x96: U256, liquidity: u128, tick: i32, fee_ppm: u32, tick_spacing: i32) -> Self {
         Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_ppm, tick_spacing, stale: false }
     }

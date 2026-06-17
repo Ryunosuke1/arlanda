@@ -112,7 +112,7 @@ pub fn analytic_optimal_input(
             let a_old = a;
             a = p * a_old;
             b = q * a_old + rr * b;
-            c = rr * c;
+            c *= rr;
             if !(a.is_finite() && b.is_finite() && c.is_finite()) {
                 return None;
             }
@@ -149,7 +149,7 @@ pub fn analytic_optimal_input(
         let a_old = a;
         a = p * a_old;
         b = q * a_old + rr * b;
-        c = rr * c;
+        c *= rr;
         if !(a.is_finite() && b.is_finite() && c.is_finite()) {
             return None;
         }
@@ -489,11 +489,10 @@ pub async fn optimize_cycles_batched<P: Provider>(
         if better {
             // Re-derive per-leg amounts at this winning size (one cheap sequential
             // pass) so the returned legs carry exact amounts for the executor.
-            if let Ok((real_out, legs)) = simulate_cycle_amount_onchain(size_in, &cycles[cyc], pools, provider).await {
-                if real_out > size_in {
+            if let Ok((real_out, legs)) = simulate_cycle_amount_onchain(size_in, &cycles[cyc], pools, provider).await
+                && real_out > size_in {
                     out[cyc] = Some((size_in, real_out, legs));
                 }
-            }
         }
     }
 
@@ -608,7 +607,7 @@ pub async fn optimize_cycle_size_onchain<P: Provider>(
         match simulate_cycle_amount_onchain(amt, cycle, pools, provider).await {
             Ok((out, legs)) => {
                 if debug {
-                    let path: Vec<String> = cycle.iter().map(|l| format!("{}", &format!("{:?}", l.pool_id)[..10])).collect();
+                    let path: Vec<String> = cycle.iter().map(|l| format!("{:?}", l.pool_id)[..10].to_string()).collect();
                     tracing::info!("sim amt={} path={:?} -> out={} {}", amt, path, out, if out > amt { "PROFIT" } else { "loss" });
                 }
                 if out > amt {
@@ -720,6 +719,7 @@ mod tests {
 
     /// Build a 2-asset GAMM pool with explicit numeric `pool_id`, denoms, weights,
     /// reserves, and swap fee. `pool_id` drives the synthesized `metadata().id`.
+    #[allow(clippy::too_many_arguments)] // test factory needs all GAMM parameters to cover both asset slots
     fn gamm(
         pool_id: u64,
         d_in: &str,

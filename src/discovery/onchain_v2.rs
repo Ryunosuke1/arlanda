@@ -122,7 +122,7 @@ impl PoolDiscovery for UniswapV2FactoryDiscovery {
             }
             let (r0, r1) = futures::try_join!(mc0.aggregate(), mc1.aggregate())
                 .map_err(|e| ArlandaError::RpcError(format!("token0/token1 batch: {}", e)))?;
-            for (a, b) in r0.into_iter().zip(r1.into_iter()) {
+            for (a, b) in r0.into_iter().zip(r1) {
                 tokens.push((a, b));
             }
         }
@@ -143,7 +143,7 @@ impl PoolDiscovery for UniswapV2FactoryDiscovery {
         // 4. Build pools (reserves filled later by refresh).
         let mut pools = Vec::with_capacity(pairs.len());
         let mut dropped = 0usize;
-        for (pair, (t0, t1)) in pairs.into_iter().zip(tokens.into_iter()) {
+        for (pair, (t0, t1)) in pairs.into_iter().zip(tokens) {
             let (Some(d0), Some(d1)) = (
                 decimals.get(&t0).copied().flatten(),
                 decimals.get(&t1).copied().flatten(),

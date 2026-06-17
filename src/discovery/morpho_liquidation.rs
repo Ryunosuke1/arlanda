@@ -425,13 +425,11 @@ impl PoolDiscovery for MorphoLiquidationDiscovery {
         for c in candidates {
             // When relying on the API view, trust its healthFactor < 1 signal.
             // (When on-chain verify ran, is_liquidatable already filtered.)
-            if !self.onchain_verify {
-                if let Some(hf) = c.health_factor {
-                    if hf >= 1.0 {
+            if !self.onchain_verify
+                && let Some(hf) = c.health_factor
+                    && hf >= 1.0 {
                         continue;
                     }
-                }
-            }
 
             let bonus_bps = liquidation_bonus_bps(c.lltv_wad);
             let rate_e18 = match compute_rate_e18(
@@ -626,7 +624,7 @@ fn parse_u256(s: &str) -> Option<U256> {
 }
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 2);
