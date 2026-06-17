@@ -1,3 +1,68 @@
+//! # Arlanda — No-Principal Arbitrage Detection Engine
+//!
+//! Arlanda is a chain-agnostic, multi-ecosystem (EVM + Cosmos) **detection** engine for
+//! no-principal (flash-loan-backed) arbitrage opportunities across decentralised exchanges.
+//! It is monitor-only by default; execution requires an operator to explicitly enable it.
+//!
+//! ## Architecture
+//!
+//! ```text
+//! ┌─────────────────────────────────────────────────────────────────────┐
+//! │  Ecosystem seam                                                      │
+//! │  TokenId { Evm(Address), Cosmos(String) }                           │
+//! │  Chain::kind() → ChainKind { Evm | Cosmos }                        │
+//! └───────────────────────┬─────────────────────────────────────────────┘
+//!                         │
+//!              ┌──────────▼──────────┐
+//!              │    AnyPool / Pool   │  ← per-DEX discovery modules
+//!              │  (pool abstraction) │    (UniV2/V3/V4, Solidly/Velodrome,
+//!              └──────────┬──────────┘     Curve, Balancer, SyncSwap, …)
+//!                         │
+//!              ┌──────────▼──────────────────┐
+//!              │  LoopSolver                  │  negative-cycle finder
+//!              │  (Bellman-Ford on log-price  │  over the pool graph
+//!              │   weighted graph)            │
+//!              └──────────┬───────────────────┘
+//!                         │
+//!              ┌──────────▼────────────────────────────┐
+//!              │  tx_decomposer::analytic_optimal_input │  chain-agnostic
+//!              │  (Möbius / closed-form optimal sizing) │  profit sizing
+//!              └──────────┬────────────────────────────┘
+//!                         │
+//!        ┌────────────────┼──────────────────────┐
+//!        │                │                       │
+//! ┌──────▼──────┐  ┌──────▼───────┐  ┌──────────▼──────────┐
+//! │  revm        │  │  EraVM       │  │  Closed-form         │
+//! │ (in-process  │  │  sidecar     │  │  (Cosmos GAMM,       │
+//! │  EVM sim)   │  │  (ZKsync /   │  │   constant-product)  │
+//! └─────────────┘  │  zkEVM,      │  └─────────────────────-┘
+//!                  │  eravm-       │
+//!                  │  validator/) │
+//!                  └──────────────┘
+//! ```
+//!
+//! ## Detection Modes
+//!
+//! | Mode | Description |
+//! |------|-------------|
+//! | `snapshot` | Equilibrium scan — baseline, typically $0 net on mainnet |
+//! | `WS_SUB=1` | Subscribe to confirmed swap logs; re-solve on each perturbation |
+//! | `MEMPOOL_BACKRUN=1` | Monitor pending mempool txs; simulate then back-run (Ethereum) |
+//! | `BG_ROUTE_LOOP=1` | Continuous background route re-evaluation |
+//!
+//! ## Safety
+//!
+//! **Monitor-only by default.** No `PRIVATE_KEY` is read and no transaction is submitted
+//! unless an operator explicitly enables execution. All sizing uses an analytic closed-form
+//! model validated against on-chain Quoters before any (optional) execution step.
+//!
+//! ## Quick Start
+//!
+//! ```sh
+//! CHAIN=zksync RPC_URLS=wss://... cargo run
+//! CHAIN=ethereum WS_SUB=1 RPC_URLS=wss://... cargo run
+//! ```
+
 pub mod errors;
 pub mod token_id;
 pub mod pool;
@@ -83,10 +148,42 @@ pub fn build_rpc_client(urls: &[reqwest::Url]) -> alloy::rpc::client::RpcClient 
     ClientBuilder::default().transport(fallback_service, false)
 }
 
+// --- Public API re-exports ---
+
+// Error type
 pub use errors::ArlandaError;
-pub use pool::{Pool, PoolMetadata, PoolType, DexType, QuoteResponse};
+
+// Chain identity
+pub use engine::{Chain, ChainKind};
+
+// Token identity (EVM address or Cosmos denom)
+pub use token_id::TokenId;
+
+// Pool abstraction
+pub use pool::{AnyPool, Pool, PoolMetadata, PoolType, DexType, QuoteResponse};
+
+// Solving
 pub use solver::TradeInstruction;
 pub use loop_solver::{LoopSolver, LoopSolverConfig, LoopSolution};
+
+// Engine
+pub use engine::{Engine, BackgroundRouteFinder, CachedRoute, RouteReport, AnalyticTick};
+
+// Discovery
+pub use discovery::{PoolDiscovery, DiscoveryConfig};
+
+// Pool enumeration + background routing
 pub use enumerator::PoolEnumerator;
-pub use engine::{Engine, Chain, ChainKind, BackgroundRouteFinder, CachedRoute, RouteReport};
-pub use discovery::{PoolDiscovery, DiscoveryConfig, uniswap_v2::UniswapV2Discovery, uniswap_v3::UniswapV3Discovery, uniswap_v4::UniswapV4Discovery, curve::CurveDiscovery, aave::AaveDiscovery, sky::SkyDiscovery, velodrome_v2::VelodromeDiscovery, velodrome_v2_messari::VelodromeV2MessariDiscovery, velodrome_slipstream::VelodromeSlipstreamDiscovery};
+
+// Concrete discovery implementations (convenience re-exports)
+pub use discovery::{
+    uniswap_v2::UniswapV2Discovery,
+    uniswap_v3::UniswapV3Discovery,
+    uniswap_v4::UniswapV4Discovery,
+    curve::CurveDiscovery,
+    aave::AaveDiscovery,
+    sky::SkyDiscovery,
+    velodrome_v2::VelodromeDiscovery,
+    velodrome_v2_messari::VelodromeV2MessariDiscovery,
+    velodrome_slipstream::VelodromeSlipstreamDiscovery,
+};
