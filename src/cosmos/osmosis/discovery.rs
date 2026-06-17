@@ -1,16 +1,20 @@
-//! Osmosis GAMM pool discovery via the LCD (REST) endpoint.
+//! Osmosis pool discovery via the LCD (REST) endpoint.
 //!
-//! Pages through `GET /osmosis/gamm/v1beta1/pools` and builds an
-//! [`AnyPool::Cosmos(CosmosPool::OsmosisGamm(..))`] for every 2-asset
-//! weighted-product (Balancer) pool that clears a configurable min-reserve
-//! floor.
+//! Builds three pool models into a single `AnyPool::Cosmos(..)` set:
 //!
-//! The endpoint returns a heterogeneous list (balancer, stableswap, and — for
-//! some forks — concentrated-liquidity pools) discriminated by the protobuf
-//! `@type` field. We decode permissively and keep only the classic GAMM
-//! balancer shape (`pool_assets` + `pool_params.swap_fee`); anything else
-//! (CL/stableswap, missing assets, non-2-asset) is skipped rather than failing
-//! the whole page.
+//! - **GAMM (balancer)** + **stableswap** — both live in the heterogeneous
+//!   `GET /osmosis/gamm/v1beta1/pools` list, discriminated by the protobuf
+//!   `@type` field. Classic balancer rows carry `pool_assets` + weights;
+//!   stableswap rows (`/osmosis.gamm.poolmodels.stableswap.v1beta1.Pool`) carry
+//!   `pool_liquidity` + `scaling_factors`. We decode permissively and skip rows
+//!   we cannot model rather than failing the whole page.
+//! - **Concentrated liquidity (CL)** — lives in its own
+//!   `GET /osmosis/concentratedliquidity/v1beta1/pools` list, paged separately
+//!   and decoded into [`OsmosisClPool`] (token0/1 denoms, `current_sqrt_price`,
+//!   `current_tick_liquidity`, `tick_spacing`, `spread_factor`).
+//!
+//! Every model applies the same `OSMOSIS_MIN_LIQUIDITY` reserve floor (CL uses
+//! its active-range liquidity `L` against the floor).
 //!
 //! Denoms are interned via [`TokenId::cosmos`] so the resulting pools key their
 //! tokens on the shared ecosystem-agnostic identity used by the loop solver.
@@ -18,6 +22,7 @@
 use serde::Deserialize;
 
 use crate::cosmos::client::CosmosLcdClient;
+use crate::cosmos::osmosis::cl::OsmosisClPool;
 use crate::cosmos::osmosis::gamm::{GammAsset, OsmosisGammPool};
 use crate::cosmos::osmosis::stableswap::{OsmosisStablePool, StableAsset};
 use crate::errors::ArlandaError;
@@ -170,12 +175,131 @@ fn build_stable_pool(raw: &RawPool) -> Option<OsmosisStablePool> {
     })
 }
 
-/// Discover Osmosis GAMM (balancer) pools from an LCD endpoint.
+// ── Concentrated-liquidity response shapes ───────────────────────────────────
+// The CL list lives on its own endpoint; every row is the same Pool shape, so
+// decoding is permissive only against absent/garbage fields, not pool type.
+
+#[derive(Deserialize)]
+struct ClPoolsResp {
+    #[serde(default)]
+    pools: Vec<RawClPool>,
+    #[serde(default)]
+    pagination: Option<Pagination>,
+}
+
+#[derive(Deserialize)]
+struct RawClPool {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    token0: Option<String>,
+    #[serde(default)]
+    token1: Option<String>,
+    /// Current price's square root, a plain decimal `sqrt(P)` (NOT X96).
+    #[serde(default)]
+    current_sqrt_price: Option<String>,
+    /// Active-range liquidity `L`, a Cosmos `sdk.Dec` string.
+    #[serde(default)]
+    current_tick_liquidity: Option<String>,
+    #[serde(default)]
+    tick_spacing: Option<String>,
+    /// Pool spread fee as a Cosmos `sdk.Dec` string, e.g. "0.002...".
+    #[serde(default)]
+    spread_factor: Option<String>,
+}
+
+/// Build a single [`OsmosisClPool`] from a raw CL LCD row, or `None` if the row
+/// is missing the fields the single-tick virtual-reserve quote needs. Mirrors
+/// `build_pool`/`build_stable_pool`: permissive decode, validate, intern denoms.
+fn build_cl_pool(raw: &RawClPool) -> Option<OsmosisClPool> {
+    let pool_id: u64 = raw.id.as_deref()?.parse().ok()?;
+    let token0 = raw.token0.as_deref()?;
+    let token1 = raw.token1.as_deref()?;
+    let sqrt_price: f64 = raw.current_sqrt_price.as_deref()?.parse().ok()?;
+    let liquidity: f64 = raw.current_tick_liquidity.as_deref()?.parse().ok()?;
+    let swap_fee_bps = swap_fee_bps(raw.spread_factor.as_deref()?)?;
+    // Tick spacing is carried for downstream tick math; default to 1 if a fork
+    // omits it (the single-tick quote does not consult it).
+    let tick_spacing: u64 = raw
+        .tick_spacing
+        .as_deref()
+        .and_then(|t| t.parse().ok())
+        .unwrap_or(1);
+    if !(sqrt_price > 0.0 && liquidity > 0.0) {
+        return None;
+    }
+
+    Some(OsmosisClPool {
+        pool_id,
+        token0: TokenId::cosmos(token0),
+        token1: TokenId::cosmos(token1),
+        sqrt_price,
+        liquidity,
+        tick_spacing,
+        swap_fee_bps,
+        // Denom exponents are not on the pools endpoint; the virtual-reserve
+        // quote works in raw base units and does not need them.
+        decimals: (0, 0),
+    })
+}
+
+/// Discover Osmosis concentrated-liquidity pools from the CL LCD endpoint.
 ///
-/// Pages through the pool list, keeps 2-asset weighted pools whose reserves on
-/// BOTH sides clear the min-reserve floor (env `OSMOSIS_MIN_LIQUIDITY`, else
-/// [`DEFAULT_MIN_LIQUIDITY`]), and returns them wrapped as
-/// [`AnyPool::Cosmos`]. Type-discriminated non-balancer rows are skipped.
+/// Pages through `GET /osmosis/concentratedliquidity/v1beta1/pools`, keeps pools
+/// whose active-range liquidity `L` clears the min-reserve floor, and returns
+/// them wrapped as [`AnyPool::Cosmos(CosmosPool::OsmosisCl(..))`].
+async fn discover_osmosis_cl(
+    client: &CosmosLcdClient,
+    min_liquidity: u128,
+) -> Result<Vec<AnyPool>, ArlandaError> {
+    let mut out: Vec<AnyPool> = Vec::new();
+    let mut next_key: Option<String> = None;
+
+    for _ in 0..MAX_PAGES {
+        let path = match &next_key {
+            Some(k) => format!(
+                "/osmosis/concentratedliquidity/v1beta1/pools?pagination.limit={PAGE_LIMIT}&pagination.key={}",
+                urlencoding_minimal(k)
+            ),
+            None => format!(
+                "/osmosis/concentratedliquidity/v1beta1/pools?pagination.limit={PAGE_LIMIT}"
+            ),
+        };
+
+        let resp: ClPoolsResp = client.get_json(&path).await?;
+
+        for raw in &resp.pools {
+            if let Some(pool) = build_cl_pool(raw) {
+                // CL has no per-side reserve; gate on active-range liquidity.
+                if pool.liquidity >= min_liquidity as f64 {
+                    out.push(AnyPool::Cosmos(CosmosPool::OsmosisCl(pool)));
+                }
+            }
+        }
+
+        next_key = resp
+            .pagination
+            .and_then(|p| p.next_key)
+            .filter(|k| !k.is_empty());
+        if next_key.is_none() {
+            break;
+        }
+    }
+
+    Ok(out)
+}
+
+/// Discover all Osmosis pool models (GAMM balancer, stableswap, and CL) from an
+/// LCD endpoint.
+///
+/// Pages the GAMM list (building 2-asset balancer + stableswap pools) AND the
+/// concentrated-liquidity list, keeps pools whose reserves / active-range
+/// liquidity clear the min-reserve floor (env `OSMOSIS_MIN_LIQUIDITY`, else
+/// [`DEFAULT_MIN_LIQUIDITY`]), and returns them wrapped as [`AnyPool::Cosmos`].
+/// Rows we cannot model are skipped rather than failing the page.
+///
+/// The name is retained (the engine calls it as the single Osmosis discovery
+/// entry point) even though it now also covers stableswap and CL pools.
 pub async fn discover_osmosis_gamm(
     client: &CosmosLcdClient,
 ) -> Result<Vec<AnyPool>, ArlandaError> {
@@ -241,6 +365,9 @@ pub async fn discover_osmosis_gamm(
             break;
         }
     }
+
+    // Also discover concentrated-liquidity pools from their own endpoint.
+    out.extend(discover_osmosis_cl(client, min_liquidity).await?);
 
     Ok(out)
 }
@@ -351,6 +478,54 @@ mod tests {
         assert!(p.quote_out(0, 1_000_000) > 990_000);
     }
 
+    /// A CL row builds via `build_cl_pool` (token0/1 denoms, sqrt price,
+    /// active-range liquidity, spread factor → bps, tick spacing).
+    #[test]
+    fn build_cl_pool_decodes_cl_row() {
+        let raw = RawClPool {
+            id: Some("1134".into()),
+            token0: Some("uosmo".into()),
+            token1: Some(
+                "ibc/EA1D43981D5C9A1C4AAEA9C23BB1D4FA126BA9BC7020A25E0AE4AA841EA25DC5".into(),
+            ),
+            current_sqrt_price: Some("5075.389648418871350378".into()),
+            current_tick_liquidity: Some("19449553849908931.365106567059294014".into()),
+            tick_spacing: Some("100".into()),
+            spread_factor: Some("0.002000000000000000".into()),
+        };
+        let p = build_cl_pool(&raw).expect("CL row should build");
+        assert_eq!(p.pool_id, 1134);
+        assert_eq!(p.swap_fee_bps, 20);
+        assert_eq!(p.tick_spacing, 100);
+        assert_eq!(p.token0, TokenId::cosmos("uosmo"));
+        assert_eq!(
+            p.token1,
+            TokenId::cosmos(
+                "ibc/EA1D43981D5C9A1C4AAEA9C23BB1D4FA126BA9BC7020A25E0AE4AA841EA25DC5"
+            )
+        );
+        assert!(p.sqrt_price > 5075.0 && p.sqrt_price < 5076.0);
+        assert!(p.liquidity > 0.0);
+        // In-range quote is well-defined.
+        assert!(p.quote_out(0, 1_000_000) > 0);
+    }
+
+    /// A CL row missing price/liquidity (e.g. a freshly created empty pool) is
+    /// skipped rather than producing a degenerate pool.
+    #[test]
+    fn build_cl_pool_rejects_empty() {
+        let raw = RawClPool {
+            id: Some("9".into()),
+            token0: Some("uosmo".into()),
+            token1: Some("ibc/AAAA".into()),
+            current_sqrt_price: Some("0".into()),
+            current_tick_liquidity: Some("0".into()),
+            tick_spacing: Some("100".into()),
+            spread_factor: Some("0.002".into()),
+        };
+        assert!(build_cl_pool(&raw).is_none());
+    }
+
     #[test]
     fn swap_fee_bps_parses_dec() {
         assert_eq!(swap_fee_bps("0.002000000000000000"), Some(20));
@@ -358,9 +533,10 @@ mod tests {
         assert_eq!(swap_fee_bps("0.0001"), Some(1));
     }
 
-    /// Gated live test: hit the real Osmosis LCD, discover GAMM pools, and
-    /// assert that there is at least one pool and that `uosmo` interns and
-    /// appears on some discovered pool. Runs only when `COSMOS_LIVE=1`.
+    /// Gated live test: hit the real Osmosis LCD, discover all pool models, and
+    /// assert that there is at least one pool, that `uosmo` interns and appears
+    /// on some discovered pool, and that BOTH the CL and stableswap models
+    /// produced at least one pool. Runs only when `COSMOS_LIVE=1`.
     #[tokio::test]
     async fn osmosis_gamm_discovery_live() {
         if std::env::var("COSMOS_LIVE").is_err() {
@@ -378,5 +554,20 @@ mod tests {
             _ => false,
         });
         assert!(has_uosmo, "expected uosmo to appear in discovered pools");
+
+        let cl_count = pools
+            .iter()
+            .filter(|p| matches!(p, AnyPool::Cosmos(CosmosPool::OsmosisCl(_))))
+            .count();
+        assert!(cl_count > 0, "expected > 0 Osmosis CL pools, got {cl_count}");
+
+        let stable_count = pools
+            .iter()
+            .filter(|p| matches!(p, AnyPool::Cosmos(CosmosPool::OsmosisStable(_))))
+            .count();
+        assert!(
+            stable_count > 0,
+            "expected > 0 Osmosis stableswap pools, got {stable_count}"
+        );
     }
 }
