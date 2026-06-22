@@ -59,6 +59,32 @@ impl CosmosLcdClient {
         ))
     }
 
+    /// Execute a CosmWasm smart query against `contract` and return the inner
+    /// payload of the `{"data": T}` envelope.
+    ///
+    /// `query_json` is the raw JSON query string (e.g. `{"config":{}}`). It is
+    /// standard-base64 encoded and placed in the smart-query path:
+    /// `GET /cosmwasm/wasm/v1/contract/{contract}/smart/{b64}`. The base64
+    /// characters that are not path-safe (`+`, `/`, `=`) are percent-encoded so
+    /// the path segment survives intact.
+    pub async fn smart_query<T: DeserializeOwned>(
+        &self,
+        contract: &str,
+        query_json: &str,
+    ) -> Result<T, ArlandaError> {
+        let b64 = base64_standard(query_json.as_bytes());
+        let path = format!(
+            "/cosmwasm/wasm/v1/contract/{contract}/smart/{}",
+            percent_encode_b64(&b64)
+        );
+        #[derive(serde::Deserialize)]
+        struct Envelope<U> {
+            data: U,
+        }
+        let env: Envelope<T> = self.get_json(&path).await?;
+        Ok(env.data)
+    }
+
     /// Query the latest committed block height via the Tendermint service.
     pub async fn latest_height(&self) -> Result<u64, ArlandaError> {
         #[derive(serde::Deserialize)]
@@ -84,9 +110,71 @@ impl CosmosLcdClient {
     }
 }
 
+/// Standard (RFC 4648) base64 encoding with `=` padding. Implemented inline to
+/// avoid pulling a new direct dependency for this single use.
+fn base64_standard(input: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[((n >> 18) & 0x3f) as usize] as char);
+        out.push(ALPHABET[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Percent-encode the base64 characters (`+`, `/`, `=`) that are not safe in a
+/// URL path segment, leaving the rest untouched.
+fn percent_encode_b64(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '+' => o.push_str("%2B"),
+            '/' => o.push_str("%2F"),
+            '=' => o.push_str("%3D"),
+            _ => o.push(c),
+        }
+    }
+    o
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base64_standard_matches_known_vectors() {
+        assert_eq!(base64_standard(b""), "");
+        assert_eq!(base64_standard(b"f"), "Zg==");
+        assert_eq!(base64_standard(b"fo"), "Zm8=");
+        assert_eq!(base64_standard(b"foo"), "Zm9v");
+        assert_eq!(base64_standard(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_standard(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_standard(b"foobar"), "Zm9vYmFy");
+        // The Astroport config query, base64-encoded.
+        assert_eq!(base64_standard(br#"{"config":{}}"#), "eyJjb25maWciOnt9fQ==");
+    }
+
+    #[test]
+    fn percent_encode_b64_escapes_path_unsafe_chars() {
+        assert_eq!(percent_encode_b64("Zm9vYg=="), "Zm9vYg%3D%3D");
+        assert_eq!(percent_encode_b64("a+b/c="), "a%2Bb%2Fc%3D");
+        assert_eq!(percent_encode_b64("plain"), "plain");
+    }
 
     #[test]
     fn new_trims_trailing_slash() {
@@ -102,5 +190,36 @@ mod tests {
         let c = CosmosLcdClient::new("https://lcd.osmosis.zone");
         let h = c.latest_height().await.unwrap();
         assert!(h > 0);
+    }
+
+    #[tokio::test]
+    async fn astroport_factory_config_smart_query_live() {
+        if std::env::var("COSMOS_LIVE").is_err() {
+            return; // gated
+        }
+        // Astroport factory on Neutron.
+        const FACTORY: &str =
+            "neutron1hptk0k5kng7hjy35vmh009qd5m6l33609nypgf2yc6nqnewduqasxplt4e";
+        let lcd = std::env::var("NEUTRON_LCD")
+            .unwrap_or_else(|_| "https://neutron-api.polkachu.com".to_string());
+        let c = CosmosLcdClient::new(&lcd);
+
+        #[derive(serde::Deserialize)]
+        struct PairConfig {
+            #[allow(dead_code)]
+            code_id: u64,
+        }
+        #[derive(serde::Deserialize)]
+        struct Config {
+            owner: String,
+            pair_configs: Vec<PairConfig>,
+        }
+
+        let cfg: Config = c.smart_query(FACTORY, r#"{"config":{}}"#).await.unwrap();
+        assert!(!cfg.owner.is_empty(), "factory owner should be non-empty");
+        assert!(
+            !cfg.pair_configs.is_empty(),
+            "factory pair_configs should be non-empty"
+        );
     }
 }
