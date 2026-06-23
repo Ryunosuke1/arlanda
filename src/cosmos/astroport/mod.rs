@@ -16,5 +16,6 @@
 //! address string as identity. Quotes use `f64`, consistent with the engine's
 //! analytic / loop-solver leg math.
 
+pub mod discovery;
 pub mod stable;
 pub mod xyk;

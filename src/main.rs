@@ -62,12 +62,21 @@ async fn main() {
     // shared `TokenId` space — has a seed token that actually appears on the
     // chain's pools.
     let profit_token: TokenId = match chain.kind() {
-        arlanda::engine::ChainKind::Cosmos => TokenId::cosmos(
-            &std::env::var("PROFIT_DENOM")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "uosmo".to_string()),
-        ),
+        arlanda::engine::ChainKind::Cosmos => {
+            // The default seed denom is the chain's native gas/base token, which
+            // is the denom most likely to appear on its pools (Osmosis `uosmo`,
+            // Neutron `untrn`). `PROFIT_DENOM` overrides it.
+            let default_denom = match chain {
+                Chain::Neutron => "untrn",
+                _ => "uosmo",
+            };
+            TokenId::cosmos(
+                &std::env::var("PROFIT_DENOM")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| default_denom.to_string()),
+            )
+        }
         arlanda::engine::ChainKind::Evm => TokenId::evm(
             std::env::var("PROFIT_TOKEN")
                 .ok()

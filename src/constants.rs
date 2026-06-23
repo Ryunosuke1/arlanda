@@ -581,6 +581,28 @@ pub const OSMOSIS_CONFIG: ChainConfig = ChainConfig {
     dexes: &[],
 };
 
+// --- Neutron mainnet (Cosmos SDK app-chain; chain id `neutron-1`) ---
+//
+// Cosmos chain — NOT EVM. The DEX is Astroport (a CosmWasm contract suite) read
+// over the LCD (REST) API via CosmWasm smart queries against the Astroport
+// factory; there is no Multicall3, no swap router, and no Uniswap-style quoter.
+// The `weth`/`usdc` Address fields are unused for Cosmos discovery (which keys
+// tokens on `TokenId::cosmos(denom)`); they are zeroed placeholders. The
+// base/profit token is `untrn` — resolved at the engine layer as
+// `TokenId::cosmos("untrn")`. `default_rpc_endpoints[0]` holds the LCD base URL
+// (env-overridable via `NEUTRON_LCD`); `dexes` is empty because Cosmos
+// discovery dispatches on `Chain::kind() == Cosmos`, not the EVM `DexEntry`
+// registry. (`https://rest-kralum.neutron-1.neutron.org` times out — do not use.)
+pub const NEUTRON_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Neutron,
+    weth: Address::ZERO,
+    usdc: Address::ZERO,
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://neutron-api.polkachu.com"],
+    dexes: &[],
+};
+
 /// Get the configuration for a specific chain.
 pub fn get_config(chain: Chain) -> &'static ChainConfig {
     match chain {
@@ -601,6 +623,7 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::TempoTestnet => &TEMPO_TESTNET_CONFIG,
         Chain::Arc => &ARC_CONFIG,
         Chain::Osmosis => &OSMOSIS_CONFIG,
+        Chain::Neutron => &NEUTRON_CONFIG,
     }
 }
 
