@@ -8,8 +8,14 @@ use serde::de::DeserializeOwned;
 
 use crate::errors::ArlandaError;
 
-/// Number of attempts (including the first) for a single LCD GET.
-const MAX_ATTEMPTS: u32 = 3;
+/// Number of attempts (including the first) for a single LCD GET. Public LCDs
+/// (e.g. polkachu's Neutron endpoint) rate-limit a discovery's burst of CosmWasm
+/// smart-queries with HTTP 429, so we retry with an exponential, rate-limit-aware
+/// backoff to ride out the limit window rather than dropping the whole discovery
+/// on one throttled request. Kept modest (worst case ~3.5s/req) because the
+/// discovery's per-query throttle is the primary defense and pagination tolerates
+/// a partial result; the retry only needs to absorb the occasional 429.
+const MAX_ATTEMPTS: u32 = 4;
 
 #[derive(Clone)]
 pub struct CosmosLcdClient {
@@ -35,23 +41,32 @@ impl CosmosLcdClient {
         let url = format!("{}{}", self.base, path);
         let mut last_err: Option<String> = None;
         for attempt in 0..MAX_ATTEMPTS {
+            // `rate_limited` (429 / 5xx / timeout) backs off harder so a public
+            // endpoint's rate-limit window passes before the next try.
+            let rate_limited;
             match self.http.get(&url).send().await {
-                Ok(resp) => match resp.error_for_status() {
-                    Ok(resp) => {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
                         return resp
                             .json::<T>()
                             .await
                             .map_err(|e| ArlandaError::RpcError(format!("lcd decode {url}: {e}")));
                     }
-                    Err(e) => last_err = Some(format!("lcd status {url}: {e}")),
-                },
-                Err(e) => last_err = Some(format!("lcd get {url}: {e}")),
+                    rate_limited = status.as_u16() == 429 || status.is_server_error();
+                    last_err = Some(format!("lcd status {url}: HTTP {status}"));
+                }
+                Err(e) => {
+                    rate_limited = e.is_timeout();
+                    last_err = Some(format!("lcd get {url}: {e}"));
+                }
             }
             if attempt + 1 < MAX_ATTEMPTS {
-                tokio::time::sleep(std::time::Duration::from_millis(
-                    150 * (attempt as u64 + 1),
-                ))
-                .await;
+                // Exponential backoff: rate-limited starts at 500ms (→500,1000,2000,
+                // 4000,8000), other transient errors at 150ms.
+                let base: u64 = if rate_limited { 500 } else { 150 };
+                let ms = base.saturating_mul(1u64 << attempt.min(4));
+                tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
             }
         }
         Err(ArlandaError::RpcError(
@@ -201,7 +216,7 @@ mod tests {
         const FACTORY: &str =
             "neutron1hptk0k5kng7hjy35vmh009qd5m6l33609nypgf2yc6nqnewduqasxplt4e";
         let lcd = std::env::var("NEUTRON_LCD")
-            .unwrap_or_else(|_| "https://neutron-api.polkachu.com".to_string());
+            .unwrap_or_else(|_| "https://neutron-rest.publicnode.com".to_string());
         let c = CosmosLcdClient::new(&lcd);
 
         #[derive(serde::Deserialize)]
