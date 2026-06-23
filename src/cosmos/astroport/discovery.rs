@@ -41,6 +41,15 @@ const MAX_PAGES: u32 = 200;
 /// Default min per-side reserve (base units) when `NEUTRON_MIN_LIQUIDITY` is
 /// unset. Filters the many dust / freshly-created empty pairs.
 const DEFAULT_MIN_LIQUIDITY: u128 = 1_000_000;
+/// Default cap on the number of pairs examined (one `{"pool":{}}` reserve query
+/// each), and thus the rough upper bound on pools returned. Astroport on Neutron
+/// has thousands of pairs; a public LCD (polkachu) rate-limits an unbounded
+/// reserve-query burst with HTTP 429 and drops the whole discovery. Cap the burst
+/// and raise `ASTROPORT_MAX_POOLS` when a dedicated/keyed Neutron LCD is set.
+const DEFAULT_MAX_POOLS: usize = 500;
+/// Default delay (ms) between per-pair reserve queries — paces the burst under a
+/// public LCD's rate limit. `ASTROPORT_QUERY_DELAY_MS` overrides it (0 = none).
+const DEFAULT_QUERY_DELAY_MS: u64 = 40;
 
 /// Astroport default total fee for an `xyk` pair (basis points).
 const DEFAULT_XYK_FEE_BPS: u32 = 30;
@@ -216,13 +225,32 @@ async fn read_fee_table(client: &CosmosLcdClient, factory: &str) -> FeeTable {
 async fn fetch_all_pairs(
     client: &CosmosLcdClient,
     factory: &str,
-) -> Result<Vec<RawPair>, ArlandaError> {
+    max_pairs: usize,
+    delay_ms: u64,
+) -> Vec<RawPair> {
     let mut out: Vec<RawPair> = Vec::new();
     let mut start_after: Option<Vec<AssetInfo>> = None;
 
-    for _ in 0..MAX_PAGES {
+    for page in 0..MAX_PAGES {
+        // Pace the page burst too (the rate-limit hits pagination, not just the
+        // per-pair reserve queries). Skip the delay before the first page.
+        if delay_ms > 0 && page > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
         let query = build_pairs_query(start_after.as_deref());
-        let resp: PairsResp = client.smart_query(factory, &query).await?;
+        let resp: PairsResp = match client.smart_query(factory, &query).await {
+            Ok(r) => r,
+            // Tolerate a mid-pagination failure (e.g. a public LCD's 429 after
+            // retries): keep the pairs gathered so far rather than dropping the
+            // whole discovery.
+            Err(e) => {
+                tracing::warn!(
+                    "astroport pairs page {page} failed ({e}); continuing with {} pairs gathered so far",
+                    out.len()
+                );
+                break;
+            }
+        };
         if resp.pairs.is_empty() {
             break;
         }
@@ -230,11 +258,14 @@ async fn fetch_all_pairs(
         start_after = resp.pairs.last().map(|p| p.asset_infos.clone());
         let got = resp.pairs.len();
         out.extend(resp.pairs);
-        if (got as u32) < PAIRS_PAGE_LIMIT {
+        // Stop once the last page is short or we've collected the cap's worth of
+        // candidates — no point paging (or later reserve-querying) beyond it.
+        if (got as u32) < PAIRS_PAGE_LIMIT || out.len() >= max_pairs {
             break;
         }
     }
-    Ok(out)
+    out.truncate(max_pairs);
+    out
 }
 
 /// Build the factory `pairs` query string, optionally paginating from a prior
@@ -299,9 +330,20 @@ pub async fn discover_astroport(
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_MIN_LIQUIDITY);
+    let max_pools: usize = std::env::var("ASTROPORT_MAX_POOLS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_MAX_POOLS);
+    let query_delay_ms: u64 = std::env::var("ASTROPORT_QUERY_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_QUERY_DELAY_MS);
 
     let fees = read_fee_table(client, factory).await;
-    let pairs = fetch_all_pairs(client, factory).await?;
+    // Bound the per-pair reserve-query burst: examine at most `max_pools` pairs.
+    // Paginates resiliently (partial result on rate-limit) so the run is never
+    // dropped wholesale by one throttled page.
+    let pairs = fetch_all_pairs(client, factory, max_pools, query_delay_ms).await;
 
     let mut out: Vec<AnyPool> = Vec::new();
     let (mut xyk_n, mut stable_n, mut skipped) = (0usize, 0usize, 0usize);
@@ -320,6 +362,12 @@ pub async fn discover_astroport(
                 continue;
             }
         };
+
+        // Pace the burst so a public LCD does not 429 mid-discovery (and drop the
+        // whole run). No-op when ASTROPORT_QUERY_DELAY_MS=0.
+        if query_delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(query_delay_ms)).await;
+        }
 
         // Per-pair reserves (skip dead-VM / non-2-asset / unparseable).
         let sides = match read_pair_reserves(client, contract).await {
@@ -588,7 +636,7 @@ mod tests {
             return; // gated
         }
         let lcd = std::env::var("NEUTRON_LCD")
-            .unwrap_or_else(|_| "https://neutron-api.polkachu.com".to_string());
+            .unwrap_or_else(|_| "https://neutron-rest.publicnode.com".to_string());
         let client = CosmosLcdClient::new(&lcd);
         let pools = discover_astroport(&client, NEUTRON_ASTROPORT_FACTORY)
             .await

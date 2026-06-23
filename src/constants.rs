@@ -592,14 +592,17 @@ pub const OSMOSIS_CONFIG: ChainConfig = ChainConfig {
 // `TokenId::cosmos("untrn")`. `default_rpc_endpoints[0]` holds the LCD base URL
 // (env-overridable via `NEUTRON_LCD`); `dexes` is empty because Cosmos
 // discovery dispatches on `Chain::kind() == Cosmos`, not the EVM `DexEntry`
-// registry. (`https://rest-kralum.neutron-1.neutron.org` times out — do not use.)
+// registry. The default LCD is publicnode: it tolerates the Astroport
+// discovery's CosmWasm query burst, whereas polkachu (`neutron-api.polkachu.com`)
+// sustained-rate-limits it with HTTP 429 and `rest-kralum.neutron-1.neutron.org`
+// times out. Raise `ASTROPORT_MAX_POOLS` past its default with a dedicated LCD.
 pub const NEUTRON_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Neutron,
     weth: Address::ZERO,
     usdc: Address::ZERO,
     usds: None,
     susds: None,
-    default_rpc_endpoints: &["https://neutron-api.polkachu.com"],
+    default_rpc_endpoints: &["https://neutron-rest.publicnode.com"],
     dexes: &[],
 };
 
