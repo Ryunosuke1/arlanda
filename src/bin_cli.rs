@@ -28,6 +28,7 @@ pub(crate) fn parse_chain() -> Chain {
             "tempo-testnet" | "moderato" => Chain::TempoTestnet,
             "arc" | "5042002" => Chain::Arc,
             "osmosis" | "osmosis-1" => Chain::Osmosis,
+            "neutron" | "neutron-1" => Chain::Neutron,
             _ => Chain::Ethereum,
         })
         .unwrap_or(Chain::Ethereum)

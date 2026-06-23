@@ -121,6 +121,12 @@ pub enum Chain {
     /// than via alloy/Multicall3. Classified [`ChainKind::Cosmos`] so the engine
     /// routes discovery through the LCD path instead of the on-chain enumerator.
     Osmosis,
+    /// Neutron mainnet (Cosmos SDK app-chain; chain id `neutron-1`). NOT EVM —
+    /// the DEX is Astroport (a CosmWasm contract suite) read over the LCD (REST)
+    /// API via CosmWasm smart queries. Classified [`ChainKind::Cosmos`] so the
+    /// engine routes discovery through the LCD path (Astroport factory) instead
+    /// of the on-chain enumerator.
+    Neutron,
 }
 
 /// Ecosystem classification for a chain. Used as the single branch point for
@@ -139,7 +145,7 @@ impl Chain {
     /// everything else remains `Evm` via the catch-all arm.
     pub fn kind(&self) -> ChainKind {
         match self {
-            Chain::Osmosis => ChainKind::Cosmos,
+            Chain::Osmosis | Chain::Neutron => ChainKind::Cosmos,
             _ => ChainKind::Evm,
         }
     }
@@ -593,9 +599,15 @@ impl<P: Provider + Clone + 'static> Engine<P> {
     /// loop keeps running.
     async fn discover_cosmos(&self, chain: Chain) -> Vec<AnyPool> {
         let config = crate::constants::get_config(chain);
-        // LCD base URL: env override `OSMOSIS_LCD` else the config's first
-        // endpoint (which for a Cosmos config holds the LCD base URL).
-        let lcd_base = std::env::var("OSMOSIS_LCD")
+        // LCD base URL: a per-chain env override (e.g. `OSMOSIS_LCD`,
+        // `NEUTRON_LCD`) else the config's first endpoint (which for a Cosmos
+        // config holds the LCD base URL).
+        let lcd_env = match chain {
+            Chain::Osmosis => "OSMOSIS_LCD",
+            Chain::Neutron => "NEUTRON_LCD",
+            _ => "",
+        };
+        let lcd_base = std::env::var(lcd_env)
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| config.default_rpc_endpoints.first().copied().unwrap_or("").to_string());
@@ -608,6 +620,17 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                     vec![]
                 }
             },
+            Chain::Neutron => {
+                let factory =
+                    crate::cosmos::astroport::discovery::NEUTRON_ASTROPORT_FACTORY;
+                match crate::cosmos::astroport::discovery::discover_astroport(&client, factory).await {
+                    Ok(pools) => pools,
+                    Err(e) => {
+                        tracing::warn!("astroport discovery failed: {e} — continuing with empty set");
+                        vec![]
+                    }
+                }
+            }
             _ => {
                 tracing::warn!("discover_cosmos called for non-Cosmos chain {:?}", chain);
                 vec![]
