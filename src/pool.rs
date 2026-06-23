@@ -12,6 +12,15 @@ pub fn u256_to_f64(u: U256) -> f64 {
     (limbs[3] as f64) * 2.0f64.powi(192)
 }
 
+/// Synthesize a stable, unique `Address`-shaped pool id from an Astroport pair
+/// contract's bech32 string. Astroport pairs have no numeric pool id (unlike
+/// Osmosis), so we take the low 20 bytes of the keccak of the contract string.
+/// This id is only an internal handle (the real token identity lives in
+/// `tokens()`); collisions are astronomically unlikely.
+fn astro_contract_id(contract: &str) -> Address {
+    Address::from_slice(&alloy::primitives::keccak256(contract.as_bytes())[12..])
+}
+
 pub type PoolId = Address;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +94,8 @@ use crate::pools::{UniswapV2Pool, UniswapV3Pool, UniswapV4Pool, CurvePool, Ident
 use crate::cosmos::osmosis::cl::OsmosisClPool;
 use crate::cosmos::osmosis::gamm::OsmosisGammPool;
 use crate::cosmos::osmosis::stableswap::OsmosisStablePool;
+use crate::cosmos::astroport::xyk::AstroportXykPool;
+use crate::cosmos::astroport::stable::AstroportStablePool;
 
 /// A Cosmos-ecosystem pool. Cosmos pools key their tokens on interned denoms
 /// (`TokenId::Cosmos`) and are quoted through the shared analytic/loop-solver
@@ -100,6 +111,12 @@ pub enum CosmosPool {
     /// Osmosis stableswap pool; quoted via the Solidly scaled-invariant
     /// closed form.
     OsmosisStable(OsmosisStablePool),
+    /// Astroport `xyk` (constant-product) pair; quoted via the CP closed form
+    /// with the commission taken from the output.
+    AstroportXyk(AstroportXykPool),
+    /// Astroport `stable` pair; quoted via the Curve StableSwap invariant with
+    /// amplification (Newton `get_D` / `get_y`).
+    AstroportStable(AstroportStablePool),
 }
 
 #[derive(Debug, Clone)]
@@ -242,6 +259,34 @@ impl AnyPool {
                     fee_ppm: p.swap_fee_bps * 100,
                 }
             }
+            // Astroport pairs carry no numeric pool id; synthesize an
+            // `Address`-shaped id from the keccak of the contract string (low 20
+            // bytes). Real token identity lives in `tokens()` (interned denoms /
+            // CW20 addresses), not `metadata().tokens`.
+            Self::Cosmos(CosmosPool::AstroportXyk(p)) => {
+                let dec = |i: usize| p.assets.get(i).map(|a| a.exponent).unwrap_or(0);
+                PoolMetadata {
+                    id: astro_contract_id(&p.contract),
+                    dex_type: DexType::UniswapV2,
+                    tokens: [Address::ZERO, Address::ZERO],
+                    token0_decimals: dec(0),
+                    token1_decimals: dec(1),
+                    // swap fee bps → ppm (1 bp = 100 ppm).
+                    fee_ppm: p.fee_bps * 100,
+                }
+            }
+            Self::Cosmos(CosmosPool::AstroportStable(p)) => {
+                let dec = |i: usize| p.assets.get(i).map(|a| a.exponent).unwrap_or(0);
+                PoolMetadata {
+                    id: astro_contract_id(&p.contract),
+                    dex_type: DexType::Curve,
+                    tokens: [Address::ZERO, Address::ZERO],
+                    token0_decimals: dec(0),
+                    token1_decimals: dec(1),
+                    // swap fee bps → ppm (1 bp = 100 ppm).
+                    fee_ppm: p.fee_bps * 100,
+                }
+            }
         }
     }
     pub fn pool_type(&self) -> PoolType {
@@ -269,6 +314,9 @@ impl AnyPool {
             Self::Cosmos(CosmosPool::OsmosisCl(_)) => PoolType::AMM,
             // Stableswap pools are stable-swap curves.
             Self::Cosmos(CosmosPool::OsmosisStable(_)) => PoolType::StableSwap,
+            // Astroport xyk is constant-product; stable is a stable-swap curve.
+            Self::Cosmos(CosmosPool::AstroportXyk(_)) => PoolType::AMM,
+            Self::Cosmos(CosmosPool::AstroportStable(_)) => PoolType::StableSwap,
         }
     }
     pub fn is_stale(&self) -> bool {
@@ -294,6 +342,8 @@ impl AnyPool {
             Self::Cosmos(CosmosPool::OsmosisGamm(_)) => false,
             Self::Cosmos(CosmosPool::OsmosisCl(_)) => false,
             Self::Cosmos(CosmosPool::OsmosisStable(_)) => false,
+            Self::Cosmos(CosmosPool::AstroportXyk(_)) => false,
+            Self::Cosmos(CosmosPool::AstroportStable(_)) => false,
         }
     }
     pub fn reserves(&self) -> (U256, U256) {
@@ -335,6 +385,15 @@ impl AnyPool {
                 let r = |i: usize| p.assets.get(i).map(|a| U256::from(a.reserve)).unwrap_or(U256::ZERO);
                 (r(0), r(1))
             }
+            // Raw Astroport reserves (per-asset base units).
+            Self::Cosmos(CosmosPool::AstroportXyk(p)) => {
+                let r = |i: usize| p.assets.get(i).map(|a| U256::from(a.reserve)).unwrap_or(U256::ZERO);
+                (r(0), r(1))
+            }
+            Self::Cosmos(CosmosPool::AstroportStable(p)) => {
+                let r = |i: usize| p.assets.get(i).map(|a| U256::from(a.reserve)).unwrap_or(U256::ZERO);
+                (r(0), r(1))
+            }
         }
     }
     pub fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
@@ -363,6 +422,9 @@ impl AnyPool {
             Self::Cosmos(CosmosPool::OsmosisCl(_)) => (0.0, 0.0),
             // Stableswap legs are sized by the analytic seed + numeric optimize; no-op here.
             Self::Cosmos(CosmosPool::OsmosisStable(_)) => (0.0, 0.0),
+            // Astroport legs are sized by the analytic (CP exact / Curve numeric); no-op here.
+            Self::Cosmos(CosmosPool::AstroportXyk(_)) => (0.0, 0.0),
+            Self::Cosmos(CosmosPool::AstroportStable(_)) => (0.0, 0.0),
         }
     }
 
@@ -391,6 +453,9 @@ impl AnyPool {
             Self::Cosmos(CosmosPool::OsmosisCl(p)) => vec![p.token0, p.token1],
             // The real (interned Cosmos denom) token identities live on the stable assets.
             Self::Cosmos(CosmosPool::OsmosisStable(p)) => p.assets.iter().map(|a| a.token).collect(),
+            // Astroport tokens are interned denoms / CW20 contract-address strings.
+            Self::Cosmos(CosmosPool::AstroportXyk(p)) => p.assets.iter().map(|a| a.token).collect(),
+            Self::Cosmos(CosmosPool::AstroportStable(p)) => p.assets.iter().map(|a| a.token).collect(),
         }
     }
 
@@ -418,6 +483,8 @@ impl AnyPool {
             Self::Cosmos(CosmosPool::OsmosisGamm(_)) => Ok(()),
             Self::Cosmos(CosmosPool::OsmosisCl(_)) => Ok(()),
             Self::Cosmos(CosmosPool::OsmosisStable(_)) => Ok(()),
+            Self::Cosmos(CosmosPool::AstroportXyk(_)) => Ok(()),
+            Self::Cosmos(CosmosPool::AstroportStable(_)) => Ok(()),
         }
     }
 

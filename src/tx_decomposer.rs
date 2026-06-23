@@ -214,6 +214,95 @@ pub fn analytic_optimal_input(
             needs_numeric = true;
             continue;
         }
+        // Astroport xyk (constant-product) leg. Unlike Uniswap V2, the Astroport
+        // commission is taken from the OUTPUT, so the curve is
+        // `out = (1−f)·R_out·x / (R_in + x)` — still a Möbius transform with
+        // `p = (1−f)·R_out, q = 1, r = R_in` (no fee discount inside the
+        // denominator). Exact; no numeric fallback needed.
+        if let crate::pool::AnyPool::Cosmos(crate::pool::CosmosPool::AstroportXyk(xp)) = pool {
+            if xp.assets.len() != 2 {
+                return None;
+            }
+            let in_idx = if xp.assets[0].token == leg.token_in {
+                0
+            } else if xp.assets[1].token == leg.token_in {
+                1
+            } else {
+                return None;
+            };
+            let out_idx = 1 - in_idx;
+            let r_in = xp.assets[in_idx].reserve as f64;
+            let r_out = xp.assets[out_idx].reserve as f64;
+            if !(r_in > 0.0 && r_out > 0.0) {
+                return None;
+            }
+            let gamma = (1.0 - xp.fee_bps as f64 / 10_000.0).max(0.0);
+            if gamma <= 0.0 {
+                return None;
+            }
+            // Fee on the OUTPUT: out = γ·R_out·x/(R_in + x) ⇒ (p,q,r)=(γ·R_out, 1, R_in).
+            let (p, q, rr) = (gamma * r_out, 1.0, r_in);
+            let a_old = a;
+            a = p * a_old;
+            b = q * a_old + rr * b;
+            c *= rr;
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                return None;
+            }
+            continue;
+        }
+        // Astroport stable (Curve StableSwap invariant WITH amplification) leg.
+        // The Curve curve is NOT a Möbius transform; near the symmetric point it
+        // is locally ~1:1. We fold in the marginal-price Möbius (out'(0)) as a
+        // seed for the profitability screen, then flag the cycle for a numeric
+        // optimize of the EXACT composed curve via `cycle_out_exact`. Marginal
+        // price for the Curve invariant is dy/dx = (Ann·x² + 2·xy + ... )-style;
+        // we read it cheaply via a tiny finite difference on the exact quote
+        // (one base unit), which is robust across amp / decimals.
+        if let crate::pool::AnyPool::Cosmos(crate::pool::CosmosPool::AstroportStable(sp)) = pool {
+            if sp.assets.len() != 2 {
+                return None;
+            }
+            let in_idx = if sp.assets[0].token == leg.token_in {
+                0
+            } else if sp.assets[1].token == leg.token_in {
+                1
+            } else {
+                return None;
+            };
+            let out_idx = 1 - in_idx;
+            let r_in_raw = sp.assets[in_idx].reserve as f64;
+            let r_out_raw = sp.assets[out_idx].reserve as f64;
+            if !(r_in_raw > 0.0 && r_out_raw > 0.0 && sp.amp > 0.0) {
+                return None;
+            }
+            let gamma = (1.0 - sp.fee_bps as f64 / 10_000.0).max(0.0);
+            if gamma <= 0.0 {
+                return None;
+            }
+            // Marginal out-per-in (already fee-inclusive: quote_out applies the
+            // commission). Probe with ~0.01% of the in-reserve to stay numerically
+            // stable yet local; fall back to a unit probe for tiny pools.
+            let probe = (r_in_raw / 10_000.0).max(1.0);
+            let out_probe = sp.quote_out(in_idx, probe as u128) as f64;
+            let marginal = if probe > 0.0 { (out_probe / probe).max(0.0) } else { 0.0 };
+            if !(marginal.is_finite() && marginal > 0.0) {
+                return None;
+            }
+            // Seed Möbius matching the marginal slope at x→0 with a gentle CP-style
+            // curvature (treat the raw in-reserve as the denom). `marginal` already
+            // includes γ, so do NOT multiply by γ again here.
+            let (p, q, rr) = (marginal * r_in_raw, gamma, r_in_raw);
+            let a_old = a;
+            a = p * a_old;
+            b = q * a_old + rr * b;
+            c *= rr;
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                return None;
+            }
+            needs_numeric = true;
+            continue;
+        }
         // Only constant-product / concentrated-liquidity legs are Möbius beyond this.
         // iZiSwap (DL-AMM) and Maverick (bin AMM) both expose a `reserves()` in the
         // right form — iZiSwap as V3-style virtual reserves (sqrtPrice·liquidity),
@@ -405,6 +494,20 @@ fn cycle_out_exact(cycle: &[TradeInstruction], pools: &[AnyPool], x: f64) -> f64
                 }
                 let in_idx = if ss.assets[0].token == leg.token_in { 0 } else { 1 };
                 amt = ss.quote_out(in_idx, amt.max(0.0) as u128) as f64;
+            }
+            AnyPool::Cosmos(crate::pool::CosmosPool::AstroportXyk(xp)) => {
+                if xp.assets.len() != 2 {
+                    return 0.0;
+                }
+                let in_idx = if xp.assets[0].token == leg.token_in { 0 } else { 1 };
+                amt = xp.quote_out(in_idx, amt.max(0.0) as u128) as f64;
+            }
+            AnyPool::Cosmos(crate::pool::CosmosPool::AstroportStable(sp)) => {
+                if sp.assets.len() != 2 {
+                    return 0.0;
+                }
+                let in_idx = if sp.assets[0].token == leg.token_in { 0 } else { 1 };
+                amt = sp.quote_out(in_idx, amt.max(0.0) as u128) as f64;
             }
             _ => {
                 // CP / V3 / Maverick / iZiSwap local Möbius (matches the seed model).
@@ -1143,6 +1246,159 @@ mod tests {
         assert!(p_star >= best - best.abs() * 5e-3 - 4.0,
             "analytic p_star={p_star} below sweep best={best} (best_x={best_x}, x*={xs})");
         // Predicted profit in the same ballpark as realized.
+        assert!((p_star - pred).abs() <= pred.abs() * 1e-2 + 8.0,
+            "pred={pred} actual={p_star}");
+    }
+
+    // --- Astroport xyk (constant-product, fee-on-output) analytic-optimum tests ---
+
+    use crate::cosmos::astroport::stable::{AstroStableAsset, AstroportStablePool};
+    use crate::cosmos::astroport::xyk::{AstroAsset, AstroportXykPool};
+
+    /// metadata().id for an Astroport pair is keccak(contract)[12..]. Mirror it so
+    /// test legs reference the right pool.
+    fn astro_addr(contract: &str) -> Address {
+        Address::from_slice(&alloy::primitives::keccak256(contract.as_bytes())[12..])
+    }
+
+    /// Build an Astroport xyk pair from a contract string, denoms, reserves, fee.
+    fn astro_xyk(contract: &str, d_in: &str, r_in: u128, d_out: &str, r_out: u128, fee_bps: u32) -> AnyPool {
+        AnyPool::Cosmos(CosmosPool::AstroportXyk(AstroportXykPool {
+            contract: contract.to_string(),
+            assets: vec![
+                AstroAsset { token: TokenId::cosmos(d_in), reserve: r_in, exponent: 6 },
+                AstroAsset { token: TokenId::cosmos(d_out), reserve: r_out, exponent: 6 },
+            ],
+            fee_bps,
+        }))
+    }
+
+    /// Build an Astroport stable pair from a contract string, denoms, reserves,
+    /// amp, fee.
+    #[allow(clippy::too_many_arguments)] // test factory needs all stable params for both asset slots
+    fn astro_stable(
+        contract: &str,
+        d_in: &str,
+        r_in: u128,
+        d_out: &str,
+        r_out: u128,
+        amp: f64,
+        fee_bps: u32,
+    ) -> AnyPool {
+        AnyPool::Cosmos(CosmosPool::AstroportStable(AstroportStablePool {
+            contract: contract.to_string(),
+            assets: vec![
+                AstroStableAsset { token: TokenId::cosmos(d_in), reserve: r_in, exponent: 6 },
+                AstroStableAsset { token: TokenId::cosmos(d_out), reserve: r_out, exponent: 6 },
+            ],
+            amp,
+            fee_bps,
+        }))
+    }
+
+    /// A trade-instruction leg keyed on an Astroport pair contract string.
+    fn astro_leg(contract: &str, d_in: &str, d_out: &str) -> TradeInstruction {
+        TradeInstruction {
+            pool_id: astro_addr(contract),
+            token_in: TokenId::cosmos(d_in),
+            token_out: TokenId::cosmos(d_out),
+            amount_in: U256::ZERO,
+            amount_out: U256::ZERO,
+        }
+    }
+
+    /// Exact cycle output for an Astroport cycle at input `x`, composing each
+    /// leg's `quote_out` (works across mixed xyk / stable legs). Mirrors a probe.
+    fn astro_cycle_out(cycle: &[TradeInstruction], pools: &[AnyPool], x: f64) -> f64 {
+        let mut amt = x.max(0.0) as u128;
+        for l in cycle {
+            let pool = pools.iter().find(|p| p.metadata().id == l.pool_id).unwrap();
+            amt = match pool {
+                AnyPool::Cosmos(CosmosPool::AstroportXyk(p)) => {
+                    let in_idx = if p.assets[0].token == l.token_in { 0 } else { 1 };
+                    p.quote_out(in_idx, amt)
+                }
+                AnyPool::Cosmos(CosmosPool::AstroportStable(p)) => {
+                    let in_idx = if p.assets[0].token == l.token_in { 0 } else { 1 };
+                    p.quote_out(in_idx, amt)
+                }
+                _ => panic!("non-Astroport leg in astro_cycle_out"),
+            };
+        }
+        amt as f64
+    }
+
+    /// Astroport xyk is a clean Möbius (fee on output), so the analytic optimum is
+    /// EXACT — it must be the argmax of the composed-cycle profit (a numeric sweep
+    /// finds no better point).
+    #[test]
+    fn test_astro_xyk_optimum_matches_sweep() {
+        // uA→uB (balanced) then uB→uA (uA side richer → round-trip arb). 30 bps each.
+        let r: u128 = 1_000_000_000_000; // 1e12 base units
+        let pools = vec![
+            astro_xyk("pairAB", "uA", r, "uB", r, 30),
+            astro_xyk("pairBA", "uB", r, "uA", 2 * r, 30),
+        ];
+        let cycle = vec![astro_leg("pairAB", "uA", "uB"), astro_leg("pairBA", "uB", "uA")];
+
+        let (x_star, pred) = analytic_optimal_input(&cycle, &pools)
+            .expect("profitable Astroport xyk cycle must yield an optimum");
+        let xs = u256_to_f64(x_star);
+        assert!(xs > 0.0);
+
+        let p_star = astro_cycle_out(&cycle, &pools, xs) - xs;
+        assert!(p_star > 0.0, "profit at x* must be positive (got {p_star})");
+
+        // x* must be the argmax: a wide geometric ladder finds nothing better.
+        for f in [0.5f64, 0.8, 0.9, 1.1, 1.25, 1.5, 2.0] {
+            let pf = astro_cycle_out(&cycle, &pools, f * xs) - f * xs;
+            assert!(p_star >= pf - 2.0, "x* not argmax: f={f} p_star={p_star} pf={pf}");
+        }
+        // Möbius predicted profit tracks the exact xyk profit at x* (rounding tol).
+        assert!((p_star - pred).abs() <= pred.abs() * 1e-3 + 4.0,
+            "pred={pred} actual={p_star}");
+    }
+
+    /// Astroport stable uses the Curve invariant (NOT a Möbius), so the numeric
+    /// fallback optimum must match a brute-force numeric sweep maximum.
+    #[test]
+    fn test_astro_stable_optimum_matches_sweep() {
+        // Pool A: uA balanced with uB (symmetric ~1:1). Pool B: uB→uA where the uA
+        // side is richer, so uA→uB→uA clears an arb. amp=20, 5 bps fee each (a
+        // higher amp flattens the curve enough that a 1.2× imbalance no longer
+        // clears the fees — see the amp/imbalance sweep in the design notes).
+        let r: u128 = 1_000_000_000_000; // 1e12 base units
+        let pools = vec![
+            astro_stable("stabAB", "uA", r, "uB", r, 20.0, 5),
+            astro_stable("stabBA", "uB", r, "uA", 12 * r / 10, 20.0, 5),
+        ];
+        let cycle = vec![astro_leg("stabAB", "uA", "uB"), astro_leg("stabBA", "uB", "uA")];
+
+        let (x_star, pred) = analytic_optimal_input(&cycle, &pools)
+            .expect("profitable Astroport stable cycle must yield an optimum");
+        let xs = u256_to_f64(x_star);
+        assert!(xs > 0.0);
+        let p_star = astro_cycle_out(&cycle, &pools, xs) - xs;
+        assert!(p_star > 0.0, "profit at x* must be positive (got {p_star})");
+
+        // Brute-force numeric sweep; x* must be within a small tolerance of the
+        // true sweep maximum.
+        let mut best = f64::NEG_INFINITY;
+        let mut best_x = 0.0;
+        let lo = (xs / 16.0).max(1.0);
+        let n = 4000usize;
+        for k in 0..=n {
+            let t = k as f64 / n as f64;
+            let x = lo * (16.0 * xs / lo).powf(t);
+            let p = astro_cycle_out(&cycle, &pools, x) - x;
+            if p > best {
+                best = p;
+                best_x = x;
+            }
+        }
+        assert!(best > 0.0, "sweep found no profit");
+        assert!(p_star >= best - best.abs() * 5e-3 - 4.0,
+            "analytic p_star={p_star} below sweep best={best} (best_x={best_x}, x*={xs})");
         assert!((p_star - pred).abs() <= pred.abs() * 1e-2 + 8.0,
             "pred={pred} actual={p_star}");
     }
