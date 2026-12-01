@@ -163,6 +163,9 @@ pub enum Chain {
     /// API. Monitor/detection only — no ArbitrageRouter exists on this
     /// chain yet.
     Avalanche,
+    /// Berachain mainnet (chain id 80094, BERA gas). Kodiak V2/V3 are
+    /// discovered through their on-chain Uniswap-compatible factories.
+    Berachain,
 }
 
 /// Ecosystem classification for a chain. Used as the single branch point for
