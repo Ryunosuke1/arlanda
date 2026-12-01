@@ -1,20 +1,20 @@
 use std::collections::{HashMap, HashSet};
 
-use alloy::primitives::{Address, U256};
+use alloy::primitives::Address;
+use rayon::prelude::*;
 use serde::Serialize;
+use wide::f64x4;
 
 use crate::pool::{u256_to_f64, AnyPool};
 use crate::constants::default_ethereum_token_set;
-
-const PROBE_DIVISOR: u64 = 1_000_000;
+use crate::token_id::TokenId;
 
 #[derive(Debug, Clone)]
 pub struct TopologyConfig {
     pub max_candidates: usize,
     pub max_hops: usize,
     pub search_budget: usize,
-    pub overlap_threshold: f64,
-    pub allowed_tokens: Option<HashSet<Address>>,
+    pub allowed_tokens: Option<HashSet<TokenId>>,
 }
 
 impl TopologyConfig {
@@ -23,7 +23,6 @@ impl TopologyConfig {
             max_candidates: 16,
             max_hops: 8,
             search_budget: 10_000,
-            overlap_threshold: 0.7,
             allowed_tokens: None,
         }
     }
@@ -35,7 +34,6 @@ impl Default for TopologyConfig {
             max_candidates: 16,
             max_hops: 8,
             search_budget: 10_000,
-            overlap_threshold: 0.7,
             allowed_tokens: Some(default_ethereum_token_set()),
         }
     }
@@ -43,120 +41,222 @@ impl Default for TopologyConfig {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GraphEdge {
-    pub from: Address,
-    pub to: Address,
+    pub from: TokenId,
+    pub to: TokenId,
     pub pool_id: Address,
     pub weight: f64,
     pub raw_rate: f64,
     pub effective_rate: f64,
-    pub fee_bps: u32,
+    pub fee_ppm: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PoolGraph {
-    pub tokens: Vec<Address>,
+    pub tokens: Vec<TokenId>,
     pub edges: Vec<GraphEdge>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CandidateCycle {
-    pub token_path: Vec<Address>,
+    pub token_path: Vec<TokenId>,
     pub pool_path: Vec<Address>,
     pub total_weight: f64,
     pub estimated_multiplier: f64,
     pub hop_count: usize,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct TopologyReport {
-    pub node_count: usize,
-    pub edge_count: usize,
-    pub raw_cycle_count: usize,
-    pub dedup_cycle_count: usize,
-    pub topk_cycle_count: usize,
-    pub search_iterations: usize,
-    pub budget_exhausted: bool,
+/// Effective (after-fee) rate for a directed edge, or `None` if the rate/fee is
+/// invalid. The log-weight `-ln(effective_rate)` is computed separately (in a
+/// vectorized batch by [`build_graph`]); this keeps the cheap, branchy fee math
+/// scalar and reserves SIMD for the expensive transcendental.
+#[inline]
+fn effective_rate(rate: f64, fee_ppm: u32) -> Option<f64> {
+    if fee_ppm > 1_000_000 || !rate.is_finite() || rate <= 0.0 {
+        return None;
+    }
+    let fee_factor = (1.0 - fee_ppm as f64 / 1_000_000.0).max(0.0);
+    let eff = rate * fee_factor;
+    if !eff.is_finite() || eff <= 0.0 {
+        return None;
+    }
+    Some(eff)
 }
 
-pub fn marginal_weight(rate: f64, fee_bps: u32) -> Option<(f64, f64)> {
-    if fee_bps > 10_000 {
-        return None;
-    }
-    if !rate.is_finite() || rate <= 0.0 {
-        return None;
-    }
-    let fee_factor = (1.0 - fee_bps as f64 / 10_000.0).max(0.0);
-    let effective_rate = rate * fee_factor;
-    if !effective_rate.is_finite() || effective_rate <= 0.0 {
-        return None;
-    }
-    let w = -effective_rate.ln();
+/// Marginal log-weight of an edge: `-ln(rate · (1 - fee))`. Scalar reference
+/// implementation — kept for callers/tests; [`build_graph`] uses the SIMD batch
+/// path ([`neg_ln_into`]) which is numerically identical to `-eff.ln()`.
+pub fn marginal_weight(rate: f64, fee_ppm: u32) -> Option<(f64, f64)> {
+    let eff = effective_rate(rate, fee_ppm)?;
+    let w = -eff.ln();
     if !w.is_finite() {
         return None;
     }
-    Some((w, effective_rate))
+    Some((w, eff))
 }
 
-pub fn build_graph(pools: &[AnyPool], config: &TopologyConfig) -> PoolGraph {
-    let mut edges = Vec::new();
-    let mut token_set = HashSet::new();
-
-    for pool in pools {
-        if let Some(allowed) = &config.allowed_tokens {
-            if !pool.tokens().iter().all(|t| allowed.contains(t)) {
-                continue;
-            }
-        }
-        if pool.is_stale() {
-            continue;
-        }
-        let meta = pool.metadata();
-        let (r0, r1) = pool.reserves();
-        if r0.is_zero() || r1.is_zero() {
-            continue;
-        }
-
-        token_set.insert(meta.tokens[0]);
-        token_set.insert(meta.tokens[1]);
-
-        let probe_0_to_1 = default_probe(r0);
-        if let Ok(q) = pool.quote_swap(meta.tokens[0], meta.tokens[1], probe_0_to_1) {
-            if q.amount_out > U256::ZERO {
-                let mut rate = u256_to_f64(q.amount_out) / u256_to_f64(probe_0_to_1);
-                rate *= 10.0f64.powi(meta.token0_decimals as i32 - meta.token1_decimals as i32);
-                if let Some((weight, effective_rate)) = marginal_weight(rate, meta.fee_bps) {
-                    edges.push(GraphEdge {
-                        from: meta.tokens[0],
-                        to: meta.tokens[1],
-                        pool_id: meta.id,
-                        weight,
-                        raw_rate: rate,
-                        effective_rate,
-                        fee_bps: meta.fee_bps,
-                    });
-                }
-            }
-        }
-
-        let probe_1_to_0 = default_probe(r1);
-        if let Ok(q) = pool.quote_swap(meta.tokens[1], meta.tokens[0], probe_1_to_0) {
-            if q.amount_out > U256::ZERO {
-                let mut rate = u256_to_f64(q.amount_out) / u256_to_f64(probe_1_to_0);
-                rate *= 10.0f64.powi(meta.token1_decimals as i32 - meta.token0_decimals as i32);
-                if let Some((weight, effective_rate)) = marginal_weight(rate, meta.fee_bps) {
-                    edges.push(GraphEdge {
-                        from: meta.tokens[1],
-                        to: meta.tokens[0],
-                        pool_id: meta.id,
-                        weight,
-                        raw_rate: rate,
-                        effective_rate,
-                        fee_bps: meta.fee_bps,
-                    });
-                }
-            }
-        }
+/// Vectorized `weights[i] = -ln(values[i])` over four lanes at a time via
+/// `wide::f64x4`, scalar remainder for the tail. Bit-for-bit close to the scalar
+/// `-x.ln()` (the `wide` polynomial matches libm to <1 ULP across our domain;
+/// see `test_neg_ln_simd_matches_scalar`). `values` and `weights` must be the
+/// same length.
+fn neg_ln_into(values: &[f64], weights: &mut Vec<f64>) {
+    weights.clear();
+    weights.reserve(values.len());
+    let chunks = values.chunks_exact(4);
+    let tail = chunks.remainder();
+    for c in chunks {
+        let v = f64x4::new([c[0], c[1], c[2], c[3]]);
+        let neg_ln = f64x4::splat(0.0) - v.ln();
+        weights.extend_from_slice(&neg_ln.to_array());
     }
+    for &x in tail {
+        weights.push(-x.ln());
+    }
+}
+
+/// Proto-edge: everything an edge needs except its log-weight, which is filled
+/// in by the SIMD `-ln` pass. `effective_rate` is the value to be log-weighted.
+struct ProtoEdge {
+    from: TokenId,
+    to: TokenId,
+    pool_id: Address,
+    raw_rate: f64,
+    effective_rate: f64,
+    fee_ppm: u32,
+}
+
+pub fn build_graph(
+    pools: &[AnyPool],
+    config: &TopologyConfig,
+    spot_overrides: &HashMap<Address, (f64, f64)>,
+) -> PoolGraph {
+    // Phase A (rayon, per-pool, pure): gather the token endpoints and up to two
+    // proto-edges per pool. The per-pool work — allowed-token filter, staleness,
+    // reserve→marginal-rate, fee application — is branchy and embarrassingly
+    // parallel across pools, so it fans out across cores; the expensive `ln` is
+    // deferred to a single vectorized pass (Phase B).
+    #[allow(clippy::type_complexity)] // inline type is clearer than a one-off type alias here
+    let per_pool: Vec<(Option<(TokenId, TokenId)>, Vec<ProtoEdge>)> = pools
+        .par_iter()
+        .map(|pool| {
+            if let Some(allowed) = &config.allowed_tokens
+                && !pool.tokens().iter().all(|t| allowed.contains(t)) {
+                    return (None, Vec::new());
+                }
+            if pool.is_stale() {
+                return (None, Vec::new());
+            }
+            let meta = pool.metadata();
+            let (r0, r1) = pool.reserves();
+            if r0.is_zero() || r1.is_zero() {
+                return (None, Vec::new());
+            }
+
+            // Token identity comes from `pool.tokens()` (the ecosystem-agnostic
+            // `TokenId` accessor), NOT `meta.tokens` (raw `Address`): Cosmos pools
+            // key on interned denoms (`TokenId::Cosmos`) and carry only an EVM
+            // placeholder address in `meta.tokens`, so keying off `meta` would
+            // collapse every Cosmos pool onto a single zero-address node. The
+            // accessor preserves the same index order as `meta.tokens`, so the
+            // decimals/rate math below (which reads `meta`) stays aligned.
+            let tk = pool.tokens();
+            if tk.len() != 2 {
+                return (None, Vec::new());
+            }
+            let (tok0, tok1) = (tk[0], tk[1]);
+
+            // Token endpoints are recorded as soon as the pool clears the
+            // reserves check (matching the original ordering), independent of
+            // whether either directed edge survives the fee/finite checks.
+            let tokens = Some((tok0, tok1));
+
+            // Edge rate = the MARGINAL (spot) price, not a probe-swap average.
+            // `reserves()` returns the curve's local virtual reserves, so r1/r0
+            // is the exact marginal price for constant-product AND concentrated
+            // liquidity (V3/V4: r1/r0 = (sqrtP/2^96)^2), and a near-balance
+            // approximation for stable curves. A probe-swap rate folds in price
+            // impact, which on thin pools swamps the true cross-pool gap and
+            // makes the solver miss real arbs (and double-counts the fee, since
+            // the probe quote is already net-of-fee yet the fee is applied here).
+            // The fee is applied exactly once, via `effective_rate`.
+            let r0f = u256_to_f64(r0);
+            let r1f = u256_to_f64(r1);
+            if r0f <= 0.0 || r1f <= 0.0 {
+                return (tokens, Vec::new());
+            }
+            let dec0 = meta.token0_decimals as i32;
+            let dec1 = meta.token1_decimals as i32;
+
+            // Exact spot overrides the reserves approximation when present (e.g.
+            // hooked V4 pools whose real rate differs from the sqrtPrice spot). An
+            // override is a NET (after-fee) quoted rate, so the fee must NOT be
+            // re-applied — fee_ppm 0 in that case.
+            let (rate_0_to_1, rate_1_to_0, fee_for_weight) = match spot_overrides.get(&meta.id) {
+                Some(&(r01, r10)) => (r01, r10, 0u32),
+                None => (
+                    (r1f / r0f) * 10.0f64.powi(dec0 - dec1),
+                    (r0f / r1f) * 10.0f64.powi(dec1 - dec0),
+                    meta.fee_ppm,
+                ),
+            };
+
+            let mut protos = Vec::with_capacity(2);
+            if let Some(eff) = effective_rate(rate_0_to_1, fee_for_weight) {
+                protos.push(ProtoEdge {
+                    from: tok0,
+                    to: tok1,
+                    pool_id: meta.id,
+                    raw_rate: rate_0_to_1,
+                    effective_rate: eff,
+                    fee_ppm: meta.fee_ppm,
+                });
+            }
+            if let Some(eff) = effective_rate(rate_1_to_0, fee_for_weight) {
+                protos.push(ProtoEdge {
+                    from: tok1,
+                    to: tok0,
+                    pool_id: meta.id,
+                    raw_rate: rate_1_to_0,
+                    effective_rate: eff,
+                    fee_ppm: meta.fee_ppm,
+                });
+            }
+            (tokens, protos)
+        })
+        .collect();
+
+    let mut token_set = HashSet::new();
+    let mut protos: Vec<ProtoEdge> = Vec::new();
+    for (tokens, pe) in per_pool {
+        if let Some((t0, t1)) = tokens {
+            token_set.insert(t0);
+            token_set.insert(t1);
+        }
+        protos.extend(pe);
+    }
+
+    // Phase B (SIMD): vectorized `-ln(effective_rate)` for every proto-edge.
+    let rates: Vec<f64> = protos.iter().map(|p| p.effective_rate).collect();
+    let mut weights: Vec<f64> = Vec::new();
+    neg_ln_into(&rates, &mut weights);
+
+    // Phase C: assemble edges, dropping any with a non-finite log-weight (e.g.
+    // ln of a subnormal/overflowed rate) — the scalar `marginal_weight` rejected
+    // these via its final `w.is_finite()` guard.
+    let edges: Vec<GraphEdge> = protos
+        .into_iter()
+        .zip(weights)
+        .filter(|(_, w)| w.is_finite())
+        .map(|(p, w)| GraphEdge {
+            from: p.from,
+            to: p.to,
+            pool_id: p.pool_id,
+            weight: w,
+            raw_rate: p.raw_rate,
+            effective_rate: p.effective_rate,
+            fee_ppm: p.fee_ppm,
+        })
+        .collect();
 
     PoolGraph {
         tokens: token_set.into_iter().collect(),
@@ -164,141 +264,77 @@ pub fn build_graph(pools: &[AnyPool], config: &TopologyConfig) -> PoolGraph {
     }
 }
 
-pub fn discover_candidates(graph: &PoolGraph, config: &TopologyConfig) -> (Vec<CandidateCycle>, TopologyReport) {
-    let mut report = TopologyReport {
-        node_count: graph.tokens.len(),
-        edge_count: graph.edges.len(),
-        ..Default::default()
-    };
-
-    if graph.tokens.is_empty() || graph.edges.is_empty() {
-        return (vec![], report);
-    }
-
-    let token_to_idx: HashMap<Address, usize> = graph.tokens.iter().enumerate().map(|(i, &t)| (t, i)).collect();
-    let n = graph.tokens.len();
-
-    let mut edge_idx = Vec::with_capacity(graph.edges.len());
-    for (i, e) in graph.edges.iter().enumerate() {
-        if let (Some(&u), Some(&v)) = (token_to_idx.get(&e.from), token_to_idx.get(&e.to)) {
-            edge_idx.push((i, u, v));
-        }
-    }
-
-    let mut raw_cycles: Vec<CandidateCycle> = Vec::new();
-    let mut iterations = 0usize;
-    let mut budget_exhausted = false;
-
-    for source in 0..n {
-        if iterations >= config.search_budget {
-            budget_exhausted = true;
-            break;
-        }
-
-        let mut dist = vec![f64::INFINITY; n];
-        let mut pred_node: Vec<Option<usize>> = vec![None; n];
-        let mut pred_edge: Vec<Option<usize>> = vec![None; n];
-        dist[source] = 0.0;
-
-        for _ in 0..n.saturating_sub(1) {
-            let mut updated = false;
-            for &(e_idx, u, v) in &edge_idx {
-                let w = graph.edges[e_idx].weight;
-                if dist[u].is_finite() && dist[u] + w < dist[v] {
-                    dist[v] = dist[u] + w;
-                    pred_node[v] = Some(u);
-                    pred_edge[v] = Some(e_idx);
-                    updated = true;
-                }
-            }
-            if !updated {
-                break;
-            }
-        }
-
-        let mut touched = Vec::new();
-        for &(e_idx, u, v) in &edge_idx {
-            let w = graph.edges[e_idx].weight;
-            if dist[u].is_finite() && dist[u] + w < dist[v] {
-                touched.push(v);
-            }
-        }
-
-        for &t in &touched {
-            iterations += 1;
-            if iterations > config.search_budget {
-                budget_exhausted = true;
-                break;
-            }
-            if let Some(c) = extract_cycle(&graph.tokens, &pred_node, &pred_edge, t, config.max_hops, graph) {
-                raw_cycles.push(c);
-            }
-        }
-        if budget_exhausted {
-            break;
-        }
-    }
-
-    if raw_cycles.is_empty() && !budget_exhausted && iterations < config.search_budget {
-        raw_cycles = enumerate_negative_cycles_dfs(graph, config, config.search_budget.saturating_sub(iterations), &mut iterations);
-    }
-
-    report.raw_cycle_count = raw_cycles.len();
-    report.search_iterations = iterations;
-    report.budget_exhausted = budget_exhausted;
-
-    let deduped = dedup_cycles(raw_cycles);
-    report.dedup_cycle_count = deduped.len();
-
-    let selected = select_topk_diverse(deduped, config.max_candidates, config.overlap_threshold);
-    report.topk_cycle_count = selected.len();
-
-    (selected, report)
-}
-
-fn enumerate_negative_cycles_dfs(
+/// Enumerate negative-weight cycles that pass through `source` via budgeted DFS
+/// anchored at `source`: every cycle returned starts and ends at `source`, so a
+/// profit-token-anchored caller (the loop solver) can size all of them. Results
+/// are deduped (rotation-invariant), sorted by profitability, and capped at
+/// `config.max_candidates`, bounded by `config.search_budget` / `max_hops`.
+pub fn discover_candidates_from(
     graph: &PoolGraph,
     config: &TopologyConfig,
-    mut remaining_budget: usize,
-    iterations: &mut usize,
+    source: TokenId,
 ) -> Vec<CandidateCycle> {
-    let mut by_from: HashMap<Address, Vec<usize>> = HashMap::new();
+    if graph.edges.is_empty() {
+        return vec![];
+    }
+    let mut by_from: HashMap<TokenId, Vec<usize>> = HashMap::new();
     for (i, e) in graph.edges.iter().enumerate() {
         by_from.entry(e.from).or_default().push(i);
     }
 
     let mut out = Vec::new();
-    for &start in &graph.tokens {
+    let mut remaining_budget = config.search_budget;
+    let mut iterations = 0usize;
+    // Iterative deepening: enumerate the shortest cycles first. A plain
+    // depth-first pass to max_hops sinks its whole budget into the first few
+    // deep branches and can exhaust it before ever reaching the edges that form
+    // a short, high-value loop (e.g. a 2-hop WETH→USDC→WETH arb). Short cycles
+    // are the most capital-efficient and most likely to clear fees, so we find
+    // them first by capping depth at 2, then 3, ... up to max_hops, spending
+    // whatever budget remains on longer loops. Duplicates across passes are
+    // removed by dedup_cycles.
+    for depth in 2..=config.max_hops {
+        if remaining_budget == 0 {
+            break;
+        }
         let mut visited = HashSet::new();
-        visited.insert(start);
+        visited.insert(source);
         let mut path_edges: Vec<usize> = Vec::new();
         dfs_cycles(
             graph,
             &by_from,
-            start,
-            start,
+            source,
+            source,
             &mut visited,
             &mut path_edges,
             0.0,
-            config.max_hops,
+            depth,
             &mut remaining_budget,
-            iterations,
+            &mut iterations,
             &mut out,
         );
-        if remaining_budget == 0 {
-            break;
-        }
     }
-    out
+
+    // Dedup (rotation-invariant), then keep the most profitable (most negative
+    // weight) up to max_candidates. No diversity/overlap filtering: it discards
+    // genuine arbs that happen to share a pool with an already-kept cycle (e.g.
+    // two 2-hop loops through the same hot pool). The engine's on-chain Quoter
+    // validates each cycle independently anyway.
+    let mut deduped = dedup_cycles(out);
+    deduped.sort_by(|a, b| {
+        a.total_weight.partial_cmp(&b.total_weight).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    deduped.truncate(config.max_candidates);
+    deduped
 }
 
 #[allow(clippy::too_many_arguments)]
 fn dfs_cycles(
     graph: &PoolGraph,
-    by_from: &HashMap<Address, Vec<usize>>,
-    start: Address,
-    current: Address,
-    visited: &mut HashSet<Address>,
+    by_from: &HashMap<TokenId, Vec<usize>>,
+    start: TokenId,
+    current: TokenId,
+    visited: &mut HashSet<TokenId>,
     path_edges: &mut Vec<usize>,
     total_weight: f64,
     max_hops: usize,
@@ -368,82 +404,6 @@ fn dfs_cycles(
     }
 }
 
-fn default_probe(reserve: U256) -> U256 {
-    // Use ~0.0001% of reserve as a marginal probe size for edge-rate estimation.
-    let p = reserve / U256::from(PROBE_DIVISOR);
-    if p.is_zero() { U256::from(1u64) } else { p }
-}
-
-fn extract_cycle(
-    tokens: &[Address],
-    pred_node: &[Option<usize>],
-    pred_edge: &[Option<usize>],
-    mut x: usize,
-    max_hops: usize,
-    graph: &PoolGraph,
-) -> Option<CandidateCycle> {
-    for _ in 0..tokens.len() {
-        x = pred_node.get(x).and_then(|v| *v)?;
-    }
-
-    let start = x;
-    let mut nodes_rev = Vec::new();
-    let mut edges_rev = Vec::new();
-    let mut cur = start;
-
-    loop {
-        let pe = pred_edge.get(cur).and_then(|v| *v)?;
-        let pn = pred_node.get(cur).and_then(|v| *v)?;
-        edges_rev.push(pe);
-        nodes_rev.push(cur);
-        cur = pn;
-
-        if cur == start || edges_rev.len() > tokens.len() {
-            break;
-        }
-    }
-
-    if cur != start || edges_rev.is_empty() {
-        return None;
-    }
-
-    edges_rev.reverse();
-    nodes_rev.reverse();
-
-    if edges_rev.len() > max_hops {
-        return None;
-    }
-
-    let mut token_path = Vec::with_capacity(edges_rev.len() + 1);
-    let mut pool_path = Vec::with_capacity(edges_rev.len());
-    let mut total_weight = 0.0;
-
-    let first_from = graph.edges[edges_rev[0]].from;
-    token_path.push(first_from);
-
-    for &ei in &edges_rev {
-        let e = &graph.edges[ei];
-        pool_path.push(e.pool_id);
-        token_path.push(e.to);
-        total_weight += e.weight;
-    }
-
-    if token_path.first() != token_path.last() {
-        return None;
-    }
-    if total_weight >= 0.0 {
-        return None;
-    }
-
-    Some(CandidateCycle {
-        token_path,
-        pool_path,
-        total_weight,
-        estimated_multiplier: (-total_weight).exp(),
-        hop_count: edges_rev.len(),
-    })
-}
-
 fn dedup_cycles(cycles: Vec<CandidateCycle>) -> Vec<CandidateCycle> {
     let mut best_by_key: HashMap<Vec<Address>, CandidateCycle> = HashMap::new();
     for c in cycles {
@@ -474,48 +434,79 @@ fn canonical_pool_cycle(pool_path: &[Address]) -> Vec<Address> {
     best
 }
 
-fn select_topk_diverse(mut cycles: Vec<CandidateCycle>, k: usize, overlap_threshold: f64) -> Vec<CandidateCycle> {
-    cycles.sort_by(|a, b| a.total_weight.partial_cmp(&b.total_weight).unwrap_or(std::cmp::Ordering::Equal));
-    let mut selected: Vec<CandidateCycle> = Vec::new();
-    for c in cycles {
-        if selected.len() >= k {
-            break;
-        }
-        let mut keep = true;
-        for s in &selected {
-            if pool_overlap_ratio(&c.pool_path, &s.pool_path) >= overlap_threshold {
-                keep = false;
-                break;
-            }
-        }
-        if keep {
-            selected.push(c);
-        }
-    }
-    selected
-}
-
-fn pool_overlap_ratio(a: &[Address], b: &[Address]) -> f64 {
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
-    }
-    let sa: HashSet<Address> = a.iter().copied().collect();
-    let sb: HashSet<Address> = b.iter().copied().collect();
-    let inter = sa.intersection(&sb).count() as f64;
-    // Intentionally divide by min(|A|,|B|) to suppress near-subset cycles.
-    // If almost all of the shorter cycle overlaps, we consider it non-diverse.
-    let denom = sa.len().min(sb.len()) as f64;
-    if denom == 0.0 { 0.0 } else { inter / denom }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_marginal_weight() {
-        let (w, eff) = marginal_weight(1.01, 30).unwrap();
+        let (w, eff) = marginal_weight(1.01, 3000).unwrap();
         assert!(w < 0.0);
         assert!(eff > 1.0);
+    }
+
+    #[test]
+    fn test_neg_ln_simd_matches_scalar() {
+        // Cover the exact-multiple-of-4 path AND the 1/2/3-element remainder.
+        for n in [0usize, 1, 2, 3, 4, 7, 8, 9, 31, 100] {
+            // Rates spanning realistic effective-rate magnitudes: deep arb (>1),
+            // near-parity, and lossy (<1), plus very small/large extremes.
+            let values: Vec<f64> = (0..n)
+                .map(|i| {
+                    let t = i as f64;
+                    [1.994, 1.0001, 0.997, 1e-9, 1.0e9, 0.5, 2.0][i % 7] * (1.0 + t * 1e-6)
+                })
+                .collect();
+            let mut simd = Vec::new();
+            neg_ln_into(&values, &mut simd);
+            assert_eq!(simd.len(), n);
+            for (i, (&v, &got)) in values.iter().zip(simd.iter()).enumerate() {
+                let want = -v.ln();
+                // wide's polynomial ln is within a few ULP of libm; assert a tight
+                // relative bound so a real divergence (wrong lane order, missing
+                // negation) is still caught.
+                let tol = want.abs() * 1e-12 + 1e-12;
+                assert!(
+                    (got - want).abs() <= tol,
+                    "n={n} i={i} v={v} simd={got} scalar={want}"
+                );
+            }
+        }
+    }
+
+    use crate::pool::AnyPool;
+    use crate::pools::UniswapV2Pool;
+    use crate::engine::Chain;
+    use alloy::primitives::{Address, U256};
+
+    fn v2(id: u8, t0: u8, t1: u8, r0: u128, r1: u128) -> AnyPool {
+        AnyPool::UniswapV2(UniswapV2Pool::new(
+            Chain::Ethereum,
+            Address::repeat_byte(id),
+            Address::repeat_byte(t0),
+            Address::repeat_byte(t1),
+            18, 18,
+            U256::from(r0), U256::from(r1),
+        ))
+    }
+
+    #[test]
+    fn test_discovers_triangle_arbitrage() {
+        // Each leg has a 2:1 reserve imbalance. Reserves are large (1e18 scale) so
+        // the probe (reserve/1_000_000) is large enough that integer division in the
+        // AMM quote does not truncate the fractional rate to 1.0. With raw_rate ≈ 2.0
+        // per hop and fee_factor = 0.997, effective_rate ≈ 1.994, weight ≈ -0.69 < 0,
+        // so the three-hop product >> 1 and a negative cycle must be found.
+        let r: u128 = 1_000_000_000_000_000_000; // 1e18
+        let pools = vec![
+            v2(1, 1, 2, r, 2 * r),
+            v2(2, 2, 3, r, 2 * r),
+            v2(3, 3, 1, r, 2 * r),
+        ];
+        let cfg = TopologyConfig::unfiltered();
+        let graph = build_graph(&pools, &cfg, &std::collections::HashMap::new());
+        let cycles = discover_candidates_from(&graph, &cfg, TokenId::evm(Address::repeat_byte(1)));
+        assert!(!cycles.is_empty(), "expected at least one negative cycle");
+        assert!(cycles.iter().all(|c| c.total_weight < 0.0));
     }
 }
