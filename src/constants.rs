@@ -984,6 +984,40 @@ pub const AVALANCHE_CONFIG: ChainConfig = ChainConfig {
     ],
 };
 
+// --- Berachain mainnet (chain id 80094, BERA gas) ---
+// Deployments are listed in Kodiak's official contract registry. The V3
+// factory deployment block is not published; start at genesis as a conservative
+// lower bound (Berachain mainnet launched in February 2025).
+pub const BERACHAIN_WBERA: Address = address!("6969696969696969696969696969696969696969");
+pub const BERACHAIN_USDT0: Address = address!("779Ded0c9e1022225f8E0630b35a9b54bE713736");
+pub const BERACHAIN_KODIAK_V3_FACTORY: Address = address!("D84CBf0B02636E7f53dB9E5e45A616E05d710990");
+pub const BERACHAIN_KODIAK_V3_QUOTER_V2: Address = address!("644C8D6E501f7C994B74F5ceA96abe65d0BA662B");
+pub const BERACHAIN_KODIAK_V2_FACTORY: Address = address!("5e705e184d233ff2a7cb1553793464a9d0c3028f");
+pub const BERACHAIN_KODIAK_V3_FROM_BLOCK: u64 = 1;
+
+pub const BERACHAIN_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Berachain,
+    weth: BERACHAIN_WBERA,
+    // Circle's published deployments do not list Berachain, and Berachain's
+    // official token list identifies its USDC.e as Stargate-bridged, not native
+    // Circle USDC. Keep this unset rather than substituting a different asset.
+    usdc: Address::ZERO,
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://rpc.berachain.com"],
+    dexes: &[
+        // Kodiak V3 (Uniswap V3 fork); exact factory block unavailable.
+        DexEntry::onchain_v3(
+            "kodiak_v3",
+            BERACHAIN_KODIAK_V3_FACTORY,
+            BERACHAIN_KODIAK_V3_QUOTER_V2,
+            BERACHAIN_KODIAK_V3_FROM_BLOCK,
+        ),
+        // Kodiak V2 (Uniswap V2 factory/pair interface).
+        DexEntry::onchain_v2("kodiak_v2", BERACHAIN_KODIAK_V2_FACTORY),
+    ],
+};
+
 /// Get the configuration for a specific chain.
 pub fn get_config(chain: Chain) -> &'static ChainConfig {
     match chain {
@@ -1010,6 +1044,7 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::ArcMainnet => &ARC_MAINNET_CONFIG,
         Chain::Bsc => &BSC_CONFIG,
         Chain::Avalanche => &AVALANCHE_CONFIG,
+        Chain::Berachain => &BERACHAIN_CONFIG,
     }
 }
 
@@ -1034,6 +1069,44 @@ pub fn default_min_tvl_usd(chain: Chain) -> u64 {
         | Chain::Avalanche => 1_000_000,
         // Thin / emerging chains + testnets: $1 floor.
         _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod berachain_tests {
+    use super::*;
+
+    #[test]
+    fn berachain_uses_thin_chain_tvl_floor_and_kodiak_factories() {
+        assert_eq!(default_min_tvl_usd(Chain::Berachain), 1);
+        assert_eq!(get_config(Chain::Berachain).chain, Chain::Berachain);
+        assert_eq!(get_config(Chain::Berachain).weth, BERACHAIN_WBERA);
+        assert_eq!(get_config(Chain::Berachain).usdc, Address::ZERO);
+        assert_eq!(
+            BERACHAIN_USDT0,
+            address!("779Ded0c9e1022225f8E0630b35a9b54bE713736")
+        );
+        assert_eq!(
+            get_config(Chain::Berachain).default_rpc_endpoints,
+            &["https://rpc.berachain.com"]
+        );
+        assert_eq!(get_config(Chain::Berachain).dexes.len(), 2);
+        assert_eq!(
+            get_config(Chain::Berachain).dexes[0].factory,
+            Some(BERACHAIN_KODIAK_V3_FACTORY)
+        );
+        assert_eq!(
+            get_config(Chain::Berachain).dexes[0].quoter,
+            Some(BERACHAIN_KODIAK_V3_QUOTER_V2)
+        );
+        assert_eq!(
+            get_config(Chain::Berachain).dexes[0].from_block,
+            BERACHAIN_KODIAK_V3_FROM_BLOCK
+        );
+        assert_eq!(
+            get_config(Chain::Berachain).dexes[1].factory,
+            Some(BERACHAIN_KODIAK_V2_FACTORY)
+        );
     }
 }
 

@@ -11,32 +11,37 @@ use alloy::providers::Provider;
 pub(crate) fn parse_chain() -> Chain {
     std::env::var("CHAIN")
         .ok()
-        .map(|s| match s.to_lowercase().as_str() {
-            "arbitrum" => Chain::Arbitrum,
-            "optimism" => Chain::Optimism,
-            "base" => Chain::Base,
-            "polygon" => Chain::Polygon,
-            "monad" => Chain::Monad,
-            "unichain" => Chain::Unichain,
-            "zksync" | "era" | "zksync-era" => Chain::Zksync,
-            "sepolia" => Chain::Sepolia,
-            "kaia" | "klaytn" | "cypress" => Chain::Kaia,
-            "kairos" | "baobab" => Chain::KaiaKairos,
-            "kava" => Chain::Kava,
-            "kava-testnet" | "kavatestnet" => Chain::KavaTestnet,
-            "tempo" => Chain::Tempo,
-            "tempo-testnet" | "moderato" => Chain::TempoTestnet,
-            "arc" | "5042002" => Chain::Arc,
-            "arc-mainnet" | "arc_mainnet" | "5042" => Chain::ArcMainnet,
-            "elysium" | "99901" => Chain::Elysium,
-            "osmosis" | "osmosis-1" => Chain::Osmosis,
-            "neutron" | "neutron-1" => Chain::Neutron,
-            "robinhood" | "robinhood-chain" | "4663" => Chain::Robinhood,
-            "bsc" | "bnb" | "bnbchain" | "56" => Chain::Bsc,
-            "avalanche" | "avax" | "43114" => Chain::Avalanche,
-            _ => Chain::Ethereum,
-        })
+        .map(|s| parse_chain_name(&s))
         .unwrap_or(Chain::Ethereum)
+}
+
+fn parse_chain_name(name: &str) -> Chain {
+    match name.to_lowercase().as_str() {
+        "arbitrum" => Chain::Arbitrum,
+        "optimism" => Chain::Optimism,
+        "base" => Chain::Base,
+        "polygon" => Chain::Polygon,
+        "monad" => Chain::Monad,
+        "unichain" => Chain::Unichain,
+        "zksync" | "era" | "zksync-era" => Chain::Zksync,
+        "sepolia" => Chain::Sepolia,
+        "kaia" | "klaytn" | "cypress" => Chain::Kaia,
+        "kairos" | "baobab" => Chain::KaiaKairos,
+        "kava" => Chain::Kava,
+        "kava-testnet" | "kavatestnet" => Chain::KavaTestnet,
+        "tempo" => Chain::Tempo,
+        "tempo-testnet" | "moderato" => Chain::TempoTestnet,
+        "arc" | "5042002" => Chain::Arc,
+        "arc-mainnet" | "arc_mainnet" | "5042" => Chain::ArcMainnet,
+        "elysium" | "99901" => Chain::Elysium,
+        "osmosis" | "osmosis-1" => Chain::Osmosis,
+        "neutron" | "neutron-1" => Chain::Neutron,
+        "robinhood" | "robinhood-chain" | "4663" => Chain::Robinhood,
+        "bsc" | "bnb" | "bnbchain" | "56" => Chain::Bsc,
+        "avalanche" | "avax" | "43114" => Chain::Avalanche,
+        "berachain" | "bera" | "80094" => Chain::Berachain,
+        _ => Chain::Ethereum,
+    }
 }
 
 /// Register the chain's DEX discoveries from the config-driven registry.
@@ -64,4 +69,16 @@ pub(crate) fn wire_discovery<P: Provider + Clone + 'static>(
         engine.add_discovery(disc);
     }
     tracing::info!("registry: {} discovery target(s) enabled for {:?}", n_disc, chain);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn berachain_chain_name_and_id_aliases_parse() {
+        for alias in ["berachain", "bera", "80094", "BERACHAIN"] {
+            assert_eq!(parse_chain_name(alias), Chain::Berachain);
+        }
+    }
 }
