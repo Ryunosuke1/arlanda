@@ -48,6 +48,7 @@ fn balancer_chain(chain: Chain) -> Option<&'static str> {
         Chain::Optimism => Some("OPTIMISM"),
         Chain::Base => Some("BASE"),
         Chain::Polygon => Some("POLYGON"),
+        Chain::Avalanche => Some("AVALANCHE"),
         _ => None,
     }
 }

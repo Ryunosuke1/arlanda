@@ -27,8 +27,13 @@ pub(crate) fn parse_chain() -> Chain {
             "tempo" => Chain::Tempo,
             "tempo-testnet" | "moderato" => Chain::TempoTestnet,
             "arc" | "5042002" => Chain::Arc,
+            "arc-mainnet" | "arc_mainnet" | "5042" => Chain::ArcMainnet,
+            "elysium" | "99901" => Chain::Elysium,
             "osmosis" | "osmosis-1" => Chain::Osmosis,
             "neutron" | "neutron-1" => Chain::Neutron,
+            "robinhood" | "robinhood-chain" | "4663" => Chain::Robinhood,
+            "bsc" | "bnb" | "bnbchain" | "56" => Chain::Bsc,
+            "avalanche" | "avax" | "43114" => Chain::Avalanche,
             _ => Chain::Ethereum,
         })
         .unwrap_or(Chain::Ethereum)

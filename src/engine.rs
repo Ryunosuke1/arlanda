@@ -127,6 +127,42 @@ pub enum Chain {
     /// engine routes discovery through the LCD path (Astroport factory) instead
     /// of the on-chain enumerator.
     Neutron,
+    /// Robinhood Chain mainnet (Arbitrum Orbit L2 settling to Ethereum; chain
+    /// id 4663, ETH gas, ~100ms blocks). Uniswap v2/v3/v4 deployed day one
+    /// (2026-07-01). The Graph has NO subgraphs for this chain, so discovery is
+    /// on-chain factory enumeration (V2 `allPairs`, V3 `PoolCreated` scan),
+    /// wired like Kaia/Tempo. Monitor/detection only until an executor is
+    /// deployed — no ArbitrageRouter exists on this chain yet.
+    Robinhood,
+    /// Elysium mainnet (Kinetiq's Hyperliquid L2, Arbitrum Orbit settling to
+    /// HyperEVM; chain id 99901, HYPE gas, ~100ms blocks). Uniswap v2/v3/v4
+    /// deployed 2026-11-11, plus Ramses V3 and Aero Slipstream. The Graph has
+    /// no subgraphs for this chain, so discovery is on-chain factory
+    /// enumeration (V2 `allPairs`, V3 `PoolCreated` scan); V4 is subgraph-only
+    /// in this codebase and NOT wired. Monitor/detection only — no
+    /// ArbitrageRouter exists on this chain yet.
+    Elysium,
+    /// Circle Arc mainnet (EVM L1; chain id 5042, native USDC gas at 18
+    /// decimals). Uniswap v2/v3/v4 live from the 2026-09-16 launch. Discovery
+    /// is on-chain factory enumeration (V2 `allPairs`, V3 `PoolCreated` scan);
+    /// V4 is subgraph-only in this codebase and NOT wired. Monitor/detection
+    /// only — no ArbitrageRouter exists on this chain yet.
+    ArcMainnet,
+    /// BNB Smart Chain mainnet (chain id 56, BNB gas, sub-second blocks).
+    /// PancakeSwap is the dominant venue (V2 factory holds ~3.84M pairs);
+    /// Uniswap v3/v4, SushiSwap v2 also live. Discovery is on-chain factory
+    /// enumeration (V2 `allPairs`, V3 `PoolCreated` scan) plus the V4
+    /// subgraph. Monitor/detection only — no ArbitrageRouter exists on this
+    /// chain yet.
+    Bsc,
+    /// Avalanche C-Chain mainnet (chain id 43114, AVAX gas, ~1s blocks).
+    /// Pangolin is the native DEX; Uniswap v2/v3, SushiSwap v2/v3 and
+    /// Balancer v2 are also live. Trader Joe's Liquidity Book is NOT a
+    /// V2/V3-style AMM and is not modelled. Discovery is on-chain factory
+    /// enumeration (V2 `allPairs`, V3 `PoolCreated` scan) plus the Balancer
+    /// API. Monitor/detection only — no ArbitrageRouter exists on this
+    /// chain yet.
+    Avalanche,
 }
 
 /// Ecosystem classification for a chain. Used as the single branch point for
@@ -952,6 +988,32 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         // solver so candidate generation ranks these pools off the real rate.
         let mut spot_overrides: HashMap<Address, (f64, f64)> = HashMap::new();
         let mut evict_done = false;
+        // Exact spot for Solidly-type stable pools (Velodrome V1/V2 stable)
+        // from the invariant derivative on DECIMALS-NORMALIZED reserves.
+        // topology.rs prices edges by r1/r0, which is wrong for stable curves
+        // (and the raw-reserve derivative in compute_delta is wrong too: for
+        // the Base WETH/USDC pool it gives ~15,431 USDC/WETH vs the true
+        // ~1,714.6). Overrides are NET (after-fee) rates in topology.rs, so
+        // the fee is folded in here via gamma. Pure math, no RPC needed.
+        for p in &pools {
+            if !matches!(p, AnyPool::VelodromeV2Stable(_) | AnyPool::VelodromeV1Stable(_)) {
+                continue;
+            }
+            let m = p.metadata();
+            let (r0, r1) = p.reserves();
+            let x = crate::pool::u256_to_f64(r0) / 10f64.powi(m.token0_decimals as i32);
+            let y = crate::pool::u256_to_f64(r1) / 10f64.powi(m.token1_decimals as i32);
+            if x <= 0.0 || y <= 0.0 {
+                continue;
+            }
+            // |dy/dx| of x^3*y + x*y^3 = k, in human (decimals-normalized) units.
+            let deriv = (3.0 * x * x * y + y * y * y) / (x * x * x + 3.0 * x * y * y);
+            if !deriv.is_finite() || deriv <= 0.0 {
+                continue;
+            }
+            let gamma = (1_000_000 - m.fee_ppm) as f64 / 1_000_000.0;
+            spot_overrides.insert(m.id, (deriv * gamma, (1.0 / deriv) * gamma));
+        }
         if let Some(validator) = &self.revm_validator
             && let Some(quoter) = crate::constants::uniswap_v4_quoter(chain) {
                 let mut meta_list: Vec<(Address, i32, i32, U256, U256)> = Vec::new();
@@ -1196,10 +1258,11 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         //    the node's eth_call gas cap limits batch size. True sub-block-time
         //    validation needs LOCAL revm simulation (no per-call RPC), not this.
         let use_batch = std::env::var("VALIDATE_BATCH").map(|v| v == "1").unwrap_or(false);
+        let validate_chunk: usize = std::env::var("VALIDATE_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(8);
         let results: Vec<Option<(U256, U256, Vec<TradeInstruction>)>> = match (router_opt, ctx_ref) {
             (Some(router), Some(ctx)) => {
                 let mut acc = Vec::with_capacity(sol.cycles.len());
-                for chunk in sol.cycles.chunks(8) {
+                for chunk in sol.cycles.chunks(validate_chunk) {
                     let part = futures::future::join_all(chunk.iter().map(|cycle| {
                         crate::executor::optimize_cycle_via_router(cycle, pi_ref, ctx, router, profit_token, provider)
                     })).await;
@@ -1210,7 +1273,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             _ if use_batch => tx_decomposer::optimize_cycles_batched(&sol.cycles, pools_ref, provider).await,
             _ => {
                 let mut acc = Vec::with_capacity(sol.cycles.len());
-                for chunk in sol.cycles.chunks(8) {
+                for chunk in sol.cycles.chunks(validate_chunk) {
                     let part = futures::future::join_all(chunk.iter().map(|cycle| {
                         let seed = tx_decomposer::analytic_optimal_input(cycle, pools_ref)
                             .map(|(x, _)| x).unwrap_or(cycle[0].amount_in);

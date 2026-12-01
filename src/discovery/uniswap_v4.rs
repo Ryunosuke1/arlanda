@@ -90,6 +90,14 @@ impl PoolDiscovery for UniswapV4Discovery {
         // Quoter validation are the real quality gate.
         loop {
             // V4 subgraph: `Pool` entity keyed by bytes32 id, with tickSpacing/hooks.
+            // Known upstream defect (verified 2026-12-01): the Arbitrum
+            // deployment G5TsTKNi... carries pools whose token0 entity was
+            // never created; resolving `token0` on one nulls the whole page
+            // ("Null value resolved for non-null field `token0`"), and the
+            // gateway ignores `token0_not: null` for entity references, so
+            // there is no server-side filter — that chain's V4 discovery
+            // stays empty until the deployment is fixed or discovery moves
+            // on-chain.
             let query = format!(r#"{{
                 pools(first: {limit}, orderBy: id, orderDirection: asc, where: {{ id_gt: "{cursor}", totalValueLockedUSD_gt: 0 }}) {{
                     id
