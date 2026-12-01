@@ -13,6 +13,7 @@ use alloy::rpc::types::Filter;
 use alloy::sol;
 use alloy::sol_types::SolEvent;
 use futures::future::join_all;
+use futures::stream::{self, StreamExt};
 use std::collections::HashMap;
 
 use crate::engine::Chain;
@@ -35,6 +36,9 @@ sol! {
         function decimals() external view returns (uint8);
     }
 }
+
+/// Multicall batch size for decimals() calls (mirrors onchain_v2).
+const BATCH: usize = 200;
 
 /// Discovers all pools of a Uniswap-V3-fork factory via PoolCreated event scan.
 pub struct UniswapV3FactoryDiscovery {
@@ -155,19 +159,68 @@ impl PoolDiscovery for UniswapV3FactoryDiscovery {
         }
         tracing::info!("onchain_v3: factory {:?} -> {} pools from PoolCreated scan", self.factory, seen.len());
 
-        // decimals per unique token. A failed decimals() is treated as a hard
-        // error for that token: we DROP pools using it rather than defaulting to
-        // 18, which would misprice any non-18-dec token (e.g. 6-dec USDT) by
-        // orders of magnitude and poison cycle ranking.
+        // decimals per unique token, via multicall batches (one eth_call per
+        //    BATCH tokens) run with bounded concurrency — NOT one RPC call per
+        //    token fired all at once. The old unbounded `join_all` collapsed on
+        //    rate-limited public RPCs: on Arc mainnet's V3 factory it dropped
+        //    41,003 of 41,009 pools (run-arcmainnet1.log, 2026-12-01), the same
+        //    failure mode onchain_v2 hit on Robinhood (29,999/30,000 dropped)
+        //    before its multicall batching. A batch that fails (e.g. one token
+        //    without decimals() reverts the whole multicall, or a transient
+        //    429) falls back to per-token calls for just that batch, so the
+        //    old semantics hold: only the failing token's pools are dropped,
+        //    never a whole batch. A failed decimals() still drops the pools
+        //    that use that token rather than defaulting to 18 — a wrong
+        //    default misprices non-18-dec tokens (6-dec USDT etc.) by orders
+        //    of magnitude.
+        //
+        // Ownership note: everything held across an await here is owned
+        // (chunk Vecs, cloned providers) — no `&provider` / `&unique`
+        // borrows cross an await, or the `discover` future stops being
+        // `Send` and the background-refresh `tokio::spawn` in engine.rs
+        // refuses to compile.
+        const DECIMALS_CONCURRENCY: usize = 8;
         let mut unique: Vec<Address> = seen.values().flat_map(|(a, b, _)| [*a, *b]).collect();
         unique.sort_unstable();
         unique.dedup();
-        let dec_results = join_all(unique.iter().map(|&t| {
-            let provider = provider.clone();
-            async move { (t, IERC20Dec3::new(t, &provider).decimals().call().await.ok()) }
-        }))
-        .await;
-        let decimals: HashMap<Address, Option<u8>> = dec_results.into_iter().collect();
+        let chunks: Vec<Vec<Address>> =
+            unique.chunks(BATCH).map(|c| c.to_vec()).collect();
+        let provider_owned = provider.clone();
+        let chunk_results = stream::iter(chunks)
+            .map(move |chunk| {
+                let provider = provider_owned.clone();
+                async move {
+                    let mut mc = provider.multicall().dynamic();
+                    for &t in &chunk {
+                        mc = mc.add_dynamic(IERC20Dec3::new(t, &provider).decimals());
+                    }
+                    match mc.aggregate().await {
+                        Ok(ds) => {
+                            let ds: Vec<u8> = ds;
+                            chunk.into_iter().zip(ds.into_iter().map(Some)).collect::<Vec<_>>()
+                        }
+                        Err(_) => {
+                            // Fall back to per-token calls, bounded, for this batch only.
+                            let fallback_provider = provider.clone();
+                            stream::iter(chunk)
+                                .map(move |t| {
+                                    let provider = fallback_provider.clone();
+                                    async move {
+                                        (t, IERC20Dec3::new(t, &provider).decimals().call().await.ok())
+                                    }
+                                })
+                                .buffer_unordered(DECIMALS_CONCURRENCY)
+                                .collect::<Vec<_>>()
+                                .await
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(DECIMALS_CONCURRENCY)
+            .collect::<Vec<Vec<(Address, Option<u8>)>>>()
+            .await;
+        let decimals: HashMap<Address, Option<u8>> =
+            chunk_results.into_iter().flatten().collect();
 
         let mut pools = Vec::with_capacity(seen.len());
         let mut dropped = 0usize;
