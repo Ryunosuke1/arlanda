@@ -8,10 +8,9 @@ use crate::errors::ArlandaError;
 sol! {
     #[sol(rpc)]
     interface IVelodromeV2Pair {
-        function getReserves() external view returns (uint128 reserve0, uint128 reserve1);
+        function getReserves() external view returns (uint256 reserve0, uint256 reserve1);
         function token0() external view returns (address);
         function token1() external view returns (address);
-        function fee() external view returns (uint24);
     }
 }
 
@@ -29,6 +28,7 @@ pub struct VelodromeV2StablePool {
 }
 
 impl VelodromeV2StablePool {
+    #[allow(clippy::too_many_arguments)] // pool constructor needs all fields; a builder would add indirection without clarity gain
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, fee_ppm: u32) -> Self {
         Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, fee_ppm, stale: false }
     }
@@ -52,12 +52,12 @@ impl VelodromeV2StablePool {
     }
 
     pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
+        // Velodrome V2 pools expose no `fee()` getter (the fee lives in the
+        // PoolFactory); fee_ppm is set at discovery time. Only reserves refresh.
         let pool = IVelodromeV2Pair::new(self.id, provider);
         let reserves = pool.getReserves().call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-        let fee = pool.fee().call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-        self.reserve0 = U256::from(reserves.reserve0);
-        self.reserve1 = U256::from(reserves.reserve1);
-        self.fee_ppm = fee.to::<u32>() * 100;
+        self.reserve0 = reserves.reserve0;
+        self.reserve1 = reserves.reserve1;
         self.stale = false;
         Ok(())
     }
@@ -74,7 +74,7 @@ impl VelodromeV2StablePool {
 }
 
 impl Pool for VelodromeV2StablePool {
-    fn tokens(&self) -> &[Address] { &self.tokens }
+    fn tokens(&self) -> Vec<crate::token_id::TokenId> { self.tokens.iter().map(|t| crate::token_id::TokenId::evm(*t)).collect() }
     fn quote_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
         if !self.supports_pair(token_in, token_out) { return Err(ArlandaError::UnsupportedPair(token_in, token_out)); }
         if self.stale { return Err(ArlandaError::InvalidState("stale".into())); }
@@ -84,16 +84,28 @@ impl Pool for VelodromeV2StablePool {
             (crate::pool::u256_to_f64(self.reserve1), crate::pool::u256_to_f64(self.reserve0))
         };
         if r_in <= 0.0 || r_out <= 0.0 { return Err(ArlandaError::InsufficientLiquidity); }
-        let k = Self::f(r_in, r_out);
-        let amount_in_f = crate::pool::u256_to_f64(amount_in);
+        // Normalize reserves AND the input amount to human units before the
+        // invariant: the contract scales each reserve by its own decimals.
+        // Raw-reserve math overpays mixed-decimal pairs by ~4x (Base WETH/USDC:
+        // 9,571.94 USDC quoted for 2.097 WETH vs 2,238.70 on-chain).
+        let (dec_in, dec_out) = if token_in == self.tokens[0] {
+            (self.token0_decimals, self.token1_decimals)
+        } else {
+            (self.token1_decimals, self.token0_decimals)
+        };
+        let r_in_n = r_in / 10f64.powi(dec_in as i32);
+        let r_out_n = r_out / 10f64.powi(dec_out as i32);
+        let k = Self::f(r_in_n, r_out_n);
+        let amount_in_raw_f = crate::pool::u256_to_f64(amount_in);
+        let amount_in_f = amount_in_raw_f / 10f64.powi(dec_in as i32);
         let fee_multiplier = (1_000_000 - self.fee_ppm) as f64 / 1_000_000.0;
         let amount_in_after_fee = amount_in_f * fee_multiplier;
-        let next_r_in = r_in + amount_in_after_fee;
+        let next_r_in = r_in_n + amount_in_after_fee;
         let next_r_out = Self::solve_y(next_r_in, k);
-        let amount_out_f = r_out - next_r_out;
+        let amount_out_f = (r_out_n - next_r_out) * 10f64.powi(dec_out as i32);
         if amount_out_f <= 0.0 { return Ok(QuoteResponse { amount_out: U256::ZERO, fee: U256::ZERO, price_impact_bps: 0 }); }
         let amount_out = U256::from(amount_out_f as u128);
-        let fee = U256::from((amount_in_f * (self.fee_ppm as f64 / 1_000_000.0)) as u128);
+        let fee = U256::from((amount_in_raw_f * (self.fee_ppm as f64 / 1_000_000.0)) as u128);
         Ok(QuoteResponse { amount_out, fee, price_impact_bps: 0 })
     }
 
@@ -141,19 +153,17 @@ impl VelodromeV2StablePool {
     pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
         if pools.is_empty() { return Ok(()); }
         for batch in pools.chunks_mut(32) {
+            // Only reserves are fetched. Velodrome V2 pools have no `fee()`
+            // (fee is held by the PoolFactory) and fee_ppm is set at discovery.
             let mut multicall_res = provider.multicall().dynamic();
-            let mut multicall_fee = provider.multicall().dynamic();
             for pool in batch.iter() {
                 multicall_res = multicall_res.add_dynamic(IVelodromeV2Pair::new(pool.id, provider).getReserves());
-                multicall_fee = multicall_fee.add_dynamic(IVelodromeV2Pair::new(pool.id, provider).fee());
             }
             let res_results = multicall_res.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-            let fee_results = multicall_fee.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
             for (i, pool) in batch.iter_mut().enumerate() {
                 let pool = &mut **pool;
-                pool.reserve0 = U256::from(res_results[i].reserve0);
-                pool.reserve1 = U256::from(res_results[i].reserve1);
-                pool.fee_ppm = fee_results[i].to::<u32>() * 100;
+                pool.reserve0 = res_results[i].reserve0;
+                pool.reserve1 = res_results[i].reserve1;
                 pool.stale = false;
             }
         }
