@@ -23,6 +23,7 @@ use crate::discovery::velodrome_v2_messari::VelodromeV2MessariDiscovery;
 use crate::discovery::velodrome_slipstream::VelodromeSlipstreamDiscovery;
 use crate::discovery::onchain_v2::UniswapV2FactoryDiscovery;
 use crate::discovery::onchain_v3::UniswapV3FactoryDiscovery;
+use crate::discovery::onchain_v4::UniswapV4OnchainDiscovery;
 use crate::discovery::klayswap::KlaySwapDiscovery;
 use crate::discovery::onchain_solidly::SolidlySwapFactoryDiscovery;
 use crate::discovery::syncswap::SyncSwapDiscovery;
@@ -102,12 +103,17 @@ pub struct DexEntry {
     pub env_override: Option<&'static str>,
     /// Factory address for **on-chain enumeration** discovery (used when the DEX
     /// has no usable subgraph). When `Some`, the entry is discovered on-chain
-    /// (V2: `allPairs`; V3: `PoolCreated` scan) and `subgraph_id`/`env_override`
-    /// are ignored.
+    /// (V2: `allPairs`; V3: `PoolCreated` scan; V4: the PoolManager singleton's
+    /// `Initialize` scan) and `subgraph_id`/`env_override` are ignored.
     pub factory: Option<Address>,
-    /// For on-chain V3 enumeration: the factory's deploy block, where the
-    /// `PoolCreated` scan starts. Ignored for V2 and subgraph entries.
+    /// For on-chain V3/V4 enumeration: the factory's deploy block / the
+    /// PoolManager's first-`Initialize` block, where the event scan starts.
+    /// Ignored for V2 and subgraph entries.
     pub from_block: u64,
+    /// Ramses V3 semantics for on-chain V3 discovery: the fork's QuoterV2
+    /// keys pools by tickSpacing (not fee) and the pool fee is dynamic.
+    /// Ignored by non-V3 families.
+    pub quote_by_tick_spacing: bool,
 }
 
 impl DexEntry {
@@ -118,7 +124,7 @@ impl DexEntry {
         subgraph_id: &'static str,
         quoter: Option<Address>,
     ) -> Self {
-        Self { name, family, subgraph_id, quoter, router: None, env_override: None, factory: None, from_block: 0 }
+        Self { name, family, subgraph_id, quoter, router: None, env_override: None, factory: None, from_block: 0, quote_by_tick_spacing: false }
     }
 
     /// Like [`new`](Self::new) but with an env var that overrides the subgraph URL.
@@ -129,14 +135,14 @@ impl DexEntry {
         quoter: Option<Address>,
         env_override: &'static str,
     ) -> Self {
-        Self { name, family, subgraph_id, quoter, router: None, env_override: Some(env_override), factory: None, from_block: 0 }
+        Self { name, family, subgraph_id, quoter, router: None, env_override: Some(env_override), factory: None, from_block: 0, quote_by_tick_spacing: false }
     }
 
     /// On-chain V2-fork enumeration from a factory (no subgraph needed).
     pub const fn onchain_v2(name: &'static str, factory: Address) -> Self {
         Self {
             name, family: DexFamily::UniswapV2, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(factory), from_block: 0,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false,
         }
     }
 
@@ -145,7 +151,7 @@ impl DexEntry {
     pub const fn onchain_v3(name: &'static str, factory: Address, quoter: Address, from_block: u64) -> Self {
         Self {
             name, family: DexFamily::UniswapV3, subgraph_id: "", quoter: Some(quoter),
-            router: None, env_override: None, factory: Some(factory), from_block,
+            router: None, env_override: None, factory: Some(factory), from_block, quote_by_tick_spacing: false,
         }
     }
 
@@ -163,7 +169,21 @@ impl DexEntry {
     ) -> Self {
         Self {
             name, family: DexFamily::UniswapV3, subgraph_id: "", quoter,
-            router: None, env_override: Some(env), factory: Some(factory), from_block,
+            router: None, env_override: Some(env), factory: Some(factory), from_block, quote_by_tick_spacing: false,
+        }
+    }
+
+    /// On-chain V4 discovery via the PoolManager `Initialize` scan from
+    /// `from_block` (the manager's first-Initialize block). `pool_manager` is
+    /// carried in `factory` (the singleton event emitter). For chains whose V4
+    /// subgraph is unusable; chains with a healthy subgraph keep the
+    /// `with_env(.., DexFamily::UniswapV4, ..)` subgraph entry instead. The V4
+    /// Quoter/StateView are resolved per-chain from `constants` at
+    /// validation/refresh time, so no quoter is carried here.
+    pub const fn onchain_v4(name: &'static str, pool_manager: Address, from_block: u64) -> Self {
+        Self {
+            name, family: DexFamily::UniswapV4, subgraph_id: "", quoter: None,
+            router: None, env_override: None, factory: Some(pool_manager), from_block, quote_by_tick_spacing: false,
         }
     }
 
@@ -171,7 +191,7 @@ impl DexEntry {
     pub const fn klayswap(name: &'static str, factory: Address) -> Self {
         Self {
             name, family: DexFamily::KlaySwap, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(factory), from_block: 0,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false,
         }
     }
 
@@ -180,7 +200,7 @@ impl DexEntry {
     pub const fn onchain_solidly(name: &'static str, factory: Address) -> Self {
         Self {
             name, family: DexFamily::SolidlyV2, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(factory), from_block: 0,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false,
         }
     }
 
@@ -190,7 +210,7 @@ impl DexEntry {
     pub const fn syncswap(name: &'static str, master: Address) -> Self {
         Self {
             name, family: DexFamily::SyncSwap, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(master), from_block: 0,
+            router: None, env_override: None, factory: Some(master), from_block: 0, quote_by_tick_spacing: false,
         }
     }
 
@@ -200,7 +220,7 @@ impl DexEntry {
     pub const fn izumi(name: &'static str, subgraph_url: &'static str, quoter: Address, env: &'static str) -> Self {
         Self {
             name, family: DexFamily::Izumi, subgraph_id: subgraph_url, quoter: Some(quoter),
-            router: None, env_override: Some(env), factory: None, from_block: 0,
+            router: None, env_override: Some(env), factory: None, from_block: 0, quote_by_tick_spacing: false,
         }
     }
 
@@ -209,7 +229,7 @@ impl DexEntry {
     pub const fn maverick(name: &'static str, factory: Address, quoter: Address) -> Self {
         Self {
             name, family: DexFamily::Maverick, subgraph_id: "", quoter: Some(quoter),
-            router: None, env_override: None, factory: Some(factory), from_block: 0,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false,
         }
     }
 
@@ -218,7 +238,7 @@ impl DexEntry {
     pub const fn sky(name: &'static str) -> Self {
         Self {
             name, family: DexFamily::Sky, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: None, from_block: 0,
+            router: None, env_override: None, factory: None, from_block: 0, quote_by_tick_spacing: false,
         }
     }
 
@@ -227,7 +247,7 @@ impl DexEntry {
     pub const fn balancer(name: &'static str, vault: Address) -> Self {
         Self {
             name, family: DexFamily::Balancer, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(vault), from_block: 0,
+            router: None, env_override: None, factory: Some(vault), from_block: 0, quote_by_tick_spacing: false,
         }
     }
 
@@ -236,7 +256,7 @@ impl DexEntry {
     pub const fn curve_onchain(name: &'static str, factory: Address) -> Self {
         Self {
             name, family: DexFamily::Curve, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(factory), from_block: 0,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false,
         }
     }
 
@@ -244,7 +264,7 @@ impl DexEntry {
     pub const fn curve_crypto_onchain(name: &'static str, factory: Address) -> Self {
         Self {
             name, family: DexFamily::CurveCrypto, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(factory), from_block: 0,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false,
         }
     }
 
@@ -252,7 +272,7 @@ impl DexEntry {
     pub const fn curve_twocrypto_onchain(name: &'static str, factory: Address) -> Self {
         Self {
             name, family: DexFamily::CurveTwocrypto, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(factory), from_block: 0,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false,
         }
     }
 
@@ -261,6 +281,14 @@ impl DexEntry {
     /// swap calldata, so the arb leg hits this fork's pool, not Uniswap's.
     pub const fn with_router(mut self, router: Address) -> Self {
         self.router = Some(router);
+        self
+    }
+
+    /// Enable Ramses V3 quoter semantics for on-chain V3 discovery: the
+    /// fork's QuoterV2 keys pools by tickSpacing (not fee) and the pool fee
+    /// is dynamic (live `fee()` is refreshed into `fee_ppm`).
+    pub const fn with_quote_by_tick_spacing(mut self) -> Self {
+        self.quote_by_tick_spacing = true;
         self
     }
 
@@ -331,15 +359,22 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                         .and_then(|s| s.trim().parse::<Address>().ok())
                         .or(dex.quoter);
                     match quoter {
-                        Some(q) => Some(AnyDiscovery::UniswapV3Factory(
-                            UniswapV3FactoryDiscovery::new(factory, q, dex.from_block),
-                        )),
+                        Some(q) => {
+                            let mut d = UniswapV3FactoryDiscovery::new(factory, q, dex.from_block);
+                            if dex.quote_by_tick_spacing { d = d.with_quote_by_tick_spacing(); }
+                            Some(AnyDiscovery::UniswapV3Factory(d))
+                        }
                         None => {
                             tracing::warn!("registry: {} (onchain V3) skipped — no quoter set (set {})",
                                 dex.name, dex.env_override.unwrap_or("a quoter env"));
                             None
                         }
                     }
+                }
+                DexFamily::UniswapV4 => {
+                    // `factory` carries the V4 PoolManager singleton; scan its
+                    // `Initialize` events from the first-Initialize block.
+                    Some(AnyDiscovery::UniswapV4Onchain(UniswapV4OnchainDiscovery::new(factory, dex.from_block)))
                 }
                 DexFamily::KlaySwap => {
                     Some(AnyDiscovery::KlaySwap(KlaySwapDiscovery::new(factory)))
@@ -514,7 +549,7 @@ mod tests {
         assert_eq!(disc.len(), 12);
         assert!(matches!(disc[0], AnyDiscovery::UniswapV2(_)));
         assert!(matches!(disc[1], AnyDiscovery::UniswapV3(_)));
-        assert!(matches!(disc[2], AnyDiscovery::UniswapV4(_)));
+        assert!(matches!(disc[2], AnyDiscovery::UniswapV4Onchain(_)));
         assert!(matches!(disc[3], AnyDiscovery::UniswapV2Factory(_)));
         assert!(matches!(disc[4], AnyDiscovery::MessariV3(_)));
         assert!(matches!(disc[5], AnyDiscovery::Sky(_)));
@@ -526,19 +561,28 @@ mod tests {
         assert!(matches!(disc[11], AnyDiscovery::UniswapV2Factory(_)));  // fraxswap
     }
 
-    // Base has exactly one Uniswap-V3-family discovery and no plain V2/V4. NOTE:
-    // Base's Uniswap V3 is served by a MESSARI-schema subgraph (DexFamily::
-    // UniswapV3Messari -> AnyDiscovery::MessariV3), not the Uniswap-schema
-    // AnyDiscovery::UniswapV3 — so the V3 count must include MessariV3. The other
-    // Base entries are Aerodrome Slipstream (VelodromeSlipstream) + Aerodrome basic
-    // (SolidlySwapFactory); none are UniswapV2/UniswapV4.
+    // Base's V3 family spans three discovery variants: its Uniswap V3 is
+    // served by a MESSARI-schema subgraph (DexFamily::UniswapV3Messari ->
+    // AnyDiscovery::MessariV3), while the PancakeSwap V3 / SushiSwap V3
+    // entries added by the 2026-12-01 thin-chain expansion are on-chain
+    // (AnyDiscovery::UniswapV3Factory). That expansion also added Uniswap
+    // V4, so the config now has three V3-family discoveries and one V4 —
+    // and still no V2 in either variant. The other Base entries are
+    // Aerodrome Slipstream (VelodromeSlipstream) + Aerodrome basic
+    // (SolidlySwapFactory).
     #[test]
-    fn base_config_default_has_v3_no_v2_v4() {
+    fn base_config_default_has_v3_family_and_v4_no_v2() {
         let disc = build_discoveries(crate::constants::BASE_CONFIG.dexes, "k", Chain::Base);
         let v3 = disc.iter()
-            .filter(|d| matches!(d, AnyDiscovery::UniswapV3(_) | AnyDiscovery::MessariV3(_)))
+            .filter(|d| matches!(d, AnyDiscovery::UniswapV3(_) | AnyDiscovery::MessariV3(_) | AnyDiscovery::UniswapV3Factory(_)))
             .count();
-        assert_eq!(v3, 1);
-        assert!(!disc.iter().any(|d| matches!(d, AnyDiscovery::UniswapV2(_) | AnyDiscovery::UniswapV4(_))));
+        assert_eq!(v3, 3);
+        // Base's V4 subgraph gateway allocation is unhealthy, so its entry is
+        // on-chain (UniswapV4Onchain) rather than the subgraph variant.
+        let v4 = disc.iter()
+            .filter(|d| matches!(d, AnyDiscovery::UniswapV4(_) | AnyDiscovery::UniswapV4Onchain(_)))
+            .count();
+        assert_eq!(v4, 1);
+        assert!(!disc.iter().any(|d| matches!(d, AnyDiscovery::UniswapV2(_) | AnyDiscovery::UniswapV2Factory(_))));
     }
 }

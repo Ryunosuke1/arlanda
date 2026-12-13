@@ -17,6 +17,7 @@ pub mod velodrome_v2;
 pub mod velodrome_v2_messari;
 pub mod onchain_v2;
 pub mod onchain_v3;
+pub mod onchain_v4;
 pub mod onchain_solidly;
 pub mod syncswap;
 pub mod izumi;
@@ -65,6 +66,10 @@ pub enum AnyDiscovery {
     UniswapV2Factory(onchain_v2::UniswapV2FactoryDiscovery),
     /// On-chain V3 PoolCreated event scan (for chains without a usable subgraph).
     UniswapV3Factory(onchain_v3::UniswapV3FactoryDiscovery),
+    /// On-chain V4 PoolManager `Initialize` event scan (for chains whose V4
+    /// subgraph is unusable — Arbitrum's broken token0 entities, Base's
+    /// unhealthy gateway allocation).
+    UniswapV4Onchain(onchain_v4::UniswapV4OnchainDiscovery),
     /// KLAYswap (custom constant-product AMM on Kaia) factory enumeration.
     KlaySwap(klayswap::KlaySwapDiscovery),
     /// On-chain Solidly/Velodrome-fork factory enumeration (Equilibre on Kava).
@@ -115,6 +120,7 @@ impl AnyDiscovery {
             Self::VelodromeSlipstream(d) => d.discover(provider, chain).await,
             Self::UniswapV2Factory(d) => d.discover(provider, chain).await,
             Self::UniswapV3Factory(d) => d.discover(provider, chain).await,
+            Self::UniswapV4Onchain(d) => d.discover(provider, chain).await,
             Self::KlaySwap(d) => d.discover(provider, chain).await,
             Self::SolidlySwapFactory(d) => d.discover(provider, chain).await,
             Self::SyncSwap(d) => d.discover(provider, chain).await,

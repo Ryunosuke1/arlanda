@@ -150,7 +150,7 @@ impl RevmValidator {
         if urls.is_empty() {
             return Err(format!("bad RPC url: {}", self.rpc_url));
         }
-        let client = crate::build_rpc_client(&urls);
+        let client = crate::build_rpc_client(&urls).await;
         let provider = ProviderBuilder::new().connect_client(client);
         let alloy_db = WrapDatabaseAsync::new(AlloyDB::new(provider, block.into()))
             .ok_or("revm AlloyDB needs a tokio runtime")?;
@@ -268,7 +268,7 @@ impl RevmValidator {
         if urls.is_empty() {
             return Err(format!("bad RPC url: {}", self.rpc_url));
         }
-        let client = crate::build_rpc_client(&urls);
+        let client = crate::build_rpc_client(&urls).await;
         let provider = ProviderBuilder::new().connect_client(client);
         let prefetch_provider = provider.clone();
         let alloy_db = WrapDatabaseAsync::new(AlloyDB::new(provider, block.into()))

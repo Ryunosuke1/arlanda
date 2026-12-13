@@ -50,7 +50,7 @@ async fn main() {
     // discovery/refresh/get_logs doesn't stall the tick.
     let provider = {
         let urls = arlanda::resolve_rpc_urls(config.default_rpc_endpoints);
-        let client = arlanda::build_rpc_client(&urls);
+        let client = arlanda::build_rpc_client(&urls).await;
         alloy::providers::ProviderBuilder::new().connect_client(client)
     };
     // Clone provider before moving it into Engine — needed for eth_call later.

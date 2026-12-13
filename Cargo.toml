@@ -30,6 +30,7 @@ revm = { version = "40", features = ["alloydb"] }
 alloy-provider = "2"
 alloy-rpc-client = "2"
 alloy-transport = "2"
+alloy-json-rpc = "2"
 tower = "0.5"
 
 

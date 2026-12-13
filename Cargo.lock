@@ -1212,6 +1212,7 @@ name = "arlanda"
 version = "0.1.0"
 dependencies = [
  "alloy",
+ "alloy-json-rpc",
  "alloy-provider",
  "alloy-rpc-client",
  "alloy-transport",
