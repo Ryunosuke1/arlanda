@@ -10,6 +10,7 @@ pub mod uniswap_v2;
 pub mod uniswap_v3;
 pub mod identity;
 pub mod curve;
+pub mod balancer;
 pub mod aave;
 pub mod sky;
 pub mod velodrome_slipstream;
@@ -40,6 +41,7 @@ pub enum AnyDiscovery {
     UniswapV2(uniswap_v2::UniswapV2Discovery),
     UniswapV3(uniswap_v3::UniswapV3Discovery),
     Curve(curve::CurveDiscovery),
+    Balancer(balancer::BalancerDiscovery),
     Aave(aave::AaveDiscovery),
     Sky(sky::SkyDiscovery),
     Velodrome(velodrome_v2::VelodromeDiscovery),
@@ -56,6 +58,7 @@ impl AnyDiscovery {
             Self::UniswapV2(d) => d.discover(provider, chain).await,
             Self::UniswapV3(d) => d.discover(provider, chain).await,
             Self::Curve(d) => d.discover(provider, chain).await,
+            Self::Balancer(d) => d.discover(provider, chain).await,
             Self::Aave(d) => d.discover(provider, chain).await,
             Self::Sky(d) => d.discover(provider, chain).await,
             Self::Velodrome(d) => d.discover(provider, chain).await,

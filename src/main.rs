@@ -1,6 +1,7 @@
 use arlanda::{ArlandaError, Chain, CurveDiscovery, Engine, TradeInstruction, UniswapV2Discovery, UniswapV3Discovery, constants};
-use arlanda::discovery::{AnyDiscovery, velodrome_v2::VelodromeDiscovery};
+use arlanda::discovery::{AnyDiscovery, balancer::BalancerDiscovery, velodrome_v2::VelodromeDiscovery};
 use arlanda::solver::{Solver, SolverConfig};
+use arlanda::engine::PoolExecutionInfo;
 use arlanda::pool::DexType;
 use arlanda::pools::UniswapV2Pool;
 use alloy::primitives::{Address, U256, Bytes, TxKind};
@@ -58,6 +59,30 @@ sol! {
             address to,
             uint256 deadline
         ) external returns (uint256[] memory amounts);
+    }
+
+    interface IBalancerVaultSwap {
+        enum SwapKind { GIVEN_IN, GIVEN_OUT }
+        struct SingleSwap {
+            bytes32 poolId;
+            SwapKind kind;
+            address assetIn;
+            address assetOut;
+            uint256 amount;
+            bytes userData;
+        }
+        struct FundManagement {
+            address sender;
+            bool fromInternalBalance;
+            address payable recipient;
+            bool toInternalBalance;
+        }
+        function swap(
+            SingleSwap singleSwap,
+            FundManagement funds,
+            uint256 limit,
+            uint256 deadline
+        ) external returns (uint256 amountCalculated);
     }
 }
 
@@ -136,12 +161,12 @@ async fn contract_code_len(provider: &impl Provider, address: Address) -> Result
 /// Each swap leg then sends approve + swap calldata.
 fn encode_cycle_calldata(
     cycle: &[TradeInstruction],
-    pool_info: &HashMap<Address, (DexType, u32)>,
+    pool_info: &HashMap<Address, PoolExecutionInfo>,
     router: Address,
     block_deadline: u64,
     profit_token: Address,
     min_profit: U256,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ArlandaError> {
     let mut calls: Vec<IArbitrageRouter::Call3> = Vec::new();
 
     // First leg: take tokenIn from V4 first
@@ -155,15 +180,19 @@ fn encode_cycle_calldata(
     }
 
     for leg in cycle.iter() {
-        let (dex_type, fee_bps) = match pool_info.get(&leg.pool_id) {
-            Some(&v) => v,
+        let pool_execution = match pool_info.get(&leg.pool_id) {
+            Some(info) => *info,
             None => {
                 eprintln!("WARN: pool {:?} not in pool_info — defaulting to V2", leg.pool_id);
-                (DexType::UniswapV2, 0)
+                PoolExecutionInfo {
+                    dex_type: DexType::UniswapV2,
+                    fee_ppm: 0,
+                    balancer_pool_id: None,
+                }
             }
         };
 
-        match dex_type {
+        match pool_execution.dex_type {
             DexType::UniswapV2 => {
                 // 1. Approve V2 Router to spend tokenIn (max, since actual
                 //    output from previous swap is unknown at encoding time)
@@ -206,7 +235,7 @@ fn encode_cycle_calldata(
                 let params = ExactInputSingleParams {
                     tokenIn: leg.token_in,
                     tokenOut: leg.token_out,
-                    fee: alloy::primitives::Uint::<24, 1>::from(fee_bps),
+                    fee: alloy::primitives::Uint::<24, 1>::from(pool_execution.fee_ppm),
                     recipient: router,
                     deadline: U256::from(block_deadline),
                     amountIn: leg.amount_in,
@@ -216,6 +245,45 @@ fn encode_cycle_calldata(
                 let swap = IUniswapV3Router::exactInputSingleCall { params };
                 calls.push(IArbitrageRouter::Call3 {
                     target: constants::UNISWAP_V3_ROUTER,
+                    data: swap.abi_encode().into(),
+                });
+            }
+
+            DexType::Balancer => {
+                let Some(pool_id) = pool_execution.balancer_pool_id else {
+                    return Err(ArlandaError::InvalidState(format!(
+                        "Balancer pool {:?} has no Balancer pool ID",
+                        leg.pool_id
+                    )));
+                };
+                let approve = IERC20::approveCall {
+                    spender: constants::BALANCER_VAULT_ADDRESS,
+                    amount: U256::MAX,
+                };
+                calls.push(IArbitrageRouter::Call3 {
+                    target: leg.token_in,
+                    data: approve.abi_encode().into(),
+                });
+                let swap = IBalancerVaultSwap::swapCall {
+                    singleSwap: IBalancerVaultSwap::SingleSwap {
+                        poolId: pool_id,
+                        kind: IBalancerVaultSwap::SwapKind::GIVEN_IN,
+                        assetIn: leg.token_in,
+                        assetOut: leg.token_out,
+                        amount: leg.amount_in,
+                        userData: Default::default(),
+                    },
+                    funds: IBalancerVaultSwap::FundManagement {
+                        sender: router,
+                        fromInternalBalance: false,
+                        recipient: router,
+                        toInternalBalance: false,
+                    },
+                    limit: U256::from(1),
+                    deadline: U256::from(block_deadline),
+                };
+                calls.push(IArbitrageRouter::Call3 {
+                    target: constants::BALANCER_VAULT_ADDRESS,
                     data: swap.abi_encode().into(),
                 });
             }
@@ -241,7 +309,7 @@ fn encode_cycle_calldata(
         minProfit: min_profit,
     };
 
-    call.abi_encode()
+    Ok(call.abi_encode())
 }
 
 /// Send an **eth_call** to simulate the arbitrage cycle on-chain.
@@ -251,7 +319,7 @@ async fn simulate_cycle_onchain(
     provider: &impl Provider,
     router: Address,
     cycle: &[TradeInstruction],
-    pool_info: &HashMap<Address, (DexType, u32)>,
+    pool_info: &HashMap<Address, PoolExecutionInfo>,
     profit_token: Address,
     min_profit: U256,
 ) -> Result<U256, ArlandaError> {
@@ -270,7 +338,7 @@ async fn simulate_cycle_onchain(
         .ok_or_else(|| ArlandaError::RpcError("block not found".into()))?;
     let block_ts: u64 = block.header.timestamp;
     let deadline = block_ts + 3600; // +1 hour
-    let data = encode_cycle_calldata(cycle, pool_info, router, deadline, profit_token, min_profit);
+    let data = encode_cycle_calldata(cycle, pool_info, router, deadline, profit_token, min_profit)?;
 
     let tx = TransactionRequest {
         to: Some(TxKind::Call(router)),
@@ -299,14 +367,7 @@ async fn main() {
     tracing_subscriber::fmt::init();
 
     let chain = std::env::var("CHAIN")
-        .ok()
-        .map(|s| match s.to_lowercase().as_str() {
-            "arbitrum" => Chain::Arbitrum,
-            "optimism" => Chain::Optimism,
-            "base" => Chain::Base,
-            "polygon" => Chain::Polygon,
-            _ => Chain::Ethereum,
-        })
+        .map(|value| Chain::from_name(&value))
         .unwrap_or(Chain::Ethereum);
 
     let config = constants::get_config(chain);
@@ -340,21 +401,25 @@ async fn main() {
     // Clone provider before moving it into Engine — we need it for eth_call later.
     let provider_for_tx = provider.clone();
 
-    let subgraph_url = std::env::var("SUBGRAPH_URL").unwrap_or_else(|_| {
-        config.uniswap_v2_subgraph_id
-            .map(|id| constants::build_subgraph_url(id, "REDACTED"))
-            .unwrap_or_else(|| constants::UNISWAP_V2_SUBGRAPH_URL.to_string())
+    let graph_api_key = std::env::var("THE_GRAPH_API_KEY").ok();
+    let subgraph_url = std::env::var("SUBGRAPH_URL").ok().or_else(|| {
+        config
+            .uniswap_v2_subgraph_id
+            .zip(graph_api_key.as_deref())
+            .map(|(id, key)| constants::build_subgraph_url(id, key))
     });
 
-    let v3_subgraph_url = std::env::var("V3_SUBGRAPH_URL").unwrap_or_else(|_| {
-        config.uniswap_v3_subgraph_id
-            .map(|id| constants::build_subgraph_url(id, "REDACTED"))
-            .unwrap_or_else(|| constants::UNISWAP_V3_SUBGRAPH_URL.to_string())
+    let v3_subgraph_url = std::env::var("V3_SUBGRAPH_URL").ok().or_else(|| {
+        config
+            .uniswap_v3_subgraph_id
+            .zip(graph_api_key.as_deref())
+            .map(|(id, key)| constants::build_subgraph_url(id, key))
     });
     
     let velodrome_subgraph_url = std::env::var("VELODROME_SUBGRAPH_URL").unwrap_or_else(|_| {
         config.velodrome_subgraph_id
-            .map(|id| constants::build_subgraph_url(id, "REDACTED"))
+            .zip(graph_api_key.as_deref())
+            .map(|(id, key)| constants::build_subgraph_url(id, key))
             .unwrap_or_default()
     });
     
@@ -366,8 +431,13 @@ async fn main() {
         .unwrap_or(weth_address);
 
     let mut engine = Engine::new(provider);
-    engine.add_discovery(AnyDiscovery::UniswapV2(UniswapV2Discovery::new(&subgraph_url)));
-    engine.add_discovery(AnyDiscovery::UniswapV3(UniswapV3Discovery::new(&v3_subgraph_url)));
+    if let Some(subgraph_url) = subgraph_url {
+        engine.add_discovery(AnyDiscovery::UniswapV2(UniswapV2Discovery::new(&subgraph_url)));
+    }
+    if let Some(v3_subgraph_url) = v3_subgraph_url {
+        engine.add_discovery(AnyDiscovery::UniswapV3(UniswapV3Discovery::new(&v3_subgraph_url)));
+    }
+    engine.add_discovery(AnyDiscovery::Balancer(BalancerDiscovery::new()));
     
     if !velodrome_subgraph_url.is_empty() {
         engine.add_discovery(AnyDiscovery::Velodrome(VelodromeDiscovery::new(&velodrome_subgraph_url)));
@@ -388,14 +458,14 @@ async fn main() {
             for (i, cycle) in report.instructions.iter().enumerate() {
                 println!("Cycle {}: {} steps", i, cycle.len());
                 for (j, step) in cycle.iter().enumerate() {
-                    let (dex_type, fee_bps) = report.pool_info
+                    let (dex_type, fee_ppm) = report.pool_info
                         .get(&step.pool_id)
-                        .map(|&v| v)
+                        .map(|info| (info.dex_type, info.fee_ppm))
                         .unwrap_or_else(|| {
                             eprintln!("WARN: cycle {} step {} pool {:?} not in pool_info", i, j, step.pool_id);
                             (DexType::UniswapV2, 0)
                         });
-                    println!("  Step {}: pool={:?} dex_type={:?} fee_bps={} tokens={}→{}", j, step.pool_id, dex_type, fee_bps, step.token_in, step.token_out);
+                    println!("  Step {}: pool={:?} dex_type={:?} fee_ppm={} tokens={}→{}", j, step.pool_id, dex_type, fee_ppm, step.token_in, step.token_out);
                 }
             }
 
@@ -458,5 +528,50 @@ async fn main() {
         Err(e) => {
             eprintln!("Engine flow failed: {}", e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::primitives::{B256, address};
+
+    #[test]
+    fn balancer_route_encodes_a_vault_swap_with_registered_pool_id() {
+        let pool_address = address!("0000000000000000000000000000000000000001");
+        let token_in = address!("0000000000000000000000000000000000000002");
+        let token_out = address!("0000000000000000000000000000000000000003");
+        let pool_id = B256::repeat_byte(0x42);
+        let pool_info = HashMap::from([(
+            pool_address,
+            PoolExecutionInfo {
+                dex_type: DexType::Balancer,
+                fee_ppm: 1_000,
+                balancer_pool_id: Some(pool_id),
+            },
+        )]);
+        let cycle = [TradeInstruction {
+            pool_id: pool_address,
+            token_in,
+            token_out,
+            amount_in: U256::from(100),
+            amount_out: U256::from(90),
+        }];
+
+        let calldata = encode_cycle_calldata(
+            &cycle,
+            &pool_info,
+            address!("0000000000000000000000000000000000000004"),
+            1_000,
+            token_in,
+            U256::ZERO,
+        )
+        .unwrap();
+        let multicall = IArbitrageRouter::multicallCall::abi_decode(&calldata).unwrap();
+        assert_eq!(multicall.calls[2].target, constants::BALANCER_VAULT_ADDRESS);
+        let swap = IBalancerVaultSwap::swapCall::abi_decode(&multicall.calls[2].data).unwrap();
+        assert_eq!(swap.singleSwap.poolId, pool_id);
+        assert_eq!(swap.singleSwap.assetIn, token_in);
+        assert_eq!(swap.singleSwap.assetOut, token_out);
     }
 }

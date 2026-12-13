@@ -4,6 +4,7 @@ pub use crate::pool::{DexType, Pool, PoolMetadata, PoolType, QuoteResponse};
 pub use crate::errors::ArlandaError;
 
 pub mod curve;
+pub mod balancer;
 pub mod identity;
 pub mod uniswap_v2;
 pub mod uniswap_v3;
@@ -16,6 +17,7 @@ pub mod velodrome_v2_stable;
 pub mod velodrome_slipstream;
 
 pub use curve::CurvePool;
+pub use balancer::BalancerPool;
 pub use identity::IdentityPool;
 pub use uniswap_v2::UniswapV2Pool;
 pub use uniswap_v3::UniswapV3Pool;

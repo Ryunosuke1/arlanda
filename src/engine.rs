@@ -27,7 +27,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use alloy::primitives::{Address, U256};
+use alloy::primitives::{Address, B256, U256};
 use alloy::providers::Provider;
 use crate::errors::ArlandaError;
 use crate::enumerator::PoolEnumerator;
@@ -44,6 +44,40 @@ pub enum Chain {
     Optimism,
     Base,
     Polygon,
+    Avalanche,
+}
+
+impl Chain {
+    pub fn from_name(name: &str) -> Self {
+        match name.to_lowercase().as_str() {
+            "arbitrum" => Self::Arbitrum,
+            "optimism" => Self::Optimism,
+            "base" => Self::Base,
+            "polygon" => Self::Polygon,
+            "avalanche" => Self::Avalanche,
+            _ => Self::Ethereum,
+        }
+    }
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::Chain;
+
+    #[test]
+    fn chain_names_parse_round_trip() {
+        for (name, chain) in [
+            ("ethereum", Chain::Ethereum),
+            ("arbitrum", Chain::Arbitrum),
+            ("optimism", Chain::Optimism),
+            ("base", Chain::Base),
+            ("polygon", Chain::Polygon),
+            ("avalanche", Chain::Avalanche),
+        ] {
+            assert_eq!(Chain::from_name(name), chain);
+            assert_eq!(Chain::from_name(&format!("{chain:?}")), chain);
+        }
+    }
 }
 
 /// Results of a successful route optimization.
@@ -56,7 +90,14 @@ pub struct RouteReport {
     /// The estimated net profit (amount out - amount in across the entire route).
     pub estimated_net_profit: U256,
     /// DEX type + fee_bps lookup by pool_id (for calldata encoding).
-    pub pool_info: HashMap<Address, (DexType, u32)>,
+    pub pool_info: HashMap<Address, PoolExecutionInfo>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PoolExecutionInfo {
+    pub dex_type: DexType,
+    pub fee_ppm: u32,
+    pub balancer_pool_id: Option<B256>,
 }
 
 /// The main execution engine that orchestrates the discovery and optimization flow.
@@ -380,15 +421,21 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             }
         }
 
-        let pool_info: HashMap<Address, (DexType, u32)> = solver.pools.iter().map(|p| {
+        let pool_info: HashMap<Address, PoolExecutionInfo> = solver.pools.iter().map(|p| {
             let meta = p.metadata();
-            let fee = match meta.dex_type {
-                DexType::UniswapV3 => {
-                    if let AnyPool::UniswapV3(v3) = p { v3.fee_ppm } else { 0 }
-                }
-                _ => 0,
+            let (fee_ppm, balancer_pool_id) = match p {
+                AnyPool::UniswapV3(v3) => (v3.fee_ppm, None),
+                AnyPool::Balancer(balancer) => (balancer.fee_ppm, Some(balancer.pool_id)),
+                _ => (0, None),
             };
-            (meta.id, (meta.dex_type, fee))
+            (
+                meta.id,
+                PoolExecutionInfo {
+                    dex_type: meta.dex_type,
+                    fee_ppm,
+                    balancer_pool_id,
+                },
+            )
         }).collect();
 
         Ok(RouteReport {

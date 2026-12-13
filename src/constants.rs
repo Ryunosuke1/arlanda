@@ -36,9 +36,8 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
     velodrome_subgraph_id: None,
     chainlink_feed_registry: Some(address!("47Fb2585D2C56Fe188D0E6ec628a38b74fCeeeDf")),
     default_rpc_endpoints: &[
-        "https://eth-mainnet.g.alchemy.com/v2/REDACTED",
-        "https://lb.drpc.live/ethereum/REDACTED",
-        "https://mainnet.gateway.tenderly.co/REDACTED",
+        "https://ethereum-rpc.publicnode.com",
+        "https://eth.llamarpc.com",
     ],
 };
 
@@ -54,8 +53,8 @@ pub const ARBITRUM_CONFIG: ChainConfig = ChainConfig {
     velodrome_subgraph_id: None,
     chainlink_feed_registry: Some(address!("47Fb2585D2C56Fe188D0E6ec628a38b74fCeeeDf")), // Arbitrum has a registry
     default_rpc_endpoints: &[
-        "https://arb-mainnet.g.alchemy.com/v2/REDACTED",
-        "https://arbitrum.drpc.live/arbitrum/REDACTED",
+        "https://arbitrum-one-rpc.publicnode.com",
+        "https://arbitrum.drpc.org",
     ],
 };
 
@@ -71,8 +70,7 @@ pub const OPTIMISM_CONFIG: ChainConfig = ChainConfig {
     velodrome_subgraph_id: Some("BsBDqDf6rJJyxKACZrCHAa8Gaf384cmL2hxfLaDuB8XM"),
     chainlink_feed_registry: None,
     default_rpc_endpoints: &[
-        "https://opt-mainnet.g.alchemy.com/v2/REDACTED",
-        "https://optimism.drpc.live/optimism/REDACTED",
+        "https://optimism-rpc.publicnode.com",
         "https://mainnet.optimism.io",
     ],
 };
@@ -89,8 +87,8 @@ pub const BASE_CONFIG: ChainConfig = ChainConfig {
     velodrome_subgraph_id: None,
     chainlink_feed_registry: None,
     default_rpc_endpoints: &[
-        "https://base-mainnet.g.alchemy.com/v2/REDACTED",
-        "https://base.drpc.live/base/REDACTED",
+        "https://base-rpc.publicnode.com",
+        "https://mainnet.base.org",
     ],
 };
 
@@ -106,9 +104,23 @@ pub const POLYGON_CONFIG: ChainConfig = ChainConfig {
     velodrome_subgraph_id: None,
     chainlink_feed_registry: None,
     default_rpc_endpoints: &[
-        "https://polygon-mainnet.g.alchemy.com/v2/REDACTED",
-        "https://polygon.drpc.live/polygon/REDACTED",
+        "https://polygon-bor-rpc.publicnode.com",
+        "https://polygon.drpc.org",
     ],
+};
+
+// --- Avalanche C-Chain ---
+pub const AVALANCHE_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Avalanche,
+    weth: address!("49D5c2BdFfac6CE2BFdB6640F4F80f226bc10bAB"),
+    usdc: address!("B97EF9Ef8734C71904D8002F8b6Bc66Dd9c48a6E"),
+    usds: None,
+    susds: None,
+    uniswap_v2_subgraph_id: None,
+    uniswap_v3_subgraph_id: None,
+    velodrome_subgraph_id: None,
+    chainlink_feed_registry: None,
+    default_rpc_endpoints: &["https://avalanche-c-chain-rpc.publicnode.com"],
 };
 
 /// Get the configuration for a specific chain.
@@ -119,11 +131,13 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Optimism => &OPTIMISM_CONFIG,
         Chain::Base => &BASE_CONFIG,
         Chain::Polygon => &POLYGON_CONFIG,
+        Chain::Avalanche => &AVALANCHE_CONFIG,
     }
 }
 
 // Uniswap V4 PoolManager (singleton, same on all chains)
 pub const V4_POOL_MANAGER: Address = address!("000000000004444c5dc75cB358380D2e3dE08A90");
+pub const BALANCER_VAULT_ADDRESS: Address = address!("BA12222222228d8Ba445958a75a0704D566BF2C8");
 
 // Uniswap V2 Router  (UniversalRouter が主流だが互換性のため V2 Router も)
 pub const UNISWAP_V2_ROUTER: Address = address!("7a250d5630B4cF539739dF2C5dAcb4c659F2488D");
@@ -137,8 +151,6 @@ pub const USDC_ADDRESS: Address = ETHEREUM_CONFIG.usdc;
 pub const USDS_ADDRESS: Address = ETHEREUM_CONFIG.usds.unwrap();
 pub const SUSDS_ADDRESS: Address = ETHEREUM_CONFIG.susds.unwrap();
 pub const DEFAULT_RPC_ENDPOINTS: &[&str] = ETHEREUM_CONFIG.default_rpc_endpoints;
-pub const UNISWAP_V2_SUBGRAPH_URL: &str = "https://gateway.thegraph.com/api/REDACTED/subgraphs/id/A3Np3RQbaBA6oKJgiwDJeo5T3zrYfGHPWFYayMwtNDum";
-pub const UNISWAP_V3_SUBGRAPH_URL: &str = "https://gateway.thegraph.com/api/REDACTED/subgraphs/id/5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV";
 
 /// Curated default token universe for Ethereum Mainnet.
 /// Includes major stablecoins, blue-chips, LSTs, LRTs, and DeFi tokens.
@@ -244,4 +256,26 @@ pub fn default_ethereum_token_set() -> HashSet<Address> {
 /// Helper to build a Subgraph URL from an ID and an API key.
 pub fn build_subgraph_url(id: &str, api_key: &str) -> String {
     format!("https://gateway.thegraph.com/api/{}/subgraphs/id/{}", api_key, id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configured_chain_token_slots_are_nonzero_and_distinct() {
+        for chain in [
+            Chain::Ethereum,
+            Chain::Arbitrum,
+            Chain::Optimism,
+            Chain::Base,
+            Chain::Polygon,
+            Chain::Avalanche,
+        ] {
+            let config = get_config(chain);
+            assert_ne!(config.weth, Address::ZERO);
+            assert_ne!(config.usdc, Address::ZERO);
+            assert_ne!(config.weth, config.usdc);
+        }
+    }
 }
