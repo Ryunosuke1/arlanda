@@ -321,6 +321,11 @@ pub fn discover_candidates_from(
     // two 2-hop loops through the same hot pool). The engine's on-chain Quoter
     // validates each cycle independently anyway.
     let mut deduped = dedup_cycles(out);
+    tracing::info!(
+        "topology: {} candidate cycles before max_candidates truncation (cap {})",
+        deduped.len(),
+        config.max_candidates
+    );
     deduped.sort_by(|a, b| {
         a.total_weight.partial_cmp(&b.total_weight).unwrap_or(std::cmp::Ordering::Equal)
     });
