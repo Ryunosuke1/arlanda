@@ -14,6 +14,7 @@ pub mod aave;
 pub mod sky;
 pub mod velodrome_slipstream;
 pub mod velodrome_v2;
+pub mod liquidity_book;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveryConfig {
@@ -43,6 +44,7 @@ pub enum AnyDiscovery {
     Aave(aave::AaveDiscovery),
     Sky(sky::SkyDiscovery),
     Velodrome(velodrome_v2::VelodromeDiscovery),
+    LiquidityBook(liquidity_book::LiquidityBookDiscovery),
 }
 
 impl AnyDiscovery {
@@ -59,6 +61,7 @@ impl AnyDiscovery {
             Self::Aave(d) => d.discover(provider, chain).await,
             Self::Sky(d) => d.discover(provider, chain).await,
             Self::Velodrome(d) => d.discover(provider, chain).await,
+            Self::LiquidityBook(d) => d.discover(provider, chain).await,
         }?;
 
         if let Some(allowed) = &config.allowed_tokens {

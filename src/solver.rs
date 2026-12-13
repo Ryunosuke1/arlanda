@@ -234,6 +234,7 @@ impl Solver {
                     crate::pool::DexType::UniswapV2 => 0,
                     crate::pool::DexType::Curve => 1,
                     crate::pool::DexType::UniswapV3 => 2,
+                    crate::pool::DexType::LiquidityBook => 0,
                     _ => 99, // Unknown
                 },
                 token0_idx: self.token_to_idx[&meta.tokens[0]] as u32,
@@ -866,7 +867,7 @@ impl Solver {
                     if !visited.contains(&other_token) {
                         // Estimate other_token price using current_token price and pool state
                         let price_other = match pool {
-                            AnyPool::UniswapV2(_) | AnyPool::Curve(_) => {
+                            AnyPool::UniswapV2(_) | AnyPool::Curve(_) | AnyPool::LiquidityBook(_) => {
                                 let (r0, r1) = pool.reserves();
                                 let r0_f = crate::pool::u256_to_f64(r0) / 10.0f64.powi(meta.token0_decimals as i32);
                                 let r1_f = crate::pool::u256_to_f64(r1) / 10.0f64.powi(meta.token1_decimals as i32);

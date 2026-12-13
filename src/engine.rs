@@ -44,6 +44,35 @@ pub enum Chain {
     Optimism,
     Base,
     Polygon,
+    Avalanche,
+    Mantle,
+}
+
+impl Chain {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "ethereum" => Some(Self::Ethereum),
+            "arbitrum" => Some(Self::Arbitrum),
+            "optimism" => Some(Self::Optimism),
+            "base" => Some(Self::Base),
+            "polygon" => Some(Self::Polygon),
+            "avalanche" => Some(Self::Avalanche),
+            "mantle" => Some(Self::Mantle),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ethereum => "ethereum",
+            Self::Arbitrum => "arbitrum",
+            Self::Optimism => "optimism",
+            Self::Base => "base",
+            Self::Polygon => "polygon",
+            Self::Avalanche => "avalanche",
+            Self::Mantle => "mantle",
+        }
+    }
 }
 
 /// Results of a successful route optimization.
@@ -57,12 +86,36 @@ pub struct RouteReport {
     pub estimated_net_profit: U256,
     /// DEX type + fee_bps lookup by pool_id (for calldata encoding).
     pub pool_info: HashMap<Address, (DexType, u32)>,
+    /// Ordered token slots by pool_id for protocol-specific swap direction.
+    pub pool_tokens: HashMap<Address, [Address; 2]>,
 }
 
 /// The main execution engine that orchestrates the discovery and optimization flow.
 pub struct Engine<P: Provider + Clone + 'static> {
     pub enumerator: PoolEnumerator<P>,
     pub discovery_targets: Vec<AnyDiscovery>,
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::Chain;
+
+    #[test]
+    fn chain_names_parse_and_round_trip() {
+        for chain in [
+            Chain::Ethereum,
+            Chain::Arbitrum,
+            Chain::Optimism,
+            Chain::Base,
+            Chain::Polygon,
+            Chain::Avalanche,
+            Chain::Mantle,
+        ] {
+            assert_eq!(Chain::parse(chain.as_str()), Some(chain));
+        }
+        assert_eq!(Chain::parse("AVALANCHE"), Some(Chain::Avalanche));
+        assert_eq!(Chain::parse("unknown"), None);
+    }
 }
 
 impl<P: Provider + Clone + 'static> Engine<P> {
@@ -123,6 +176,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 profit_token,
                 estimated_net_profit: U256::ZERO,
                 pool_info: HashMap::new(),
+                pool_tokens: HashMap::new(),
             });
         }
 
@@ -165,6 +219,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 profit_token,
                 estimated_net_profit: U256::ZERO,
                 pool_info: HashMap::new(),
+                pool_tokens: HashMap::new(),
             });
         }
         // --------------------------------------------
@@ -390,12 +445,21 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             };
             (meta.id, (meta.dex_type, fee))
         }).collect();
+        let pool_tokens = solver
+            .pools
+            .iter()
+            .map(|pool| {
+                let metadata = pool.metadata();
+                (metadata.id, metadata.tokens)
+            })
+            .collect();
 
         Ok(RouteReport {
             instructions: final_reconstructed_cycles,
             profit_token,
             estimated_net_profit: estimated_net_profit_u256,
             pool_info,
+            pool_tokens,
         })
     }
 }

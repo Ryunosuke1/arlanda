@@ -30,6 +30,7 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
         let mut velo_v2_v = Vec::new();
         let mut velo_v2_s = Vec::new();
         let mut velo_slip = Vec::new();
+        let mut liquidity_book = Vec::new();
 
         for pool in pools.iter_mut() {
             match pool {
@@ -44,6 +45,7 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
                 AnyPool::VelodromeV2Volatile(p) => velo_v2_v.push(p),
                 AnyPool::VelodromeV2Stable(p) => velo_v2_s.push(p),
                 AnyPool::VelodromeSlipstream(p) => velo_slip.push(p),
+                AnyPool::LiquidityBook(p) => liquidity_book.push(p),
             }
         }
 
@@ -103,6 +105,11 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
             timeout(Duration::from_secs(30), crate::pools::VelodromeSlipstreamPool::refresh_many(&self.provider, velo_slip.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during VelodromeSlipstream refresh".to_string()))??;
+        }
+        for pool in liquidity_book {
+            timeout(Duration::from_secs(10), pool.refresh(&self.provider))
+                .await
+                .map_err(|_| ArlandaError::RpcError("RPC timeout during Liquidity Book refresh".to_string()))??;
         }
 
         Ok(())
