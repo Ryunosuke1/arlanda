@@ -127,6 +127,61 @@ pub enum Chain {
     /// engine routes discovery through the LCD path (Astroport factory) instead
     /// of the on-chain enumerator.
     Neutron,
+    /// Robinhood Chain mainnet (Arbitrum Orbit L2 settling to Ethereum; chain
+    /// id 4663, ETH gas, ~100ms blocks). Uniswap v2/v3/v4 deployed day one
+    /// (2026-07-01). The Graph has NO subgraphs for this chain, so discovery is
+    /// on-chain factory enumeration (V2 `allPairs`, V3 `PoolCreated` scan),
+    /// wired like Kaia/Tempo. Monitor/detection only until an executor is
+    /// deployed — no ArbitrageRouter exists on this chain yet.
+    Robinhood,
+    /// Elysium mainnet (Kinetiq's Hyperliquid L2, Arbitrum Orbit settling to
+    /// HyperEVM; chain id 99901, HYPE gas, ~100ms blocks). Uniswap v2/v3/v4
+    /// deployed 2026-11-11, plus Ramses V3 and Aero Slipstream. The Graph has
+    /// no subgraphs for this chain, so discovery is on-chain factory
+    /// enumeration (V2 `allPairs`, V3 `PoolCreated` scan); V4 is subgraph-only
+    /// in this codebase and NOT wired. Monitor/detection only — no
+    /// ArbitrageRouter exists on this chain yet.
+    Elysium,
+    /// Circle Arc mainnet (EVM L1; chain id 5042, native USDC gas at 18
+    /// decimals). Uniswap v2/v3/v4 live from the 2026-09-16 launch. Discovery
+    /// is on-chain factory enumeration (V2 `allPairs`, V3 `PoolCreated` scan);
+    /// V4 is subgraph-only in this codebase and NOT wired. Monitor/detection
+    /// only — no ArbitrageRouter exists on this chain yet.
+    ArcMainnet,
+    /// BNB Smart Chain mainnet (chain id 56, BNB gas, sub-second blocks).
+    /// PancakeSwap is the dominant venue (V2 factory holds ~3.84M pairs);
+    /// Uniswap v3/v4, SushiSwap v2 also live. Discovery is on-chain factory
+    /// enumeration (V2 `allPairs`, V3 `PoolCreated` scan) plus the V4
+    /// subgraph. Monitor/detection only — no ArbitrageRouter exists on this
+    /// chain yet.
+    Bsc,
+    /// Avalanche C-Chain mainnet (chain id 43114, AVAX gas, ~1s blocks).
+    /// Pangolin is the native DEX; Uniswap v2/v3, SushiSwap v2/v3 and
+    /// Balancer v2 are also live. Trader Joe's Liquidity Book is NOT a
+    /// V2/V3-style AMM and is not modelled. Discovery is on-chain factory
+    /// enumeration (V2 `allPairs`, V3 `PoolCreated` scan) plus the Balancer
+    /// API. Monitor/detection only — no ArbitrageRouter exists on this
+    /// chain yet.
+    Avalanche,
+    /// Mantle mainnet (chain id 5000, MNT gas, OP-stack L2). Agni is the
+    /// native V3 DEX; Uniswap v3 (official GFX deployment) and FusionX v3
+    /// are also live. Merchant Moe's Liquidity Book is a bin-based AMM and
+    /// is NOT modelled (same exclusion as Trader Joe). Discovery is
+    /// on-chain factory enumeration (V3 `PoolCreated` scan). Monitor/
+    /// detection only — no ArbitrageRouter exists on this chain yet.
+    Mantle,
+    /// Berachain mainnet (chain id 80094, BERA gas). Kodiak is the native
+    /// DEX (V2 + V3, a Uniswap V3 fork). BEX (Balancer-fork) pools are not
+    /// wired. Discovery is on-chain factory enumeration (V2 `allPairs`,
+    /// V3 `PoolCreated` scan). Monitor/detection only — no
+    /// ArbitrageRouter exists on this chain yet.
+    Berachain,
+    /// Linea mainnet (chain id 59144, ETH gas, Consensys zkEVM L2).
+    /// Uniswap v3 (Linea-specific GFX deployment — NOT the canonical
+    /// factory) and PancakeSwap v3 are wired. Discovery is on-chain
+    /// factory enumeration (V3 `PoolCreated` scan). Monitor/detection
+    /// only — no ArbitrageRouter exists on this chain yet.
+    Linea,
 }
 
 /// Ecosystem classification for a chain. Used as the single branch point for
@@ -163,6 +218,129 @@ impl Chain {
 /// of the candidate budget (validated 8→5). iZiSwap reuses the V3 floor.
 /// Non-CL pools (V2, Curve, Balancer, Maverick, …) carry no comparable L and
 /// always pass — their own discovery TVL gate handles them.
+/// Human (decimals-normalized) marginal price of `base` denominated in
+/// `quote` — how many human `quote` one human `base` buys at the margin —
+/// from the deepest discovered pool pairing the two tokens (depth = the
+/// pool's human reserve of `quote`; conversion reliability scales with
+/// it). Uses the pool's spot override when one exists (stable pools and
+/// hooked V4 pools, whose raw reserve ratio is NOT the price), else the
+/// decimals-normalized reserve ratio — the same convention topology
+/// pricing uses. `None` when no discovered pool pairs the two tokens.
+fn deepest_pair_price(
+    pools: &[AnyPool],
+    overrides: &HashMap<Address, (f64, f64)>,
+    base: Address,
+    quote: Address,
+) -> Option<f64> {
+    let mut best: Option<(f64, f64)> = None; // (quote-side human depth, price)
+    for p in pools {
+        let m = p.metadata();
+        let (i_base, i_quote) = if m.tokens[0] == base && m.tokens[1] == quote {
+            (0usize, 1usize)
+        } else if m.tokens[1] == base && m.tokens[0] == quote {
+            (1usize, 0usize)
+        } else {
+            continue;
+        };
+        let (r0, r1) = p.reserves();
+        let reserves = [r0, r1];
+        let decs = [m.token0_decimals, m.token1_decimals];
+        let h_quote = crate::pool::u256_to_f64(reserves[i_quote]) / 10f64.powi(decs[i_quote] as i32);
+        if h_quote <= 0.0 {
+            continue;
+        }
+        let price = if let Some((r01, r10)) = overrides.get(&m.id) {
+            if i_base == 0 { *r01 } else { *r10 }
+        } else {
+            let h_base = crate::pool::u256_to_f64(reserves[i_base]) / 10f64.powi(decs[i_base] as i32);
+            if h_base <= 0.0 {
+                continue;
+            }
+            h_quote / h_base
+        };
+        if !price.is_finite() || price <= 0.0 {
+            continue;
+        }
+        if best.map_or(true, |(d, _)| h_quote > d) {
+            best = Some((h_quote, price));
+        }
+    }
+    best.map(|(_, price)| price)
+}
+
+/// Human price of one human `token` denominated in `usdc`: directly from
+/// a token/USDC pool, or two-hop via the wrapped native. 1.0 when the
+/// token IS the config's USDC. `None` when no pool path exists.
+fn token_price_in_usdc(
+    pools: &[AnyPool],
+    overrides: &HashMap<Address, (f64, f64)>,
+    token: Address,
+    weth: Address,
+    usdc: Address,
+) -> Option<f64> {
+    if token == usdc {
+        return Some(1.0);
+    }
+    if let Some(p) = deepest_pair_price(pools, overrides, token, usdc) {
+        return Some(p);
+    }
+    let in_weth = deepest_pair_price(pools, overrides, token, weth)?;
+    let weth_in_usdc = deepest_pair_price(pools, overrides, weth, usdc)?;
+    Some(in_weth * weth_in_usdc)
+}
+
+/// Factor converting a gas cost in native wei into profit-token wei:
+/// `profit_wei = native_wei * factor`. Exactly 1.0 when the profit token
+/// IS the chain's wrapped gas token (the default on every wired chain —
+/// WETH/WMNT/WBNB/WAVAX are all 1:1 with the gas token at 18 decimals).
+/// Otherwise derived from the deepest pool path native → profit (direct,
+/// or via USDC), scaled by the two tokens' decimals. `None` when no pool
+/// path exists; the caller then keeps the legacy 1:1 assumption and says
+/// so, rather than silently mispricing gas.
+fn gas_to_profit_factor(
+    pools: &[AnyPool],
+    overrides: &HashMap<Address, (f64, f64)>,
+    profit: Address,
+    weth: Address,
+    usdc: Address,
+    profit_decimals: u32,
+) -> Option<f64> {
+    if profit == weth {
+        return Some(1.0);
+    }
+    // Human price of 1 native (human) denominated in the profit token.
+    let human = if profit == usdc {
+        deepest_pair_price(pools, overrides, weth, usdc)?
+    } else if let Some(p) = deepest_pair_price(pools, overrides, weth, profit) {
+        p
+    } else {
+        let weth_in_usdc = deepest_pair_price(pools, overrides, weth, usdc)?;
+        let usdc_in_profit = deepest_pair_price(pools, overrides, usdc, profit)?;
+        weth_in_usdc * usdc_in_profit
+    };
+    // native wei → human native (÷10^18) → human profit (×human) → profit wei.
+    let factor = human * 10f64.powi(profit_decimals as i32 - 18);
+    if factor.is_finite() && factor > 0.0 {
+        Some(factor)
+    } else {
+        None
+    }
+}
+
+/// Scale a wei amount by an f64 factor (gas-gate conversions only — the
+/// gate already carries a 25% revm buffer, so f64 precision is ample).
+fn scale_wei_by_factor(v: U256, factor: f64) -> U256 {
+    if (factor - 1.0).abs() < 1e-12 {
+        return v;
+    }
+    let scaled = crate::pool::u256_to_f64(v) * factor;
+    if scaled.is_finite() && scaled >= 0.0 {
+        U256::from(scaled as u128)
+    } else {
+        v
+    }
+}
+
 fn passes_cl_liquidity_floor(pool: &AnyPool, min_v3: u128, min_v4: u128) -> bool {
     match pool {
         AnyPool::UniswapV3(v3) => v3.liquidity >= min_v3,
@@ -387,6 +565,9 @@ impl<P: Provider + Clone + 'static> Engine<P> {
     /// backrun detector applies post-pending-tx reserves before solving).
     pub async fn discover_and_refresh(&self, chain: Chain, profit_token: TokenId) -> Vec<AnyPool> {
         let mut pools = self.discover_topology(chain, profit_token).await;
+        // Refresh phase: re-pin to the (possibly advanced) common head so all
+        // per-pool reads below observe one single block.
+        let _pin = crate::pin_common_head().await;
         if let Err(e) = self.enumerator.refresh_pools(&mut pools).await {
             tracing::warn!("discover_and_refresh: refresh failed: {e}");
         }
@@ -435,6 +616,11 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         // stream, or the incremental log poll), so the revm validator evicts ONLY
         // those from its warm cache. `None` ⇒ full refresh ⇒ re-warm everything.
         let mut changed: Option<Vec<Address>> = if ws_active { Some(ws_changed) } else { None };
+        // Refresh phase pin: every read in this section (full per-pool refresh
+        // or the incremental log poll) observes the one common-head block
+        // shared by all endpoints. Held until `route_from_topology` re-pins
+        // for the validation phase.
+        let _refresh_pin = crate::pin_common_head().await;
         if !ws_active {
             let new_block = match last_block {
                 None => {
@@ -652,6 +838,12 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 tracing::info!("discovered pools: {} (cosmos LCD)", pools.len());
             }
             crate::engine::ChainKind::Evm => {
+                // Pin this discovery phase's reads to the newest block every
+                // RPC endpoint has reached (common head), so the mixed
+                // HTTP/WS endpoint set can't produce a snapshot that mixes
+                // block N state from one endpoint with block N+k from another.
+                // Re-probed per phase; see `crate::pin_common_head`.
+                let _pin = crate::pin_common_head().await;
                 let provider = &self.enumerator.provider;
                 let discovery_config = DiscoveryConfig::unfiltered();
                 for (i, discovery) in self.discovery_targets.iter().enumerate() {
@@ -742,6 +934,13 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             .get_block_number()
             .await
             .map_err(|e| ArlandaError::RpcError(format!("get_block_number: {}", e)))?;
+        // Cap the scan at the phase's pinned common head: endpoints behind it
+        // must not be asked for logs past the block they have reached, and the
+        // returned `latest` must describe the range actually scanned.
+        let latest = match crate::block_pin() {
+            Some(p) => latest.min(p),
+            None => latest,
+        };
         if latest <= from_block {
             return Ok((latest, std::collections::HashSet::new()));
         }
@@ -848,6 +1047,9 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             let need_init = { self.incremental.lock().await.topology.is_none() };
             if need_init {
                 let mut topo = self.discover_topology(chain, profit_token).await;
+                // Initial refresh under a common-head pin (consistent snapshot
+                // before the WS stream takes over freshness).
+                let _pin = crate::pin_common_head().await;
                 self.enumerator.refresh_pools(&mut topo).await?;
                 let blk = self
                     .enumerator
@@ -925,6 +1127,16 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         debug_assert_eq!(chain.kind(), crate::engine::ChainKind::Evm);
         let provider = &self.enumerator.provider;
 
+        // Solve/validation phase pin: the refresh below AND every validation
+        // read in this call (quoter calls, the revm fork block) observe the
+        // single common-head block shared by all endpoints, so the solver
+        // validates exactly the snapshot the refresh produced. `phase_block`
+        // is handed to the revm validator as its fork block; without a pin
+        // (no registered endpoints / no probe answer) the legacy per-call
+        // head reads are used.
+        let _pin = crate::pin_common_head().await;
+        let phase_block: Option<u64> = _pin.as_ref().map(|g| g.block());
+
         if refresh == RefreshMode::Full {
             self.enumerator.refresh_pools(&mut pools).await?;
         }
@@ -952,6 +1164,32 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         // solver so candidate generation ranks these pools off the real rate.
         let mut spot_overrides: HashMap<Address, (f64, f64)> = HashMap::new();
         let mut evict_done = false;
+        // Exact spot for Solidly-type stable pools (Velodrome V1/V2 stable)
+        // from the invariant derivative on DECIMALS-NORMALIZED reserves.
+        // topology.rs prices edges by r1/r0, which is wrong for stable curves
+        // (and the raw-reserve derivative in compute_delta is wrong too: for
+        // the Base WETH/USDC pool it gives ~15,431 USDC/WETH vs the true
+        // ~1,714.6). Overrides are NET (after-fee) rates in topology.rs, so
+        // the fee is folded in here via gamma. Pure math, no RPC needed.
+        for p in &pools {
+            if !matches!(p, AnyPool::VelodromeV2Stable(_) | AnyPool::VelodromeV1Stable(_)) {
+                continue;
+            }
+            let m = p.metadata();
+            let (r0, r1) = p.reserves();
+            let x = crate::pool::u256_to_f64(r0) / 10f64.powi(m.token0_decimals as i32);
+            let y = crate::pool::u256_to_f64(r1) / 10f64.powi(m.token1_decimals as i32);
+            if x <= 0.0 || y <= 0.0 {
+                continue;
+            }
+            // |dy/dx| of x^3*y + x*y^3 = k, in human (decimals-normalized) units.
+            let deriv = (3.0 * x * x * y + y * y * y) / (x * x * x + 3.0 * x * y * y);
+            if !deriv.is_finite() || deriv <= 0.0 {
+                continue;
+            }
+            let gamma = (1_000_000 - m.fee_ppm) as f64 / 1_000_000.0;
+            spot_overrides.insert(m.id, (deriv * gamma, (1.0 / deriv) * gamma));
+        }
         if let Some(validator) = &self.revm_validator
             && let Some(quoter) = crate::constants::uniswap_v4_quoter(chain) {
                 let mut meta_list: Vec<(Address, i32, i32, U256, U256)> = Vec::new();
@@ -970,7 +1208,10 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                     }
                 }
                 if !calldatas.is_empty() {
-                    let block = provider.get_block_number().await.unwrap_or(0);
+                    let block = match phase_block {
+                        Some(b) => b,
+                        None => provider.get_block_number().await.unwrap_or(0),
+                    };
                     // Warm every V4 pool's fixed state slots in a few batched
                     // `extsload` calls before the cold spot pass, so the hooked-pool
                     // swap simulations don't each block on serial per-slot RPC.
@@ -1018,6 +1259,52 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             );
         }
 
+        // Gas-cost denomination for the NET gates below. Gas is paid in the
+        // chain's native token, but cycle gross is denominated in the profit
+        // token; the gates subtract one from the other, so the gas cost must
+        // be converted into profit-token wei first. With the default profit
+        // token (= the wrapped native) the factor is exactly 1; with a
+        // PROFIT_TOKEN override (e.g. USDC) it comes from the deepest
+        // discovered pool path. No path ⇒ keep the legacy 1:1 subtraction
+        // and warn, instead of silently mispricing gas.
+        let chain_config = crate::constants::get_config(chain);
+        let profit_addr = profit_token.as_evm().ok();
+        let profit_decimals: u32 = profit_addr.and_then(|pa| {
+            pools.iter().find_map(|p| {
+                let m = p.metadata();
+                m.tokens.iter().position(|t| *t == pa)
+                    .map(|idx| if idx == 0 { m.token0_decimals } else { m.token1_decimals })
+            })
+        }).unwrap_or(18) as u32;
+        let gas_factor: f64 = match profit_addr {
+            Some(pa) if pa == chain_config.weth => 1.0,
+            Some(pa) => match gas_to_profit_factor(&pools, &spot_overrides, pa, chain_config.weth, chain_config.usdc, profit_decimals) {
+                Some(f) => {
+                    tracing::info!(
+                        "gas gate: converting native gas cost into profit-token wei at factor {:.6e} (profit token {} is not the wrapped native)",
+                        f, pa
+                    );
+                    f
+                }
+                None => {
+                    tracing::warn!(
+                        "gas gate: no pool path from the gas token to profit token {} — falling back to the legacy 1:1 assumption (net figures assume profit ≈ gas token)",
+                        pa
+                    );
+                    1.0
+                }
+            },
+            None => 1.0,
+        };
+        // USD price of one human profit token, for the analytic log line:
+        // PROFIT_TOKEN_USD env wins, else pool-derived, else the run-mode
+        // convention ($1 for ≤8-dec stable bases / $3000 for 18-dec
+        // ETH-like bases).
+        let profit_usd: f64 = std::env::var("PROFIT_TOKEN_USD").ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .or_else(|| profit_addr.and_then(|pa| token_price_in_usdc(&pools, &spot_overrides, pa, chain_config.weth, chain_config.usdc)))
+            .unwrap_or(if profit_decimals <= 8 { 1.0 } else { 3000.0 });
+
         let sol = crate::loop_solver::LoopSolver::new(
             &pools, profit_token, crate::loop_solver::LoopSolverConfig::from_env(),
         ).with_spot_overrides(spot_overrides).solve();
@@ -1035,7 +1322,10 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         // contract math, one local execution per cycle, zero per-call RPC).
         if let Some(validator) = &self.revm_validator {
             let ctx = crate::executor::ExecContext::from_pools(&pools, chain);
-            let block = provider.get_block_number().await.unwrap_or(0);
+            let block = match phase_block {
+                Some(b) => b,
+                None => provider.get_block_number().await.unwrap_or(0),
+            };
 
             // SIZE SEARCH (B): probe each cycle across a GEOMETRIC sweep of input
             // sizes so the *absolute* net profit is measured at the real optimal
@@ -1093,8 +1383,10 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 .await.unwrap_or_default();
 
             // NET-of-gas gate (absolute wei) + per-cycle best-size selection.
-            // Assumes the profit token ≈ the gas token (WETH); set MIN_PROFIT_WEI to
-            // require a margin above break-even.
+            // The native-wei gas cost is converted into profit-token wei via
+            // `gas_factor` (exactly 1 when the profit token is the wrapped
+            // native; pool-derived otherwise). Set MIN_PROFIT_WEI to require
+            // a margin above break-even.
             let gas_price = provider.get_gas_price().await.unwrap_or(1_000_000_000);
             let min_net = std::env::var("MIN_PROFIT_WEI").ok()
                 .and_then(|s| s.parse::<u128>().ok()).map(U256::from).unwrap_or(U256::ZERO);
@@ -1114,7 +1406,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                     let gross = U256::from_be_slice(&bytes[..]);
                     if gross > U256::ZERO { gross_positive += 1; }
                     let gas_adj = (*gas as u128).saturating_mul(100 + gas_buf_pct) / 100;
-                    let gas_cost = U256::from(gas_adj).saturating_mul(U256::from(gas_price));
+                    let gas_cost_native = U256::from(gas_adj).saturating_mul(U256::from(gas_price));
+                    let gas_cost = scale_wei_by_factor(gas_cost_native, gas_factor);
                     if gross <= gas_cost { continue; }
                     let net = gross - gas_cost;
                     let ci = variant_cycle[vi];
@@ -1166,8 +1459,9 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         let debug_cycles = std::env::var("DEBUG_CYCLES").is_ok();
 
         // NET-of-gas screen (router-free): a cycle's gross profit must clear the
-        // estimated L2 execution-gas cost. `gas_price` is the chain's wei/gas;
-        // `MIN_PROFIT_WEI` requires a margin above break-even. NOTE: this excludes
+        // estimated L2 execution-gas cost. `gas_price` is the chain's wei/gas
+        // and the resulting native-wei cost is converted into profit-token wei
+        // via `gas_factor`; `MIN_PROFIT_WEI` requires a margin above break-even. NOTE: this excludes
         // the OP-stack L1 data fee — a cleared cycle is a net-positive *candidate*.
         // Set `NET_GAS_SCREEN=0` to revert to the gross-only gate.
         let gas_price = U256::from(provider.get_gas_price().await.unwrap_or(0));
@@ -1196,10 +1490,11 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         //    the node's eth_call gas cap limits batch size. True sub-block-time
         //    validation needs LOCAL revm simulation (no per-call RPC), not this.
         let use_batch = std::env::var("VALIDATE_BATCH").map(|v| v == "1").unwrap_or(false);
+        let validate_chunk: usize = std::env::var("VALIDATE_CHUNK").ok().and_then(|v| v.parse().ok()).filter(|&n| n > 0).unwrap_or(8);
         let results: Vec<Option<(U256, U256, Vec<TradeInstruction>)>> = match (router_opt, ctx_ref) {
             (Some(router), Some(ctx)) => {
                 let mut acc = Vec::with_capacity(sol.cycles.len());
-                for chunk in sol.cycles.chunks(8) {
+                for chunk in sol.cycles.chunks(validate_chunk) {
                     let part = futures::future::join_all(chunk.iter().map(|cycle| {
                         crate::executor::optimize_cycle_via_router(cycle, pi_ref, ctx, router, profit_token, provider)
                     })).await;
@@ -1210,7 +1505,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             _ if use_batch => tx_decomposer::optimize_cycles_batched(&sol.cycles, pools_ref, provider).await,
             _ => {
                 let mut acc = Vec::with_capacity(sol.cycles.len());
-                for chunk in sol.cycles.chunks(8) {
+                for chunk in sol.cycles.chunks(validate_chunk) {
                     let part = futures::future::join_all(chunk.iter().map(|cycle| {
                         let seed = tx_decomposer::analytic_optimal_input(cycle, pools_ref)
                             .map(|(x, _)| x).unwrap_or(cycle[0].amount_in);
@@ -1232,7 +1527,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 let gross = best_out.saturating_sub(best_in);
                 gross_positive += 1;
                 let gas_cost = if net_screen {
-                    U256::from(tx_decomposer::estimate_cycle_gas(&legs, pi_ref)).saturating_mul(gas_price)
+                    let native = U256::from(tx_decomposer::estimate_cycle_gas(&legs, pi_ref)).saturating_mul(gas_price);
+                    scale_wei_by_factor(native, gas_factor)
                 } else {
                     U256::ZERO
                 };
@@ -1248,9 +1544,9 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             }
         }
         tracing::info!(
-            "on-chain validated {} net-profitable cycles ({} gross>0, gas_price={} wei/gas, net_screen={}), est_net={} wei; best ANALYTIC optimal-size profit across candidates = {:.0} wei (~${:.4} @ ETH-scale)",
+            "on-chain validated {} net-profitable cycles ({} gross>0, gas_price={} wei/gas, net_screen={}), est_net={} wei; best ANALYTIC optimal-size profit across candidates = {:.0} wei (~${:.4})",
             final_cycles.len(), gross_positive, gas_price, net_screen, estimated_net_profit,
-            best_analytic_profit, best_analytic_profit / 1e18 * 3000.0
+            best_analytic_profit, best_analytic_profit / 10f64.powi(profit_decimals as i32) * profit_usd
         );
         if final_cycles.is_empty() {
             return Err(ArlandaError::NoArbitrageFound);
