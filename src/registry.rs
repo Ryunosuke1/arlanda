@@ -32,6 +32,7 @@ use crate::discovery::maverick::MaverickDiscovery;
 use crate::discovery::sky::SkyDiscovery;
 use crate::discovery::balancer::BalancerDiscovery;
 use crate::discovery::messari_v3::MessariV3Discovery;
+use crate::discovery::geckoterminal_v3::GeckoTerminalV3Discovery;
 use crate::discovery::curve_factory::{CurveStableNgFactoryDiscovery, CurveTricryptoNgFactoryDiscovery, CurveTwocryptoNgFactoryDiscovery};
 
 /// The swap-math family a DEX belongs to. This is the only thing that needs a
@@ -76,6 +77,12 @@ pub enum DexFamily {
     /// Synthetic — discovered from the chain config's token addresses, no
     /// subgraph or factory.
     Sky,
+    /// Uniswap-V3-fork discovered by GeckoTerminal pool enumeration with
+    /// on-chain `factory()` verification. `subgraph_id` carries the
+    /// "network/dex" GeckoTerminal slugs, `factory` the expected factory.
+    /// For chains whose subgraphs have no allocations and whose
+    /// `eth_getLogs` range cap makes a PoolCreated scan impractical (Monad).
+    UniswapV3GeckoTerminal,
     /// Balancer V2 weighted pools, discovered via the Vault's `PoolRegistered`
     /// event scan; `factory` carries the Vault address, `from_block` its deploy.
     Balancer,
@@ -170,6 +177,23 @@ impl DexEntry {
         Self {
             name, family: DexFamily::UniswapV3, subgraph_id: "", quoter,
             router: None, env_override: Some(env), factory: Some(factory), from_block, quote_by_tick_spacing: false,
+        }
+    }
+
+    /// GeckoTerminal-enumerated V3-fork discovery. `slug` is
+    /// "network/dex" (e.g. "monad/uniswap-v3-monad"); candidates are
+    /// verified on-chain against `factory`. `quoter` may be `None` while
+    /// unverified — the entry is then skipped (validation needs a quoter)
+    /// until one is wired.
+    pub const fn geckoterminal_v3(
+        name: &'static str,
+        slug: &'static str,
+        factory: Address,
+        quoter: Option<Address>,
+    ) -> Self {
+        Self {
+            name, family: DexFamily::UniswapV3GeckoTerminal, subgraph_id: slug, quoter,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false,
         }
     }
 
@@ -340,6 +364,20 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
             }
             continue;
         }
+        // GeckoTerminal enumeration: `factory` carries the expected factory
+        // for on-chain verification, not an enumeration source, so handle
+        // before the factory branch. Needs a quoter for validation.
+        if dex.family == DexFamily::UniswapV3GeckoTerminal {
+            match (dex.factory, dex.quoter, dex.subgraph_id.split_once('/')) {
+                (Some(factory), Some(quoter), Some((network, slug))) => {
+                    tracing::info!("registry: {} (GeckoTerminal V3 {}/{}) discovery enabled", dex.name, network, slug);
+                    out.push(AnyDiscovery::GeckoTerminalV3(GeckoTerminalV3Discovery::new(network, slug, factory, quoter)));
+                }
+                (_, None, _) => tracing::warn!("registry: {} (GeckoTerminal V3) skipped — no quoter set", dex.name),
+                _ => tracing::warn!("registry: {} (GeckoTerminal V3) skipped — bad slug/factory config", dex.name),
+            }
+            continue;
+        }
         // On-chain factory enumeration takes precedence (no subgraph needed).
         if let Some(factory) = dex.factory {
             let disc = match dex.family {
@@ -488,6 +526,7 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                 continue;
             }
             DexFamily::Sky => unreachable!("Sky handled before the factory/subgraph split"),
+            DexFamily::UniswapV3GeckoTerminal => unreachable!("GeckoTerminal handled before the factory/subgraph split"),
         };
         tracing::info!("registry: {} ({:?}) discovery enabled", dex.name, dex.family);
         out.push(disc);
@@ -570,6 +609,16 @@ mod tests {
     // and still no V2 in either variant. The other Base entries are
     // Aerodrome Slipstream (VelodromeSlipstream) + Aerodrome basic
     // (SolidlySwapFactory).
+    // Monad: all V3 venues are GeckoTerminal-enumerated (dead subgraphs +
+    // 100-block eth_getLogs cap). Swyrl/Pangolin have no verified quoter yet
+    // and are skipped, leaving Uniswap/PancakeSwap/OctoSwap.
+    #[test]
+    fn monad_config_yields_geckoterminal_v3_venues() {
+        let disc = build_discoveries(crate::constants::MONAD_CONFIG.dexes, "k", Chain::Monad);
+        assert_eq!(disc.len(), 3);
+        assert!(disc.iter().all(|d| matches!(d, AnyDiscovery::GeckoTerminalV3(_))));
+    }
+
     #[test]
     fn base_config_default_has_v3_family_and_v4_no_v2() {
         let disc = build_discoveries(crate::constants::BASE_CONFIG.dexes, "k", Chain::Base);
