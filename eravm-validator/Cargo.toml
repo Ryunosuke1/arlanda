@@ -1,0 +1,40 @@
+[package]
+name = "eravm-validator"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone EraVM (ZKsync Era) read-only eth_call validator sidecar, served over stdio."
+
+# IMPORTANT: This empty [workspace] table makes this crate its OWN workspace root
+# with its OWN Cargo.lock. It MUST NOT join arlanda's cargo workspace: arlanda
+# depends on `revm 40`, which pins a sha2/crypto-common (RustCrypto) version that
+# conflicts with the zksync stack below. Keeping this crate isolated is the whole
+# reason it exists as a separate process.
+[workspace]
+
+[[bin]]
+name = "eravm-validator"
+path = "src/main.rs"
+
+[lib]
+name = "eravm_validator"
+path = "src/lib.rs"
+
+[dependencies]
+# zksync EraVM stack — exact-pinned to the protocol-v29 release whose embedded
+# playground/default-account/evm-emulator artifacts we ship in artifacts/.
+# Do NOT bump these without refreshing the .bin artifacts (see lib.rs header).
+zksync_multivm = "=29.13.0-non-semver-compat"
+zksync_types = "=29.13.0-non-semver-compat"
+zksync_vm_interface = "=29.13.0-non-semver-compat"
+zksync_contracts = "=29.13.0-non-semver-compat"
+zksync_system_constants = "=29.13.0-non-semver-compat"
+
+alloy = { version = "2", features = ["full"] }
+tokio = { version = "1", features = ["full"] }
+anyhow = "1"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
