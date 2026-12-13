@@ -127,6 +127,8 @@ pub enum Chain {
     /// engine routes discovery through the LCD path (Astroport factory) instead
     /// of the on-chain enumerator.
     Neutron,
+    /// Sonic mainnet (chain id 146).
+    Sonic,
 }
 
 /// Ecosystem classification for a chain. Used as the single branch point for

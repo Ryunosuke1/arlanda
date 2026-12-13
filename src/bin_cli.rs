@@ -11,11 +11,17 @@ use alloy::providers::Provider;
 pub(crate) fn parse_chain() -> Chain {
     std::env::var("CHAIN")
         .ok()
-        .map(|s| match s.to_lowercase().as_str() {
+        .map(|s| parse_chain_name(&s))
+        .unwrap_or(Chain::Ethereum)
+}
+
+fn parse_chain_name(name: &str) -> Chain {
+    match name.to_lowercase().as_str() {
             "arbitrum" => Chain::Arbitrum,
             "optimism" => Chain::Optimism,
             "base" => Chain::Base,
             "polygon" => Chain::Polygon,
+            "sonic" => Chain::Sonic,
             "monad" => Chain::Monad,
             "unichain" => Chain::Unichain,
             "zksync" | "era" | "zksync-era" => Chain::Zksync,
@@ -30,8 +36,7 @@ pub(crate) fn parse_chain() -> Chain {
             "osmosis" | "osmosis-1" => Chain::Osmosis,
             "neutron" | "neutron-1" => Chain::Neutron,
             _ => Chain::Ethereum,
-        })
-        .unwrap_or(Chain::Ethereum)
+        }
 }
 
 /// Register the chain's DEX discoveries from the config-driven registry.
@@ -59,4 +64,15 @@ pub(crate) fn wire_discovery<P: Provider + Clone + 'static>(
         engine.add_discovery(disc);
     }
     tracing::info!("registry: {} discovery target(s) enabled for {:?}", n_disc, chain);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sonic_chain_name_case_insensitively() {
+        assert_eq!(parse_chain_name("sonic"), Chain::Sonic);
+        assert_eq!(parse_chain_name("SONIC"), Chain::Sonic);
+    }
 }
