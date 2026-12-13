@@ -13,7 +13,7 @@ pub fn chainlink_feed_registry(chain: Chain) -> Option<Address> {
     match chain {
         Chain::Ethereum => Some(address!("47Fb2585D2C56Fe188D0E6ec628a38b74fCeeeDf")),
         Chain::Arbitrum => Some(address!("47Fb2585D2C56Fe188D0E6ec628a38b74fCeeeDf")),
-        Chain::Optimism | Chain::Base | Chain::Polygon => None,
+        Chain::Optimism | Chain::Base | Chain::Polygon | Chain::Scroll => None,
     }
 }
 
@@ -43,5 +43,6 @@ pub fn coingecko_platform_id(chain: Chain) -> Option<&'static str> {
         Chain::Optimism => Some("optimistic-ethereum"),
         Chain::Base => Some("base"),
         Chain::Polygon => Some("polygon-pos"),
+        Chain::Scroll => None,
     }
 }

@@ -16,6 +16,10 @@ pub struct ChainConfig {
     pub uniswap_v2_subgraph_id: Option<&'static str>,
     /// Subgraph ID for Uniswap V3 (Decentralized Gateway)
     pub uniswap_v3_subgraph_id: Option<&'static str>,
+    /// Uniswap V3 factory deployment on this chain
+    pub uniswap_v3_factory: Option<Address>,
+    /// Uniswap V3 QuoterV2 deployment on this chain
+    pub uniswap_v3_quoter: Option<Address>,
     /// Subgraph ID for Velodrome (Decentralized Gateway)
     pub velodrome_subgraph_id: Option<&'static str>,
     /// Chainlink Feed Registry address (primarily Ethereum)
@@ -33,6 +37,8 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
     susds: Some(address!("a3931d71877C0E7a3148CB7Eb4463524FEc27fbD")),
     uniswap_v2_subgraph_id: Some("A3Np3RQbaBA6oKJgiwDJeo5T3zrYfGHPWFYayMwtNDum"),
     uniswap_v3_subgraph_id: Some("5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV"),
+    uniswap_v3_factory: Some(UNISWAP_V3_FACTORY_ADDRESS),
+    uniswap_v3_quoter: None,
     velodrome_subgraph_id: None,
     chainlink_feed_registry: Some(address!("47Fb2585D2C56Fe188D0E6ec628a38b74fCeeeDf")),
     default_rpc_endpoints: &[
@@ -51,6 +57,8 @@ pub const ARBITRUM_CONFIG: ChainConfig = ChainConfig {
     susds: None,
     uniswap_v2_subgraph_id: None, // V2 is not prominent on Arbitrum
     uniswap_v3_subgraph_id: Some("FQ6JYszEKApsBpAmiHesRsd9Ygc6mzmpNRANeVQFYoVX"),
+    uniswap_v3_factory: None,
+    uniswap_v3_quoter: None,
     velodrome_subgraph_id: None,
     chainlink_feed_registry: Some(address!("47Fb2585D2C56Fe188D0E6ec628a38b74fCeeeDf")), // Arbitrum has a registry
     default_rpc_endpoints: &[
@@ -68,6 +76,8 @@ pub const OPTIMISM_CONFIG: ChainConfig = ChainConfig {
     susds: None,
     uniswap_v2_subgraph_id: None,
     uniswap_v3_subgraph_id: Some("Cghf4LfVqPiFw6fp6Y5X5Ubc8UpmUhSfJL82zwiBFLaj"),
+    uniswap_v3_factory: None,
+    uniswap_v3_quoter: None,
     velodrome_subgraph_id: Some("BsBDqDf6rJJyxKACZrCHAa8Gaf384cmL2hxfLaDuB8XM"),
     chainlink_feed_registry: None,
     default_rpc_endpoints: &[
@@ -86,6 +96,8 @@ pub const BASE_CONFIG: ChainConfig = ChainConfig {
     susds: None,
     uniswap_v2_subgraph_id: None,
     uniswap_v3_subgraph_id: Some("FUbEPQw1oMghy39fwWBFY5fE6MXPXZQtjncQy2cXdrNS"),
+    uniswap_v3_factory: None,
+    uniswap_v3_quoter: None,
     velodrome_subgraph_id: None,
     chainlink_feed_registry: None,
     default_rpc_endpoints: &[
@@ -103,12 +115,35 @@ pub const POLYGON_CONFIG: ChainConfig = ChainConfig {
     susds: None,
     uniswap_v2_subgraph_id: Some("763927..."), // Placeholder
     uniswap_v3_subgraph_id: Some("3hCPRGf4z88VC5rsBKU5AA9FBBq5nF3jbKJG7VZCbhjm"),
+    uniswap_v3_factory: None,
+    uniswap_v3_quoter: None,
     velodrome_subgraph_id: None,
     chainlink_feed_registry: None,
     default_rpc_endpoints: &[
         "https://polygon-mainnet.g.alchemy.com/v2/REDACTED",
         "https://polygon.drpc.live/polygon/REDACTED",
     ],
+};
+
+// --- Scroll ---
+pub const SCROLL_USDC_E: Address =
+    address!("06eFdBFf2a14a7c8E15944D1F4A48F9F95F663A4");
+
+pub const SCROLL_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Scroll,
+    weth: address!("5300000000000000000000000000000000000004"),
+    // Bridged USDC.e (6 decimals), not Circle-issued native USDC.
+    usdc: SCROLL_USDC_E,
+    usds: None,
+    susds: None,
+    // Set V3_SUBGRAPH_URL to a Scroll-specific indexer endpoint.
+    uniswap_v2_subgraph_id: None,
+    uniswap_v3_subgraph_id: None,
+    uniswap_v3_factory: Some(address!("70C62C8b8e801124A4Aa81ce07b637A3e83cb919")),
+    uniswap_v3_quoter: Some(address!("2566e082Cb1656d22BCbe5644F5b997D194b5299")),
+    velodrome_subgraph_id: None,
+    chainlink_feed_registry: None,
+    default_rpc_endpoints: &["https://rpc.scroll.io"],
 };
 
 /// Get the configuration for a specific chain.
@@ -119,8 +154,12 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Optimism => &OPTIMISM_CONFIG,
         Chain::Base => &BASE_CONFIG,
         Chain::Polygon => &POLYGON_CONFIG,
+        Chain::Scroll => &SCROLL_CONFIG,
     }
 }
+
+pub const UNISWAP_V3_FACTORY_ADDRESS: Address =
+    address!("1F98431c8aD98523631AE4a59f267346ea31F984");
 
 // Uniswap V4 PoolManager (singleton, same on all chains)
 pub const V4_POOL_MANAGER: Address = address!("000000000004444c5dc75cB358380D2e3dE08A90");

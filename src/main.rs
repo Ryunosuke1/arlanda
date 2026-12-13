@@ -300,13 +300,7 @@ async fn main() {
 
     let chain = std::env::var("CHAIN")
         .ok()
-        .map(|s| match s.to_lowercase().as_str() {
-            "arbitrum" => Chain::Arbitrum,
-            "optimism" => Chain::Optimism,
-            "base" => Chain::Base,
-            "polygon" => Chain::Polygon,
-            _ => Chain::Ethereum,
-        })
+        .map(|s| s.parse::<Chain>().unwrap_or(Chain::Ethereum))
         .unwrap_or(Chain::Ethereum);
 
     let config = constants::get_config(chain);
@@ -340,17 +334,24 @@ async fn main() {
     // Clone provider before moving it into Engine — we need it for eth_call later.
     let provider_for_tx = provider.clone();
 
-    let subgraph_url = std::env::var("SUBGRAPH_URL").unwrap_or_else(|_| {
-        config.uniswap_v2_subgraph_id
+    let subgraph_url = match std::env::var("SUBGRAPH_URL") {
+        Ok(url) => url,
+        Err(_) if chain == Chain::Scroll => String::new(),
+        Err(_) => config.uniswap_v2_subgraph_id
             .map(|id| constants::build_subgraph_url(id, "REDACTED"))
-            .unwrap_or_else(|| constants::UNISWAP_V2_SUBGRAPH_URL.to_string())
-    });
+            .unwrap_or_else(|| constants::UNISWAP_V2_SUBGRAPH_URL.to_string()),
+    };
 
-    let v3_subgraph_url = std::env::var("V3_SUBGRAPH_URL").unwrap_or_else(|_| {
-        config.uniswap_v3_subgraph_id
+    let v3_subgraph_url = match std::env::var("V3_SUBGRAPH_URL") {
+        Ok(url) => url,
+        Err(_) if chain == Chain::Scroll => {
+            eprintln!("Set V3_SUBGRAPH_URL to a Scroll-specific Uniswap V3 indexer endpoint.");
+            return;
+        }
+        Err(_) => config.uniswap_v3_subgraph_id
             .map(|id| constants::build_subgraph_url(id, "REDACTED"))
-            .unwrap_or_else(|| constants::UNISWAP_V3_SUBGRAPH_URL.to_string())
-    });
+            .unwrap_or_else(|| constants::UNISWAP_V3_SUBGRAPH_URL.to_string()),
+    };
     
     let velodrome_subgraph_url = std::env::var("VELODROME_SUBGRAPH_URL").unwrap_or_else(|_| {
         config.velodrome_subgraph_id
@@ -366,7 +367,9 @@ async fn main() {
         .unwrap_or(weth_address);
 
     let mut engine = Engine::new(provider);
-    engine.add_discovery(AnyDiscovery::UniswapV2(UniswapV2Discovery::new(&subgraph_url)));
+    if !subgraph_url.is_empty() {
+        engine.add_discovery(AnyDiscovery::UniswapV2(UniswapV2Discovery::new(&subgraph_url)));
+    }
     engine.add_discovery(AnyDiscovery::UniswapV3(UniswapV3Discovery::new(&v3_subgraph_url)));
     
     if !velodrome_subgraph_url.is_empty() {

@@ -405,7 +405,9 @@ impl Solver {
         let mut prices: HashMap<Address, f64> = HashMap::new();
         prices.insert(usdc_token, 1.0);
 
-        let factory_address: Address = "0x1F98431c8aD98523631AE4a59f267346ea31F984".parse().unwrap();
+        let factory_address = constants::get_config(self.chain)
+            .uniswap_v3_factory
+            .unwrap_or(constants::UNISWAP_V3_FACTORY_ADDRESS);
         let multicall_address: Address = "0xcA11bde05977b3631167028862bE2a173976CA11".parse().unwrap();
         let multicall = IMulticall3::new(multicall_address, provider);
 

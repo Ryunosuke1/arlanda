@@ -27,6 +27,8 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::fmt;
+use std::str::FromStr;
 use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
 use crate::errors::ArlandaError;
@@ -44,6 +46,53 @@ pub enum Chain {
     Optimism,
     Base,
     Polygon,
+    Scroll,
+}
+
+impl Chain {
+    pub const fn chain_id(self) -> u64 {
+        match self {
+            Self::Ethereum => 1,
+            Self::Arbitrum => 42161,
+            Self::Optimism => 10,
+            Self::Base => 8453,
+            Self::Polygon => 137,
+            Self::Scroll => 534352,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ethereum => "ethereum",
+            Self::Arbitrum => "arbitrum",
+            Self::Optimism => "optimism",
+            Self::Base => "base",
+            Self::Polygon => "polygon",
+            Self::Scroll => "scroll",
+        }
+    }
+}
+
+impl fmt::Display for Chain {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Chain {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "ethereum" => Ok(Self::Ethereum),
+            "arbitrum" => Ok(Self::Arbitrum),
+            "optimism" => Ok(Self::Optimism),
+            "base" => Ok(Self::Base),
+            "polygon" => Ok(Self::Polygon),
+            "scroll" => Ok(Self::Scroll),
+            _ => Err(()),
+        }
+    }
 }
 
 /// Results of a successful route optimization.
