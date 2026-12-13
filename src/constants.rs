@@ -569,7 +569,7 @@ pub const SEPOLIA_CONFIG: ChainConfig = ChainConfig {
         "https://sepolia.gateway.tenderly.co",
     ],
     dexes: &[
-        DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "2vXTcbEvA3TGTufatwRVUXQjJZDKCHmzZmZKYYXxaeeR", None, "V3_SUBGRAPH_URL"),
+        DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "2vXTcbEvA3TGTufatwRVUXQjJZDKCHmzZmZKYYXxaeeR", Some(SEPOLIA_UNIV3_QUOTER_V2), "V3_SUBGRAPH_URL"),
         DexEntry::with_env("uniswap_v4", DexFamily::UniswapV4, "7KUyzQckjY261mNAtcBp6yof6Vfxhsge7M4K3CDFopdQ", None, "V4_SUBGRAPH_URL"),
         // Curve Twocrypto-NG is deployed on Sepolia at the same factory address;
         // enumerated on-chain so the engine can route through the seeded
@@ -577,6 +577,13 @@ pub const SEPOLIA_CONFIG: ChainConfig = ChainConfig {
         DexEntry::curve_twocrypto_onchain("curve_twocrypto_ng", CURVE_TWOCRYPTO_NG_FACTORY_SEPOLIA),
     ],
 };
+
+/// Uniswap V3 QuoterV2 on Ethereum Sepolia (official deployment; verified
+/// on-chain 2026-12-13: bytecode present, `factory()` returns the Sepolia
+/// V3 factory). Without this the pool default is the mainnet QuoterV2
+/// (`UNISWAP_V3_QUOTER_V2`), which has no code on Sepolia, so every V3
+/// validation eth_call returns no data and all V3-leg cycles fail validation.
+pub const SEPOLIA_UNIV3_QUOTER_V2: Address = address!("Ed1f6473345F45b75F8179591dd5bA1888cf2FB3");
 
 /// Curve Twocrypto-NG factory on Sepolia (same deterministic address pattern;
 /// verified on-chain to expose `pool_count`/`pool_list`/`get_coins -> address[2]`).
