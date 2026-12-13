@@ -147,8 +147,11 @@ impl LiquidityBookPool {
 }
 
 impl Pool for LiquidityBookPool {
-    fn tokens(&self) -> &[Address] {
-        &self.tokens
+    fn tokens(&self) -> Vec<crate::token_id::TokenId> {
+        self.tokens
+            .iter()
+            .map(|token| crate::token_id::TokenId::evm(*token))
+            .collect()
     }
 
     fn quote_swap(

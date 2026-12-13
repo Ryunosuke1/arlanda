@@ -1,302 +1,748 @@
-use std::collections::{HashMap, HashSet};
-
-use alloy::primitives::{Address, U256};
+use alloy::primitives::{address, Address, U256};
 use alloy::providers::Provider;
+use alloy::sol;
+use std::collections::HashMap;
 
 use crate::errors::ArlandaError;
-use crate::pool::AnyPool;
+use crate::pool::{u256_to_f64, AnyPool, DexType};
 use crate::solver::TradeInstruction;
 
-const BPS_SCALE: u32 = 10_000;
+/// Multicall3 — canonical address, deployed on virtually every chain incl.
+/// Unichain (verified on-chain). Batches many independent `eth_call`s into one.
+const MULTICALL3: Address = address!("cA11bde05977b3631167028862bE2a173976CA11");
 
-/// Lightweight simulation result for a single instruction.
-#[derive(Debug, Clone)]
-pub struct SimulationResult {
-    pub pool_id: Address,
-    pub success: bool,
-    pub amount_out: Option<U256>,
-    pub fee: Option<U256>,
-    pub error: Option<String>,
+sol! {
+    #[sol(rpc)]
+    interface IMulticall3 {
+        struct Call3 { address target; bool allowFailure; bytes callData; }
+        struct Result { bool success; bytes returnData; }
+        function aggregate3(Call3[] calldata calls) external payable returns (Result[] memory returnData);
+    }
 }
 
-/// A split target for routing a portion of one instruction to a specific pool.
-#[derive(Debug, Clone)]
-pub struct SplitTarget {
-    pub pool_id: Address,
-    /// Allocation in basis points. Must sum to 10_000 across all targets.
-    pub bps: u16,
-}
-
-/// Aggregated simulation outcome for a split route.
-#[derive(Debug, Clone)]
-pub struct SplitSimulationSummary {
-    pub legs: Vec<TradeInstruction>,
-    pub leg_results: Vec<SimulationResult>,
-    pub total_amount_in: U256,
-    pub total_amount_out: U256,
-    pub target_amount_out: U256,
-    pub meets_target: bool,
-}
-
-/// Decompose high-level `TradeInstruction`s into call-specs.
-/// ABI encoding / call construction is intentionally omitted from this module.
-/// This file focuses on split-route decomposition and eth_call-style simulation
-/// using local `Pool` quote logic; constructing raw call data belongs in a
-/// separate router/adapter layer.
-
-/// Split one instruction across multiple pools using basis-point allocation.
+/// Closed-form optimal input size for a cycle of constant-product legs.
 ///
-/// Rounding policy:
-/// - Every leg except the final one uses floor division.
-/// - The final leg receives the remainder so that total equals original amount.
-pub fn split_instruction(
-    instruction: &TradeInstruction,
-    targets: &[SplitTarget],
-) -> Result<Vec<TradeInstruction>, ArlandaError> {
-    if targets.is_empty() {
-        return Err(ArlandaError::InvalidState("split targets cannot be empty".to_string()));
-    }
-
-    let total_bps: u32 = targets.iter().map(|t| t.bps as u32).sum();
-    if total_bps != BPS_SCALE {
-        return Err(ArlandaError::InvalidState(format!(
-            "split bps must sum to {}, got {}",
-            BPS_SCALE, total_bps
-        )));
-    }
-
-    let mut legs = Vec::with_capacity(targets.len());
-    let mut allocated_in = U256::ZERO;
-    let mut allocated_out = U256::ZERO;
-
-    for (i, target) in targets.iter().enumerate() {
-        let is_last = i + 1 == targets.len();
-
-        let amount_in = if is_last {
-            instruction.amount_in.saturating_sub(allocated_in)
-        } else {
-            instruction.amount_in
-                .saturating_mul(U256::from(target.bps))
-                / U256::from(BPS_SCALE)
-        };
-
-        let amount_out = if is_last {
-            instruction.amount_out.saturating_sub(allocated_out)
-        } else {
-            instruction.amount_out
-                .saturating_mul(U256::from(target.bps))
-                / U256::from(BPS_SCALE)
-        };
-
-        allocated_in = allocated_in.saturating_add(amount_in);
-        allocated_out = allocated_out.saturating_add(amount_out);
-
-        legs.push(TradeInstruction {
-            pool_id: target.pool_id,
-            token_in: instruction.token_in,
-            token_out: instruction.token_out,
-            amount_in,
-            amount_out,
-        });
-    }
-
-    Ok(legs)
-}
-
-/// Simulate the given instructions using local `quote_swap`.
-pub async fn simulate_calls<P: Provider>(
-    _provider: &P,
-    instructions: &[TradeInstruction],
-    pools: &[AnyPool],
-) -> Result<Vec<SimulationResult>, ArlandaError> {
-    let mut results = Vec::with_capacity(instructions.len());
-
-    for instr in instructions {
-        let mut maybe_pool: Option<&AnyPool> = None;
-        for p in pools {
-            let meta = p.metadata();
-            if meta.id == instr.pool_id {
-                maybe_pool = Some(p);
-                break;
-            }
-        }
-
-        if let Some(pool) = maybe_pool {
-            match pool.quote_swap(instr.token_in, instr.token_out, instr.amount_in) {
-                Ok(q) => {
-                    results.push(SimulationResult {
-                        pool_id: instr.pool_id,
-                        success: true,
-                        amount_out: Some(q.amount_out),
-                        fee: Some(q.fee),
-                        error: None,
-                    });
-                }
-                Err(e) => {
-                    results.push(SimulationResult {
-                        pool_id: instr.pool_id,
-                        success: false,
-                        amount_out: None,
-                        fee: None,
-                        error: Some(format!("quote_swap error: {}", e)),
-                    });
-                }
-            }
-        } else {
-            results.push(SimulationResult {
-                pool_id: instr.pool_id,
-                success: false,
-                amount_out: None,
-                fee: None,
-                error: Some("pool object not available for simulation".to_string()),
-            });
-        }
-    }
-
-    Ok(results)
-}
-
-/// Split-route decomposition + simulation + aggregate consistency check.
+/// Each leg is a Möbius transform `out = γ·R_out·x / (R_in + γ·x)`, and the
+/// composition of Möbius transforms is again Möbius, so the WHOLE cycle reduces
+/// to `out(x) = A·x / (B·x + C)`. Profit `p(x)=out(x)−x` is maximized where
+/// `p'(x)=A·C/(B·x+C)² − 1 = 0`, i.e.
+/// ```text
+///     x* = (√(A·C) − C) / B          (real & positive iff A > C, i.e. the cycle
+///                                     is profitable at infinitesimal size)
+/// ```
+/// This is exact for V2 and for V3/V4 *within the current tick* (virtual
+/// reserves). Tick crossings and hooks bend the curve, so `x*` is used as a
+/// near-exact SEED for a small on-chain verification — replacing a brute-force
+/// size ladder with one formula + a couple of probes.
 ///
-/// This performs `eth_call`-style evaluation only and never broadcasts a tx.
-pub async fn simulate_split_route<P: Provider>(
-    provider: &P,
-    instruction: &TradeInstruction,
-    targets: &[SplitTarget],
-    pools: &[AnyPool],
-) -> Result<SplitSimulationSummary, ArlandaError> {
-    let legs = split_instruction(instruction, targets)?;
-    let leg_results = simulate_calls(provider, &legs, pools).await?;
-
-    let mut total_out = U256::ZERO;
-    for r in &leg_results {
-        if r.success {
-            total_out = total_out.saturating_add(r.amount_out.unwrap_or_default());
-        }
-    }
-
-    let total_in = legs.iter().fold(U256::ZERO, |acc, leg| acc.saturating_add(leg.amount_in));
-    let meets_target = total_out >= instruction.amount_out;
-
-    Ok(SplitSimulationSummary {
-        legs,
-        leg_results,
-        total_amount_in: total_in,
-        total_amount_out: total_out,
-        target_amount_out: instruction.amount_out,
-        meets_target,
-    })
-}
-
-/// Find simple cycles in the instruction graph.
-/// Returns cycles as vectors of TradeInstruction templates (amounts zeroed).
-pub fn find_cycles_from_instructions(instructions: &[TradeInstruction], max_len: usize) -> Vec<Vec<TradeInstruction>> {
-    // Build adjacency: token_in -> list of (pool_id, token_out)
-    let mut adj: HashMap<Address, Vec<(Address, Address)>> = HashMap::new();
-    for instr in instructions {
-        adj.entry(instr.token_in).or_default().push((instr.pool_id, instr.token_out));
-    }
-
-    let mut cycles: Vec<Vec<TradeInstruction>> = Vec::new();
-
-    fn dfs(
-        start: Address,
-        current: Address,
-        adj: &std::collections::HashMap<Address, Vec<(Address, Address)>>,
-        path: &mut Vec<(Address, Address, Address)>,
-        cycles: &mut Vec<Vec<TradeInstruction>>,
-        seen_cycles: &mut std::collections::HashSet<Vec<(Address, Address, Address)>>,
-        max_len: usize,
-    ) {
-        if path.len() > max_len || cycles.len() > 1000 { return; }
-        if let Some(edges) = adj.get(&current) {
-            for (pool_id, next) in edges {
-                // avoid immediate back-edge duplicates
-                if path.iter().any(|(_, pid, _)| pid == pool_id) { continue; }
-                path.push((current, *pool_id, *next));
-                if *next == start {
-                    // Normalize cycle to avoid permutations using the full edge identity
-                    let mut edge_path = path.clone();
-                    let min_idx = edge_path.iter().enumerate().min_by_key(|&(_, e)| e).unwrap().0;
-                    edge_path.rotate_left(min_idx);
-
-                    if seen_cycles.insert(edge_path) {
-                        // build TradeInstruction cycle (amounts set to zero)
-                        let cycle = path.iter().map(|(t_in, pid, t_out)| TradeInstruction {
-                            pool_id: *pid,
-                            token_in: *t_in,
-                            token_out: *t_out,
-                            amount_in: U256::ZERO,
-                            amount_out: U256::ZERO,
-                        }).collect();
-                        cycles.push(cycle);
-                    }
-                    path.pop();
-                    continue;
-                }
-                // avoid repeating tokens in path
-                if path.iter().any(|(t, _, _)| *t == *next) {
-                    path.pop();
-                    continue;
-                }
-                dfs(start, *next, adj, path, cycles, seen_cycles, max_len);
-                path.pop();
-            }
-        }
-    }
-
-    let mut seen_cycles = std::collections::HashSet::new();
-    let keys: Vec<Address> = adj.keys().cloned().collect();
-    for start in keys {
-        let mut path: Vec<(Address, Address, Address)> = Vec::new();
-        dfs(start, start, &adj, &mut path, &mut cycles, &mut seen_cycles, max_len);
-    }
-
-    cycles
-}
-
-/// Simulate a cycle by propagating `initial_amount_in` through each leg using
-/// the in-memory `Pool::quote_swap` implementation. Returns final amount_out and simulated legs.
-pub fn simulate_cycle_amount(
-    initial_amount_in: U256,
+/// Returns `(x_star_wei, predicted_max_profit_wei)` in profit-token units, or
+/// `None` if the cycle isn't profitable at the margin or a leg lacks usable
+/// constant-product reserves (Curve/Sky/Balancer — fall back to a probe ladder).
+pub fn analytic_optimal_input(
     cycle: &[TradeInstruction],
     pools: &[AnyPool],
-) -> Result<(U256, Vec<TradeInstruction>), ArlandaError> {
-    let mut current_in = initial_amount_in;
-    let mut simulated_legs = Vec::with_capacity(cycle.len());
-
-    for leg in cycle {
-        // find pool
-        let mut maybe_pool: Option<&AnyPool> = None;
-        for p in pools {
-            if p.metadata().id == leg.pool_id {
-                maybe_pool = Some(p);
+) -> Option<(U256, f64)> {
+    // Composite Möbius coefficients for out(x) = A·x / (B·x + C); identity start.
+    let (mut a, mut b, mut c) = (1.0f64, 0.0f64, 1.0f64);
+    // Hard input cap from any Liquidation leg (`max_debt_to_cover`). Exact when the
+    // liquidation leg is the cycle's first leg (its input == x); otherwise a
+    // conservative bound. Tracked as the min across liquidation legs.
+    let mut cap_on_x: Option<f64> = None;
+    // Set when a leg's swap curve is NOT a Möbius transform (a general-weight GAMM
+    // pool whose `out(x)` carries a fractional power). The composite Möbius answer
+    // is then invalid, so we fall back to a tolerance-bounded numeric optimize of
+    // the exact composed cycle. We still run the Möbius loop to (a) reject obvious
+    // non-arb cycles and (b) seed the numeric search.
+    let mut needs_numeric = false;
+    for (i, leg) in cycle.iter().enumerate() {
+        let pool = pools.iter().find(|p| p.metadata().id == leg.pool_id)?;
+        // Liquidation leg: a LINEAR fixed-rate leg `out = rate·x` (no slippage) up to
+        // `max_debt_to_cover`. Möbius (p,q,r)=(rate,0,1) ⇒ A'=rate·A, B'=B, C'=C.
+        if let AnyPool::Liquidation(lp) = pool {
+            let rate = u256_to_f64(lp.rate_e18) / 1e18;
+            if !(rate.is_finite() && rate > 0.0) {
+                return None;
+            }
+            a *= rate; // q=0, r=1 leave B,C unchanged
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                return None;
+            }
+            if i == 0 {
+                let cap = u256_to_f64(lp.max_debt_to_cover);
+                if cap > 0.0 {
+                    cap_on_x = Some(cap_on_x.map_or(cap, |x| x.min(cap)));
+                }
+            }
+            continue;
+        }
+        // Osmosis GAMM (Balancer-style weighted-product) leg.
+        // For w_in == w_out (the common 50/50 pool) the curve collapses to the
+        // constant-product Möbius `out = γ·R_out·x/(R_in + γ·x)` — accumulate it
+        // exactly like a V2 leg. For general weights the curve is
+        // `out = R_out·(1 − (R_in/(R_in+γ·x))^(w_in/w_out))`, which is NOT a Möbius
+        // transform; we still fold in the *linearized* (50/50-equivalent) Möbius to
+        // keep A/B/C meaningful for the profitability screen + seed, then flag the
+        // cycle for a numeric optimize of the exact composed curve.
+        if let crate::pool::AnyPool::Cosmos(crate::pool::CosmosPool::OsmosisGamm(g)) = pool {
+            if g.assets.len() != 2 {
+                return None;
+            }
+            let in_idx = if g.assets[0].token == leg.token_in {
+                0
+            } else if g.assets[1].token == leg.token_in {
+                1
+            } else {
+                return None;
+            };
+            let out_idx = 1 - in_idx;
+            let r_in = g.assets[in_idx].reserve as f64;
+            let r_out = g.assets[out_idx].reserve as f64;
+            let w_in = g.assets[in_idx].weight as f64;
+            let w_out = g.assets[out_idx].weight as f64;
+            if !(r_in > 0.0 && r_out > 0.0 && w_in > 0.0 && w_out > 0.0) {
+                return None;
+            }
+            let gamma = (1.0 - g.swap_fee_bps as f64 / 10_000.0).max(0.0);
+            if gamma <= 0.0 {
+                return None;
+            }
+            // Linearized (CP / 50/50-equivalent) Möbius leg: out = p·i/(q·i + r).
+            // This is exact when w_in == w_out and a first-order seed otherwise.
+            let (p, q, rr) = (gamma * r_out, gamma, r_in);
+            let a_old = a;
+            a = p * a_old;
+            b = q * a_old + rr * b;
+            c *= rr;
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                return None;
+            }
+            if (w_in - w_out).abs() > 1e-9 {
+                needs_numeric = true;
+            }
+            continue;
+        }
+        // Osmosis concentrated-liquidity (V3-style) leg. The single-tick virtual
+        // reserves (x = L/sqrtP, y = L·sqrtP) make the in-range curve EXACTLY the
+        // constant-product Möbius `out = γ·R_out·x/(R_in + γ·x)` — same as a V2
+        // leg, no numeric fallback needed. (Tick crossings are deferred to the
+        // confirm-time LCD estimate, like every CL/V3 venue here.)
+        if let crate::pool::AnyPool::Cosmos(crate::pool::CosmosPool::OsmosisCl(cl)) = pool {
+            let in_idx = if cl.token0 == leg.token_in {
+                0usize
+            } else if cl.token1 == leg.token_in {
+                1usize
+            } else {
+                return None;
+            };
+            let sp = cl.sqrt_price;
+            let liq = cl.liquidity;
+            if !(sp > 0.0 && liq > 0.0) {
+                return None;
+            }
+            // Virtual reserves: token0 = L/sqrtP, token1 = L·sqrtP.
+            let (vx, vy) = (liq / sp, liq * sp);
+            let (r_in, r_out) = if in_idx == 0 { (vx, vy) } else { (vy, vx) };
+            if !(r_in > 0.0 && r_out > 0.0 && r_in.is_finite() && r_out.is_finite()) {
+                return None;
+            }
+            let gamma = (1.0 - cl.swap_fee_bps as f64 / 10_000.0).max(0.0);
+            if gamma <= 0.0 {
+                return None;
+            }
+            let (p, q, rr) = (gamma * r_out, gamma, r_in);
+            let a_old = a;
+            a = p * a_old;
+            b = q * a_old + rr * b;
+            c *= rr;
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                return None;
+            }
+            continue;
+        }
+        // Osmosis stableswap (Solidly scaled-invariant) leg. The stable curve is
+        // NOT a Möbius transform, but near the symmetric point it is locally ~1:1.
+        // We fold in the marginal-price Möbius (out'(0) = γ·(dy/dx)|₀) as a seed
+        // for the profitability screen, then flag the cycle for a numeric optimize
+        // of the EXACT composed curve via `cycle_out_exact`.
+        if let crate::pool::AnyPool::Cosmos(crate::pool::CosmosPool::OsmosisStable(ss)) = pool {
+            if ss.assets.len() != 2 {
+                return None;
+            }
+            let in_idx = if ss.assets[0].token == leg.token_in {
+                0
+            } else if ss.assets[1].token == leg.token_in {
+                1
+            } else {
+                return None;
+            };
+            let out_idx = 1 - in_idx;
+            let sf_in = ss.assets[in_idx].scaling_factor as f64;
+            let sf_out = ss.assets[out_idx].scaling_factor as f64;
+            if !(sf_in > 0.0 && sf_out > 0.0) {
+                return None;
+            }
+            let x_in = ss.assets[in_idx].reserve as f64 / sf_in;
+            let x_out = ss.assets[out_idx].reserve as f64 / sf_out;
+            if !(x_in > 0.0 && x_out > 0.0) {
+                return None;
+            }
+            let gamma = (1.0 - ss.swap_fee_bps as f64 / 10_000.0).max(0.0);
+            if gamma <= 0.0 {
+                return None;
+            }
+            // Marginal price (out per in) at the current scaled reserves, in RAW
+            // out-units per raw in-unit: m = (dy/dx)·sf_out/sf_in. For the Solidly
+            // invariant x³y + xy³ = k, dy/dx = −(3x²y + y³)/(x³ + 3xy²).
+            let num = 3.0 * x_in * x_in * x_out + x_out * x_out * x_out;
+            let den = x_in * x_in * x_in + 3.0 * x_in * x_out * x_out;
+            if !(num > 0.0 && den > 0.0) {
+                return None;
+            }
+            let marginal = (num / den) * (sf_out / sf_in);
+            // Seed Möbius matching the marginal slope at x→0: out ≈ γ·m·i with a
+            // gentle curvature (treat the scaled in-reserve as the CP denom). This
+            // keeps A/B/C meaningful for the screen; the exact value is refined.
+            let r_in_raw = ss.assets[in_idx].reserve as f64;
+            let (p, q, rr) = (gamma * marginal * r_in_raw, gamma, r_in_raw);
+            let a_old = a;
+            a = p * a_old;
+            b = q * a_old + rr * b;
+            c *= rr;
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                return None;
+            }
+            needs_numeric = true;
+            continue;
+        }
+        // Astroport xyk (constant-product) leg. Unlike Uniswap V2, the Astroport
+        // commission is taken from the OUTPUT, so the curve is
+        // `out = (1−f)·R_out·x / (R_in + x)` — still a Möbius transform with
+        // `p = (1−f)·R_out, q = 1, r = R_in` (no fee discount inside the
+        // denominator). Exact; no numeric fallback needed.
+        if let crate::pool::AnyPool::Cosmos(crate::pool::CosmosPool::AstroportXyk(xp)) = pool {
+            if xp.assets.len() != 2 {
+                return None;
+            }
+            let in_idx = if xp.assets[0].token == leg.token_in {
+                0
+            } else if xp.assets[1].token == leg.token_in {
+                1
+            } else {
+                return None;
+            };
+            let out_idx = 1 - in_idx;
+            let r_in = xp.assets[in_idx].reserve as f64;
+            let r_out = xp.assets[out_idx].reserve as f64;
+            if !(r_in > 0.0 && r_out > 0.0) {
+                return None;
+            }
+            let gamma = (1.0 - xp.fee_bps as f64 / 10_000.0).max(0.0);
+            if gamma <= 0.0 {
+                return None;
+            }
+            // Fee on the OUTPUT: out = γ·R_out·x/(R_in + x) ⇒ (p,q,r)=(γ·R_out, 1, R_in).
+            let (p, q, rr) = (gamma * r_out, 1.0, r_in);
+            let a_old = a;
+            a = p * a_old;
+            b = q * a_old + rr * b;
+            c *= rr;
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                return None;
+            }
+            continue;
+        }
+        // Astroport stable (Curve StableSwap invariant WITH amplification) leg.
+        // The Curve curve is NOT a Möbius transform; near the symmetric point it
+        // is locally ~1:1. We fold in the marginal-price Möbius (out'(0)) as a
+        // seed for the profitability screen, then flag the cycle for a numeric
+        // optimize of the EXACT composed curve via `cycle_out_exact`. Marginal
+        // price for the Curve invariant is dy/dx = (Ann·x² + 2·xy + ... )-style;
+        // we read it cheaply via a tiny finite difference on the exact quote
+        // (one base unit), which is robust across amp / decimals.
+        if let crate::pool::AnyPool::Cosmos(crate::pool::CosmosPool::AstroportStable(sp)) = pool {
+            if sp.assets.len() != 2 {
+                return None;
+            }
+            let in_idx = if sp.assets[0].token == leg.token_in {
+                0
+            } else if sp.assets[1].token == leg.token_in {
+                1
+            } else {
+                return None;
+            };
+            let out_idx = 1 - in_idx;
+            let r_in_raw = sp.assets[in_idx].reserve as f64;
+            let r_out_raw = sp.assets[out_idx].reserve as f64;
+            if !(r_in_raw > 0.0 && r_out_raw > 0.0 && sp.amp > 0.0) {
+                return None;
+            }
+            let gamma = (1.0 - sp.fee_bps as f64 / 10_000.0).max(0.0);
+            if gamma <= 0.0 {
+                return None;
+            }
+            // Marginal out-per-in (already fee-inclusive: quote_out applies the
+            // commission). Probe with ~0.01% of the in-reserve to stay numerically
+            // stable yet local; fall back to a unit probe for tiny pools.
+            let probe = (r_in_raw / 10_000.0).max(1.0);
+            let out_probe = sp.quote_out(in_idx, probe as u128) as f64;
+            let marginal = if probe > 0.0 { (out_probe / probe).max(0.0) } else { 0.0 };
+            if !(marginal.is_finite() && marginal > 0.0) {
+                return None;
+            }
+            // Seed Möbius matching the marginal slope at x→0 with a gentle CP-style
+            // curvature (treat the raw in-reserve as the denom). `marginal` already
+            // includes γ, so do NOT multiply by γ again here.
+            let (p, q, rr) = (marginal * r_in_raw, gamma, r_in_raw);
+            let a_old = a;
+            a = p * a_old;
+            b = q * a_old + rr * b;
+            c *= rr;
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                return None;
+            }
+            needs_numeric = true;
+            continue;
+        }
+        // Only constant-product / concentrated-liquidity legs are Möbius beyond this.
+        // iZiSwap (DL-AMM), Maverick (bin AMM), and Liquidity Book expose usable
+        // local reserve approximations for candidate sizing; exact eth_call quotes
+        // remain the profit gate for all three.
+        let meta = pool.metadata();
+        if !matches!(meta.dex_type, DexType::UniswapV2 | DexType::UniswapV3 | DexType::UniswapV4 | DexType::IziSwap | DexType::Maverick | DexType::LiquidityBook) {
+            return None;
+        }
+        let (r0, r1) = pool.reserves();
+        let (r_in, r_out) = if leg.token_in == crate::token_id::TokenId::evm(meta.tokens[0]) {
+            (u256_to_f64(r0), u256_to_f64(r1))
+        } else {
+            (u256_to_f64(r1), u256_to_f64(r0))
+        };
+        if !(r_in > 0.0 && r_out > 0.0 && r_in.is_finite() && r_out.is_finite()) {
+            return None;
+        }
+        let gamma = (1.0 - meta.fee_ppm as f64 / 1_000_000.0).max(0.0);
+        if gamma <= 0.0 {
+            return None;
+        }
+        // Leg Möbius (p,q,r): out = p·i/(q·i + r), p=γ·R_out, q=γ, r=R_in.
+        let (p, q, rr) = (gamma * r_out, gamma, r_in);
+        // Compose: A'=p·A, B'=q·A + r·B, C'=r·C (use the OLD A for B').
+        let a_old = a;
+        a = p * a_old;
+        b = q * a_old + rr * b;
+        c *= rr;
+        if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+            return None;
+        }
+    }
+    // Profitable at the margin requires A > C (out'(0) = A/C > 1) and C > 0.
+    if !(a > c && c > 0.0) {
+        return None;
+    }
+    // B>0 ⇒ a finite interior optimum (then clamp to the liquidation cap). B==0 ⇒
+    // profit is linear in x (all fixed-rate legs), so it's bounded only by the cap;
+    // without a cap it's unbounded → reject.
+    let x_star = if b > 0.0 {
+        let xs = ((a * c).sqrt() - c) / b;
+        if !(xs.is_finite() && xs > 0.0) {
+            return None;
+        }
+        match cap_on_x {
+            Some(cap) => xs.min(cap),
+            None => xs,
+        }
+    } else {
+        match cap_on_x {
+            Some(cap) if cap > 0.0 => cap,
+            _ => return None,
+        }
+    };
+    if !(x_star.is_finite() && x_star > 0.0) || x_star >= 1.79e308 {
+        return None;
+    }
+    // General-weight GAMM / stableswap leg present: the composite Möbius is only a
+    // first-order model, so optimize the EXACT composed cycle numerically. Seed at
+    // the Möbius x_star and refine: a coarse geometric sweep to bracket the peak,
+    // then a golden-section search on the bracket. The cap (if any) bounds the
+    // domain.
+    //
+    // The marginal-slope seed can be a poor *scale* estimate, esp. for stableswap:
+    // the Solidly curve stays near 1:1 well past where a constant-product curve
+    // would have priced in the arb, so the true optimum can sit far ABOVE the seed.
+    // We therefore use a wide initial window and, if the coarse sweep's best lands
+    // on the upper edge, expand the window outward and re-sweep until the peak is
+    // interior (or the cap / a finite-arithmetic guard stops us).
+    if needs_numeric {
+        let profit_at = |x: f64| -> f64 { cycle_out_exact(cycle, pools, x) - x };
+        let cap_upper = match cap_on_x {
+            Some(cap) if cap > 0.0 => Some(cap),
+            _ => None,
+        };
+        let lower = (x_star / 64.0).max(1.0);
+        // Coarse geometric sweep to bracket the argmax; widen the upper bound and
+        // re-sweep while the best sits on the top edge (peak not yet bracketed).
+        let n = 96usize;
+        let mut upper = match cap_upper {
+            Some(cap) => cap.min(x_star * 64.0),
+            None => x_star * 64.0,
+        };
+        let (mut bx, mut bp) = (lower, profit_at(lower));
+        let mut ratio = 1.0f64;
+        for _ in 0..8 {
+            if !(upper.is_finite() && upper > lower) {
+                return None;
+            }
+            ratio = upper / lower;
+            bx = lower;
+            bp = profit_at(lower);
+            let mut edge_k = 0usize;
+            for k in 1..=n {
+                let t = k as f64 / n as f64;
+                let x = lower * ratio.powf(t);
+                let p = profit_at(x);
+                if p > bp {
+                    bp = p;
+                    bx = x;
+                    edge_k = k;
+                }
+            }
+            // Peak interior, or we've hit the liquidation cap → stop widening.
+            let at_cap = cap_upper.is_some_and(|cap| upper >= cap);
+            if edge_k < n || at_cap {
                 break;
             }
+            let next = upper * 64.0;
+            upper = match cap_upper {
+                Some(cap) => cap.min(next),
+                None => next,
+            };
         }
-        let pool = match maybe_pool {
-            Some(p) => p,
-            None => return Err(ArlandaError::Internal("pool missing for cycle simulation".to_string())),
-        };
-
-        let q = pool.quote_swap(leg.token_in, leg.token_out, current_in)?;
-        
-        simulated_legs.push(TradeInstruction {
-            pool_id: leg.pool_id,
-            token_in: leg.token_in,
-            token_out: leg.token_out,
-            amount_in: current_in,
-            amount_out: q.amount_out,
-        });
-
-        current_in = q.amount_out;
-        if current_in.is_zero() { break; }
+        // Golden-section refine around the best grid point's neighbours.
+        let step = ratio.powf(1.0 / n as f64);
+        let mut lo = (bx / step).max(lower);
+        let mut hi = (bx * step).min(upper);
+        let phi = 0.5 * (5.0f64.sqrt() - 1.0); // 0.618...
+        let mut x1 = hi - phi * (hi - lo);
+        let mut x2 = lo + phi * (hi - lo);
+        let (mut f1, mut f2) = (profit_at(x1), profit_at(x2));
+        for _ in 0..60 {
+            if (hi - lo).abs() <= 1.0 {
+                break;
+            }
+            if f1 < f2 {
+                lo = x1;
+                x1 = x2;
+                f1 = f2;
+                x2 = lo + phi * (hi - lo);
+                f2 = profit_at(x2);
+            } else {
+                hi = x2;
+                x2 = x1;
+                f2 = f1;
+                x1 = hi - phi * (hi - lo);
+                f1 = profit_at(x1);
+            }
+        }
+        let (x_opt, p_opt) = if f1 >= f2 { (x1, f1) } else { (x2, f2) };
+        // Compare against the bracketing best in case the bracket was off.
+        let (x_opt, p_opt) = if bp > p_opt { (bx, bp) } else { (x_opt, p_opt) };
+        if !(x_opt.is_finite() && x_opt > 0.0 && p_opt.is_finite() && p_opt > 0.0) {
+            return None;
+        }
+        let x_wei = U256::from(x_opt.max(1.0) as u128);
+        return Some((x_wei, p_opt));
     }
-    Ok((current_in, simulated_legs))
+    let out_star = a * x_star / (b * x_star + c);
+    let profit = out_star - x_star;
+    if !(profit.is_finite() && profit > 0.0) {
+        return None;
+    }
+    let x_wei = U256::from(x_star.max(1.0) as u128);
+    Some((x_wei, profit))
+}
+
+/// Exact output of a cycle at input `x` (profit-token base units), composing each
+/// leg's true swap curve. Currently only the Osmosis GAMM weighted-product curve
+/// needs the exact (non-Möbius) form; other leg types fall back to their CP/V3
+/// Möbius local model, which is what the analytic seed already uses. Used by the
+/// general-weight GAMM numeric fallback in [`analytic_optimal_input`].
+fn cycle_out_exact(cycle: &[TradeInstruction], pools: &[AnyPool], x: f64) -> f64 {
+    let mut amt = x;
+    if !(amt.is_finite() && amt >= 0.0) {
+        return 0.0;
+    }
+    for leg in cycle {
+        let Some(pool) = pools.iter().find(|p| p.metadata().id == leg.pool_id) else {
+            return 0.0;
+        };
+        match pool {
+            AnyPool::Cosmos(crate::pool::CosmosPool::OsmosisCl(cl)) => {
+                let in_idx = if cl.token0 == leg.token_in { 0 } else { 1 };
+                amt = cl.quote_out(in_idx, amt.max(0.0) as u128) as f64;
+            }
+            AnyPool::Cosmos(crate::pool::CosmosPool::OsmosisGamm(g)) => {
+                if g.assets.len() != 2 {
+                    return 0.0;
+                }
+                let in_idx = if g.assets[0].token == leg.token_in { 0 } else { 1 };
+                amt = g.quote_out(in_idx, amt.max(0.0) as u128) as f64;
+            }
+            AnyPool::Cosmos(crate::pool::CosmosPool::OsmosisStable(ss)) => {
+                if ss.assets.len() != 2 {
+                    return 0.0;
+                }
+                let in_idx = if ss.assets[0].token == leg.token_in { 0 } else { 1 };
+                amt = ss.quote_out(in_idx, amt.max(0.0) as u128) as f64;
+            }
+            AnyPool::Cosmos(crate::pool::CosmosPool::AstroportXyk(xp)) => {
+                if xp.assets.len() != 2 {
+                    return 0.0;
+                }
+                let in_idx = if xp.assets[0].token == leg.token_in { 0 } else { 1 };
+                amt = xp.quote_out(in_idx, amt.max(0.0) as u128) as f64;
+            }
+            AnyPool::Cosmos(crate::pool::CosmosPool::AstroportStable(sp)) => {
+                if sp.assets.len() != 2 {
+                    return 0.0;
+                }
+                let in_idx = if sp.assets[0].token == leg.token_in { 0 } else { 1 };
+                amt = sp.quote_out(in_idx, amt.max(0.0) as u128) as f64;
+            }
+            _ => {
+                // CP / V3 / Maverick / iZiSwap / Liquidity Book local Möbius model.
+                let meta = pool.metadata();
+                let (r0, r1) = pool.reserves();
+                let (r_in, r_out) = if leg.token_in == crate::token_id::TokenId::evm(meta.tokens[0]) {
+                    (u256_to_f64(r0), u256_to_f64(r1))
+                } else {
+                    (u256_to_f64(r1), u256_to_f64(r0))
+                };
+                let gamma = (1.0 - meta.fee_ppm as f64 / 1_000_000.0).max(0.0);
+                if r_in <= 0.0 {
+                    return 0.0;
+                }
+                amt = gamma * r_out * amt / (r_in + gamma * amt);
+            }
+        }
+        if !amt.is_finite() {
+            return 0.0;
+        }
+    }
+    amt
+}
+
+/// Rough L2 execution-gas estimate for executing `legs` as one atomic cycle via
+/// the arbitrage router. Per-leg constants by DEX type + a fixed router/settle
+/// overhead. This is a DETECTION screen, not the exact figure — only the router's
+/// `eth_estimateGas` (or a real tx) gives that, and on OP-stack L2s the L1 data
+/// fee (calldata posting) is an ADDITIONAL cost not included here. So a cycle that
+/// clears this estimate is a *candidate* net-positive, to be confirmed before
+/// trading. Tunable via `GAS_*` envs.
+pub fn estimate_cycle_gas(
+    legs: &[TradeInstruction],
+    pool_info: &HashMap<Address, (DexType, u32)>,
+) -> u64 {
+    let env_u64 = |k: &str, d: u64| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
+    let base = env_u64("GAS_BASE", 60_000); // router entry + flash take/settle + sweep
+    let g_v2 = env_u64("GAS_V2", 90_000);
+    let g_v3 = env_u64("GAS_V3", 120_000);
+    let g_v4 = env_u64("GAS_V4", 140_000);
+    let g_other = env_u64("GAS_OTHER", 150_000); // Curve/Balancer/Sky etc. — heavier
+    let mut gas = base;
+    for leg in legs {
+        let dex = pool_info.get(&leg.pool_id).map(|&(d, _)| d).unwrap_or(DexType::UniswapV2);
+        gas += match dex {
+            DexType::UniswapV2 => g_v2,
+            DexType::UniswapV3 => g_v3,
+            DexType::UniswapV4 => g_v4,
+            _ => g_other,
+        };
+    }
+    gas
+}
+
+/// Multicall3-batched, analytic-seeded size optimization for MANY cycles at once.
+///
+/// For each cycle it probes a geometric size ladder seeded at the closed-form
+/// optimum [`analytic_optimal_input`] (real optimum is at/below it for thin pools),
+/// and simulates every (cycle, size) chain by HOP LAYER: at each round, every live
+/// run's next-leg quote is batched into ONE `Multicall3.aggregate3` (independent of
+/// which cycle/hop it belongs to), so the whole validation collapses to ~max_hops
+/// round-trips instead of (cycles × sizes × hops) serial `eth_call`s. Cycles with a
+/// leg that isn't batch-quotable (non-V3/V4) fall back to the sequential
+/// [`optimize_cycle_size_onchain`].
+///
+/// Returns, per input cycle, the best feasible `(best_in, best_out, sized_legs)`
+/// (gross out>in), or `None`. Net-of-gas filtering stays with the caller.
+pub async fn optimize_cycles_batched<P: Provider>(
+    cycles: &[Vec<TradeInstruction>],
+    pools: &[AnyPool],
+    provider: &P,
+) -> Vec<Option<(U256, U256, Vec<TradeInstruction>)>> {
+    let pool_idx: HashMap<Address, &AnyPool> =
+        pools.iter().map(|p| (p.metadata().id, p)).collect();
+
+    // Size ladder shape (geometric around the analytic seed). Probe mostly DOWN
+    // from x* (the within-tick upper bound; thin pools peak below it) plus a step
+    // up in case x* under-shoots a deep pool.
+    let lo: i32 = std::env::var("SIZE_ONCHAIN_MIN_SHIFT").ok().and_then(|s| s.parse().ok()).unwrap_or(-14);
+    let hi: i32 = std::env::var("SIZE_ONCHAIN_MAX_SHIFT").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+    let step: i32 = std::env::var("SIZE_ONCHAIN_STEP").ok().and_then(|s| s.parse().ok()).filter(|&s| s >= 1).unwrap_or(2);
+    // Each sub-call is a full V3/V4 Quoter swap simulation — heavy server-side, so
+    // keep `aggregate3` batches SMALL (a 250-call batch overruns the node's
+    // eth_call gas and hangs). And cap how many batches are in flight at once
+    // (an unbounded fan-out 429-storms the RPC). Tunable.
+    let chunk: usize = std::env::var("MULTICALL3_CHUNK").ok().and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(25);
+    let wave: usize = std::env::var("MULTICALL3_WAVE").ok().and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(8);
+    // Hard per-batch timeout: the shared provider's retry layer would otherwise
+    // retry a failed/over-gas aggregate3 ~10× with backoff (~minutes). A timed-out
+    // batch just drops its runs — bounds the whole pass. Tunable.
+    let batch_timeout = std::time::Duration::from_millis(
+        std::env::var("MULTICALL3_TIMEOUT_MS").ok().and_then(|s| s.parse().ok()).unwrap_or(4000),
+    );
+
+    // A "run" = one (cycle, size) chain in flight at a given leg.
+    struct Run { cyc: usize, size_amt: U256, leg: usize, amt: U256 }
+    let mut runs: Vec<Run> = Vec::new();
+    let mut fallback: Vec<usize> = Vec::new(); // cycle idxs needing sequential path
+
+    for (ci, cycle) in cycles.iter().enumerate() {
+        if cycle.is_empty() { continue; }
+        // Batch-quotable only if every leg's pool supports quote_call.
+        let batchable = cycle.iter().all(|l| {
+            pool_idx.get(&l.pool_id)
+                .and_then(|p| {
+                    // EVM-only consumer: a non-EVM leg is not batch-quotable here.
+                    let ti = l.token_in.as_evm().ok()?;
+                    let to = l.token_out.as_evm().ok()?;
+                    Some(p.quote_call(ti, to, U256::from(1u64)).is_some())
+                })
+                .unwrap_or(false)
+        });
+        if !batchable {
+            fallback.push(ci);
+            continue;
+        }
+        let seed = analytic_optimal_input(cycle, pools)
+            .map(|(x, _)| x)
+            .unwrap_or(cycle[0].amount_in);
+        if seed.is_zero() { fallback.push(ci); continue; }
+        let mut k = lo;
+        while k <= hi {
+            let amt = if k < 0 { seed >> ((-k) as usize) } else { seed << (k as usize) };
+            k += step;
+            if !amt.is_zero() {
+                runs.push(Run { cyc: ci, size_amt: amt, leg: 0, amt });
+            }
+        }
+    }
+
+    // (cyc, size_amt) -> final output, accumulated as runs finish.
+    let mut finals: HashMap<(usize, U256), U256> = HashMap::new();
+
+    // Hop layers: each round batches all live runs' next-leg quotes.
+    while !runs.is_empty() {
+        // Build calls; remember (run index, pool) to decode + advance.
+        let mut calls: Vec<IMulticall3::Call3> = Vec::with_capacity(runs.len());
+        let mut owners: Vec<usize> = Vec::with_capacity(runs.len());
+        for (ri, run) in runs.iter().enumerate() {
+            let leg = &cycles[run.cyc][run.leg];
+            let Some(pool) = pool_idx.get(&leg.pool_id) else { continue };
+            // EVM-only consumer: recover raw token addresses, skip a non-EVM leg.
+            let (Ok(ti), Ok(to)) = (leg.token_in.as_evm(), leg.token_out.as_evm()) else { continue };
+            let Some((target, data)) = pool.quote_call(ti, to, run.amt) else { continue };
+            calls.push(IMulticall3::Call3 { target, allowFailure: true, callData: data.into() });
+            owners.push(ri);
+        }
+        if calls.is_empty() { break; }
+
+        // aggregate3 in bounded chunks, concurrently. Track each chunk's length so
+        // a wholesale-failed chunk pads with Nones and keeps `flat` aligned to
+        // `owners`.
+        let chunk_vecs: Vec<Vec<IMulticall3::Call3>> = calls.chunks(chunk).map(|c| c.to_vec()).collect();
+        let chunk_lens: Vec<usize> = chunk_vecs.iter().map(|c| c.len()).collect();
+        // Run chunks in bounded waves so no more than `wave` heavy aggregate3
+        // eth_calls are in flight at once.
+        let mut results_per_chunk = Vec::with_capacity(chunk_vecs.len());
+        let mut iter = chunk_vecs.into_iter().peekable();
+        while iter.peek().is_some() {
+            let batch: Vec<_> = iter.by_ref().take(wave).collect();
+            let part = futures::future::join_all(batch.into_iter().map(|c| {
+                let mc = IMulticall3::new(MULTICALL3, provider);
+                async move {
+                    match tokio::time::timeout(batch_timeout, mc.aggregate3(c).call()).await {
+                        Ok(Ok(v)) => Some(v),
+                        _ => None, // timeout or rpc error → drop this batch's runs
+                    }
+                }
+            })).await;
+            results_per_chunk.extend(part);
+        }
+        let mut flat: Vec<Option<(bool, Vec<u8>)>> = Vec::with_capacity(owners.len());
+        for (ci, r) in results_per_chunk.into_iter().enumerate() {
+            let expected = chunk_lens[ci];
+            match r {
+                Some(v) => {
+                    let got = v.len();
+                    for item in v { flat.push(Some((item.success, item.returnData.to_vec()))); }
+                    for _ in got..expected { flat.push(None); } // short response → pad
+                }
+                None => for _ in 0..expected { flat.push(None); }, // chunk failed
+            }
+        }
+
+        let mut next: Vec<Run> = Vec::new();
+        for (k, &ri) in owners.iter().enumerate() {
+            let run = &runs[ri];
+            let leg = &cycles[run.cyc][run.leg];
+            let pool = match pool_idx.get(&leg.pool_id) { Some(p) => p, None => continue };
+            let out = flat.get(k).and_then(|o| o.as_ref())
+                .filter(|(ok, _)| *ok)
+                .and_then(|(_, bytes)| pool.decode_quote(bytes));
+            match out {
+                Some(amt) if !amt.is_zero() => {
+                    if run.leg + 1 >= cycles[run.cyc].len() {
+                        finals.insert((run.cyc, run.size_amt), amt); // chain complete
+                    } else {
+                        next.push(Run { cyc: run.cyc, size_amt: run.size_amt, leg: run.leg + 1, amt });
+                    }
+                }
+                _ => { /* revert / 0 / decode fail → run dies */ }
+            }
+        }
+        runs = next;
+    }
+
+    // Pick the best size per cycle (max gross out>in) and rebuild sized legs.
+    let mut out: Vec<Option<(U256, U256, Vec<TradeInstruction>)>> = vec![None; cycles.len()];
+    for ((cyc, size_in), final_out) in finals {
+        if final_out <= size_in { continue; }
+        let profit = final_out - size_in;
+        let better = match &out[cyc] {
+            Some((bi, bo, _)) => profit > bo.saturating_sub(*bi),
+            None => true,
+        };
+        if better {
+            // Re-derive per-leg amounts at this winning size (one cheap sequential
+            // pass) so the returned legs carry exact amounts for the executor.
+            if let Ok((real_out, legs)) = simulate_cycle_amount_onchain(size_in, &cycles[cyc], pools, provider).await
+                && real_out > size_in {
+                    out[cyc] = Some((size_in, real_out, legs));
+                }
+        }
+    }
+
+    // Sequential fallback for non-batchable cycles.
+    for ci in fallback {
+        let seed = cycles[ci][0].amount_in;
+        out[ci] = optimize_cycle_size_onchain(seed, &cycles[ci], pools, provider).await;
+    }
+
+    out
 }
 
 /// Simulate a cycle by propagating `initial_amount_in` through each leg using
-/// on-chain `eth_call` via `AnyPool::eth_call_quote`. Debug-build only.
+/// on-chain `eth_call` via `AnyPool::eth_call_quote`.
 pub async fn simulate_cycle_amount_onchain<P: Provider>(
     initial_amount_in: U256,
     cycle: &[TradeInstruction],
@@ -319,8 +765,11 @@ pub async fn simulate_cycle_amount_onchain<P: Provider>(
             None => return Err(ArlandaError::Internal("pool missing for onchain cycle simulation".to_string())),
         };
 
+        // EVM-only consumer: recover raw token addresses, fail closed on Cosmos.
+        let leg_token_in = leg.token_in.as_evm()?;
+        let leg_token_out = leg.token_out.as_evm()?;
         let q = pool
-            .eth_call_quote(provider, leg.token_in, leg.token_out, current_in)
+            .eth_call_quote(provider, leg_token_in, leg_token_out, current_in)
             .await
             .map_err(|e| {
                 ArlandaError::RpcError(format!(
@@ -347,770 +796,609 @@ pub async fn simulate_cycle_amount_onchain<P: Provider>(
     Ok((current_in, simulated_legs))
 }
 
-/// Attempt to reconstruct a single instruction as a non-negative combination of cycles.
-/// Greedy algorithm: probe each cycle efficiency and allocate input from the instruction
-/// starting with most efficient cycles until target amount_out is met or input exhausted.
-pub fn reconstruct_instruction_from_cycles(
-    instruction: &TradeInstruction,
-    cycles: &[Vec<TradeInstruction>],
+/// Find the input size that maximizes on-chain cycle profit, evaluated against
+/// the real Quoter/eth_call via `simulate_cycle_amount_onchain`.
+///
+/// The in-memory solver sizes cycles using a single-range closed form that
+/// assumes unbounded liquidity, so on thin pools it badly over-sizes (the leg
+/// then reverts `NotEnoughLiquidity` and the cycle looks unprofitable). Profit
+/// vs input is unimodal with a revert cliff at the liquidity bound, so we ladder
+/// geometrically around the solver's seed and keep the best *feasible* point.
+///
+/// Returns `(best_in, best_out, legs)` for the most profitable feasible size, or
+/// `None` if no sampled size returns more than it spends.
+pub async fn optimize_cycle_size_onchain<P: Provider>(
+    seed_amount: U256,
+    cycle: &[TradeInstruction],
     pools: &[AnyPool],
-) -> Result<Vec<Vec<TradeInstruction>>, ArlandaError> {
-    // compute efficiency (multiplier) per cycle by probing with a small amount
-    let probe = if instruction.amount_in > U256::from(100u64) {
-        instruction.amount_in / U256::from(100u64)
-    } else {
-        U256::from(1u64)
-    };
-
-    let mut cycle_infos: Vec<(usize, f64, U256)> = Vec::new(); // (idx, multiplier, probe)
-    for (i, cycle) in cycles.iter().enumerate() {
-        match simulate_cycle_amount(probe, cycle, pools) {
-            Ok((out, _)) if out > U256::ZERO => {
-                let m = crate::pool::u256_to_f64(out) / crate::pool::u256_to_f64(probe);
-                cycle_infos.push((i, m, probe));
-            }
-            _ => {}
-        }
+    provider: &P,
+) -> Option<(U256, U256, Vec<TradeInstruction>)> {
+    if seed_amount.is_zero() {
+        return None;
     }
-
-    cycle_infos.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
-
-    let mut remaining_in = instruction.amount_in;
-    let mut remaining_out_target = instruction.amount_out;
-    let mut result_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
-
-    for (idx, m, _) in cycle_infos {
-        if remaining_in.is_zero() || remaining_out_target.is_zero() { break; }
-        let needed_in_f = crate::pool::u256_to_f64(remaining_out_target) / m;
-        let mut needed_in = U256::from(needed_in_f.max(1.0) as u128);
-        if needed_in > remaining_in { needed_in = remaining_in; }
-
-        let (out, legs) = simulate_cycle_amount(needed_in, &cycles[idx], pools)?;
-        if out.is_zero() || legs.is_empty() { continue; }
-
-        result_cycles.push(legs);
-
-        remaining_in = remaining_in.saturating_sub(needed_in);
-        if remaining_out_target > out {
-            remaining_out_target = remaining_out_target.saturating_sub(out);
-        } else {
-            remaining_out_target = U256::ZERO;
-        }
-    }
-
-    Ok(result_cycles)
-}
-
-/// Project vector `v` onto the simplex { x >= 0, sum(x) <= s } using
-/// the algorithm that projects onto the simplex with equality then scales if needed.
-/// In-place version using a scratch buffer `u` to avoid allocation.
-fn project_onto_nonneg_simplex_inplace(v: &mut [f64], s: f64, u: &mut [f64]) {
-    // First set negatives to zero
-    for x in v.iter_mut() { if *x < 0.0 { *x = 0.0; } }
-    let sum: f64 = v.iter().sum();
-    if sum <= s { return; }
-
-    // Project onto sum == s simplex (standard algorithm)
-    u.copy_from_slice(v);
-    u.sort_unstable_by(|a, b| b.partial_cmp(a).unwrap());
-    
-    let mut cssv = 0.0;
-    let mut rho = 0usize;
-    for (i, val) in u.iter().enumerate() {
-        cssv += *val;
-        let t = (cssv - s) / (i as f64 + 1.0);
-        if *val > t {
-            rho = i;
-        } else {
-            break;
-        }
-    }
-    // compute theta
-    cssv = 0.0;
-    for i in 0..=rho { cssv += u[i]; }
-    let theta = (cssv - s) / (rho as f64 + 1.0);
-    for x in v.iter_mut() { *x = (*x - theta).max(0.0); }
-}
-
-/// Recursive DFS helper to find a simple cycle starting at `current` and ending at `profit_token`.
-fn find_cycle_dfs(
-    current: Address,
-    profit_token: Address,
-    residual_flow: &HashMap<(Address, Address, Address), f64>,
-    token_decimals: &HashMap<Address, u8>,
-    visited: &mut HashSet<Address>,
-    path: &mut Vec<(Address, Address, Address)>,
-) -> bool {
-    let get_dust_threshold = |token: Address| -> f64 {
-        if let Some(&dec) = token_decimals.get(&token) {
-            10.0f64.powi(dec as i32 - 6).max(1.0)
-        } else {
-            1000.0 // fallback
-        }
-    };
-
-    // Find outgoing active edges
-    let mut outgoing: Vec<(&(Address, Address, Address), &f64)> = residual_flow
-        .iter()
-        .filter(|&(&(_pid, tin, _tout), &f)| tin == current && f > get_dust_threshold(tin))
-        .collect();
-
-    // Sort by flow descending, then by pool_id and token_out to ensure determinism
-    outgoing.sort_by(|a, b| {
-        b.1.partial_cmp(a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.0.cmp(&b.0.0))
-            .then_with(|| a.0.2.cmp(&b.0.2))
-    });
-
-    for (&edge, _) in outgoing {
-        let (_pid, _tin, tout) = edge;
-        if tout == profit_token {
-            // We successfully closed the cycle!
-            path.push(edge);
-            return true;
-        }
-
-        if visited.contains(&tout) {
-            // Avoid internal loops that do not contain profit_token.
+    // GEOMETRIC size ladder around the seed: profit(x) is unimodal with a revert
+    // cliff at the liquidity bound, so probe seed×2^k over a WIDE range to bracket
+    // the true optimum — the old seed/256..seed×2 window capped at 2× and badly
+    // undersized when the real optimum is much larger than the (heuristic) seed.
+    // Over-sized probes self-prune (loss or NotEnoughLiquidity). Tunable:
+    //   SIZE_ONCHAIN_MIN_SHIFT (default -8 ≈ seed/256)
+    //   SIZE_ONCHAIN_MAX_SHIFT (default 14 ≈ seed×16384)
+    //   SIZE_ONCHAIN_STEP      (default 1; 2 = coarser 4× spacing, fewer RPC)
+    let lo: i32 = std::env::var("SIZE_ONCHAIN_MIN_SHIFT").ok()
+        .and_then(|s| s.parse().ok()).unwrap_or(-8);
+    let hi: i32 = std::env::var("SIZE_ONCHAIN_MAX_SHIFT").ok()
+        .and_then(|s| s.parse().ok()).unwrap_or(14);
+    let step: i32 = std::env::var("SIZE_ONCHAIN_STEP").ok()
+        .and_then(|s| s.parse().ok()).filter(|&s| s >= 1).unwrap_or(1);
+    let debug = std::env::var("DEBUG_CYCLES").is_ok();
+    let mut best: Option<(U256, U256, Vec<TradeInstruction>)> = None;
+    let mut best_profit = U256::ZERO;
+    let mut k = lo;
+    while k <= hi {
+        let amt = if k < 0 { seed_amount >> ((-k) as usize) } else { seed_amount << (k as usize) };
+        k += step;
+        if amt.is_zero() {
             continue;
         }
-
-        visited.insert(tout);
-        path.push(edge);
-        if find_cycle_dfs(tout, profit_token, residual_flow, token_decimals, visited, path) {
-            return true;
-        }
-        // Backtrack
-        path.pop();
-        visited.remove(&tout);
-    }
-
-    false
-}
-
-/// Decompose a set of trade instructions into atomic cycles using the peeling method.
-pub fn decompose_flow(
-    instructions: &[TradeInstruction],
-    profit_token: Address,
-) -> Vec<Vec<TradeInstruction>> {
-    decompose_flow_inner(instructions, None, profit_token)
-}
-
-/// Like `decompose_flow` but uses the full pool graph to bridge disconnected paths.
-pub fn decompose_flow_with_pools(
-    instructions: &[TradeInstruction],
-    pools: &[AnyPool],
-    profit_token: Address,
-) -> Vec<Vec<TradeInstruction>> {
-    decompose_flow_inner(instructions, Some(pools), profit_token)
-}
-
-fn decompose_flow_inner(
-    instructions: &[TradeInstruction],
-    pools: Option<&[AnyPool]>,
-    profit_token: Address,
-) -> Vec<Vec<TradeInstruction>> {
-    // 1. Build token decimals map from pools
-    let mut token_decimals = HashMap::new();
-    if let Some(p_list) = pools {
-        for p in p_list {
-            let meta = p.metadata();
-            token_decimals.insert(meta.tokens[0], meta.token0_decimals);
-            token_decimals.insert(meta.tokens[1], meta.token1_decimals);
-        }
-    }
-
-    let get_dust_threshold = |token: Address| -> f64 {
-        if let Some(&dec) = token_decimals.get(&token) {
-            10.0f64.powi(dec as i32 - 6).max(1.0)
-        } else {
-            1000.0 // fallback
-        }
-    };
-
-    // 2. Aggregate total amount_in and amount_out by key (pool_id, token_in, token_out)
-    // to correctly compute the swap rate.
-    let mut total_in: HashMap<(Address, Address, Address), f64> = HashMap::new();
-    let mut total_out: HashMap<(Address, Address, Address), f64> = HashMap::new();
-    for i in instructions {
-        let key = (i.pool_id, i.token_in, i.token_out);
-        *total_in.entry(key).or_default() += crate::pool::u256_to_f64(i.amount_in);
-        *total_out.entry(key).or_default() += crate::pool::u256_to_f64(i.amount_out);
-    }
-
-    let mut residual_flow = total_in.clone();
-
-    let mut decomposed_cycles = Vec::new();
-    let start_time = std::time::Instant::now();
-    let mut cycles_extracted = 0usize;
-
-    tracing::debug!("decompose_flow_inner: starting with {} instructions, pools={}", instructions.len(), pools.is_some());
-
-    // Safety cap to prevent timeout/infinite loops
-    let max_outer_iterations = 5000;
-
-    for outer_iter in 0..max_outer_iterations {
-        let mut path = Vec::new();
-        let mut visited = HashSet::new();
-        visited.insert(profit_token);
-
-        if !find_cycle_dfs(
-            profit_token,
-            profit_token,
-            &residual_flow,
-            &token_decimals,
-            &mut visited,
-            &mut path,
-        ) {
-            // No more cycles starting/ending at profit_token can be traced.
-            break;
-        }
-
-        // We found a cycle path!
-        // Compute path scaling factors (X_j) starting with X_0 = 1.0.
-        let mut x_factors = Vec::with_capacity(path.len());
-        let mut current_x = 1.0f64;
-        x_factors.push(current_x);
-        
-        for i in 0..path.len() - 1 {
-            let edge = path[i];
-            let rate = if pools.is_some() {
-                total_out.get(&edge).copied().unwrap_or(0.0)
-                    / total_in.get(&edge).copied().unwrap_or(1.0).max(1e-18)
-            } else {
-                1.0
-            };
-            current_x *= rate;
-            x_factors.push(current_x);
-        }
-
-        // Calculate starting bottleneck capacity in profit_token units.
-        let mut bottleneck_profit_token = f64::INFINITY;
-        for (i, &edge) in path.iter().enumerate() {
-            if let Some(&flow) = residual_flow.get(&edge) {
-                let limit = flow / x_factors[i].max(1e-18);
-                bottleneck_profit_token = bottleneck_profit_token.min(limit);
-            }
-        }
-
-        let profit_token_dust = get_dust_threshold(profit_token);
-        if bottleneck_profit_token <= profit_token_dust || !bottleneck_profit_token.is_finite() {
-            // Safety fallback: prune the path edges to 0 to prevent infinite loops.
-            for edge in &path {
-                residual_flow.insert(*edge, 0.0);
-            }
-            continue;
-        }
-
-        // Construct cycle instructions with proportional amounts.
-        let mut cycle_instructions = Vec::with_capacity(path.len());
-        for (i, &edge) in path.iter().enumerate() {
-            let (pid, tin, tout) = edge;
-            let leg_in = bottleneck_profit_token * x_factors[i];
-            let rate = if pools.is_some() {
-                total_out.get(&edge).copied().unwrap_or(0.0)
-                    / total_in.get(&edge).copied().unwrap_or(1.0).max(1e-18)
-            } else {
-                1.0
-            };
-            let leg_out = leg_in * rate;
-            cycle_instructions.push(TradeInstruction {
-                pool_id: pid,
-                token_in: tin,
-                token_out: tout,
-                amount_in: U256::from(leg_in as u128),
-                amount_out: U256::from(leg_out as u128),
-            });
-        }
-
-        // Subtract bottleneck capacity from all edges in the path proportionally
-        for (i, &edge) in path.iter().enumerate() {
-            if let Some(flow) = residual_flow.get_mut(&edge) {
-                let subtracted = bottleneck_profit_token * x_factors[i];
-                *flow -= subtracted;
-                if *flow < 0.0 {
-                    *flow = 0.0;
+        match simulate_cycle_amount_onchain(amt, cycle, pools, provider).await {
+            Ok((out, legs)) => {
+                if debug {
+                    let path: Vec<String> = cycle.iter().map(|l| format!("{:?}", l.pool_id)[..10].to_string()).collect();
+                    tracing::info!("sim amt={} path={:?} -> out={} {}", amt, path, out, if out > amt { "PROFIT" } else { "loss" });
+                }
+                if out > amt {
+                    let profit = out - amt;
+                    if best.is_none() || profit > best_profit {
+                        best_profit = profit;
+                        best = Some((amt, out, legs));
+                    }
                 }
             }
-        }
-
-        // Simulate if pools are provided
-        if let Some(p) = pools {
-            let initial_in_u256 = U256::from(bottleneck_profit_token as u128);
-            match simulate_cycle_amount(initial_in_u256, &cycle_instructions, p) {
-                Ok((sim_out, simulated_legs)) => {
-                    let profitable = sim_out > initial_in_u256;
-                    tracing::debug!(
-                        "[decompose] outer={} EXTRACT cycle edges={} bottleneck_profit_token={:.1} sim_out={} profitable={}",
-                        outer_iter,
-                        path.len(),
-                        bottleneck_profit_token,
-                        sim_out,
-                        profitable
-                    );
-                    decomposed_cycles.push(simulated_legs);
-                    cycles_extracted += 1;
-                }
-                Err(e) => {
-                    tracing::debug!(
-                        "[decompose] outer={} SIM_FAILED cycle_edges={} bottleneck_profit_token={:.1} error={}",
-                        outer_iter,
-                        path.len(),
-                        bottleneck_profit_token,
-                        e
-                    );
-                }
-            }
-        } else {
-            // Fallback (no pools or simulation not requested): keep the bottleneck-based cycle instructions
-            tracing::debug!(
-                "[decompose] outer={} extract_cycle edges={} bottleneck_profit_token={:.1} (no_pools/fallback)",
-                outer_iter,
-                path.len(),
-                bottleneck_profit_token
-            );
-            decomposed_cycles.push(cycle_instructions);
-            cycles_extracted += 1;
-        }
-    }
-
-    tracing::info!(
-        "decompose_flow_inner: extracted {} cycles in {:?}, instructions={}",
-        cycles_extracted,
-        start_time.elapsed(),
-        instructions.len()
-    );
-
-    decomposed_cycles
-}
-
-/// Decompose a set of trade instructions into atomic cycles using the peeling method,
-/// but also considering the full pool graph to bridge disconnected instructions into complete cycles.
-
-
-/// Reconstruct instruction using NNLS (projected gradient on non-neg orthant
-/// with sum constraint <= amount_in). Returns expanded TradeInstruction legs.
-pub fn reconstruct_instruction_nnls(
-    instruction: &TradeInstruction,
-    cycles: &[Vec<TradeInstruction>],
-    pools: &[AnyPool],
-    max_iters: usize,
-) -> Result<Vec<Vec<TradeInstruction>>, ArlandaError> {
-    if cycles.is_empty() {
-        tracing::debug!("reconstruct_instruction_nnls: cycles is empty");
-        return Ok(vec![]);
-    }
-
-    // build multiplier vector c_j = out_per_unit_input for cycle j
-    let mut c: Vec<f64> = Vec::with_capacity(cycles.len());
-    let mut rotated_cycles: Vec<Vec<TradeInstruction>> = Vec::with_capacity(cycles.len());
-    let mut valid_cycles = 0;
-
-    for cycle in cycles {
-        // Find if this cycle contains instruction.token_in and rotate it to start there
-        let mut rotated = cycle.clone();
-        let maybe_idx = cycle.iter().position(|leg| leg.token_in == instruction.token_in);
-
-        if let Some(idx) = maybe_idx {
-            rotated.rotate_left(idx);
-        }
-        // If not found, we still keep it and probe it (it might still be useful via NNLS if it's a closed cycle)
-
-        // Choose a probe that is large enough to avoid being eaten by fees/dust,
-        // but small enough to avoid extreme slippage in low-liquidity pools.
-        // We use min(1% of amount_in, 10^15) as a heuristic.
-        let probe_units = if instruction.amount_in > U256::from(100u64) {
-            let p = instruction.amount_in / U256::from(100u64);
-            let limit = U256::from(1_000_000_000_000_000u128); // 10^15
-            if p > limit { limit } else if p.is_zero() { U256::from(1u64) } else { p }
-        } else {
-            U256::from(1u64)
-        };
-
-        match simulate_cycle_amount(probe_units, &rotated, pools) {
-            Ok((out, _)) if out > U256::ZERO => {
-                let mult = crate::pool::u256_to_f64(out) / crate::pool::u256_to_f64(probe_units);
-                c.push(mult);
-                valid_cycles += 1;
-            }
-            Ok(_) => { c.push(0.0); }
             Err(e) => {
-                tracing::debug!("Cycle simulation failed during probe: {}", e);
-                c.push(0.0);
-            }
-        }
-        rotated_cycles.push(rotated);
-    }
-
-    tracing::debug!("NNLS: valid_cycles={}/{}", valid_cycles, cycles.len());
-
-    let b = crate::pool::u256_to_f64(instruction.amount_out);
-    let s = crate::pool::u256_to_f64(instruction.amount_in);
-
-    // initialize x = zeros
-    let mut x = vec![0.0f64; c.len()];
-    let mut u_scratch = vec![0.0f64; c.len()]; // zero-allocation inside loop
-
-    // precompute Lipschitz constant L = ||c||^2
-    let l_sq: f64 = c.iter().map(|&cj| cj * cj).sum();
-    // optimal step size is 1.0 / L
-    let step = if l_sq > 1e-12 { 1.0 / l_sq } else { 0.0 };
-
-    if step > 0.0 {
-        for _iter in 0..max_iters {
-            // compute residual r = (C x - b)
-            let cx: f64 = c.iter().zip(x.iter()).map(|(&cj, &xj)| cj * xj).sum();
-            let r = cx - b;
-
-            // Early stopping check
-            if r.abs() < 1e-6 {
-                break;
-            }
-
-            // gradient step (grad_j = c_j * r)
-            for j in 0..x.len() { 
-                x[j] -= step * c[j] * r; 
-            }
-
-            // project onto nonneg simplex with sum <= s (inplace, no allocations)
-            project_onto_nonneg_simplex_inplace(&mut x, s, &mut u_scratch);
-        }
-    }
-
-    // convert x to U256 inputs and build legs by running a true simulation trace
-    let mut result_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
-    for (j, &xj) in x.iter().enumerate() {
-        if xj <= 1e-6 { continue; } // ignore tiny allocations
-
-        let input_u = if xj.is_finite() && xj > 0.0 {
-            if xj >= (u128::MAX as f64) {
-                U256::from(u128::MAX)
-            } else if xj >= 1.0 {
-                U256::from(xj as u128)
-            } else {
-                U256::from(1u64)
-            }
-        } else {
-            continue;
-        };
-
-        // simulate to get exact chained amounts
-        match simulate_cycle_amount(input_u, &rotated_cycles[j], pools) {
-            Ok((out, legs)) if out > U256::ZERO => {
-                result_cycles.push(legs);
-            }
-            _ => {
-                tracing::debug!("NNLS: skipping cycle {} due to zero output in simulation", j);
+                if debug {
+                    tracing::warn!("sim amt={} ERR {}", amt, e);
+                }
             }
         }
     }
-
-    Ok(result_cycles)
+    best
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pools::UniswapV2Pool;
+    use crate::engine::Chain;
+    use alloy::primitives::Address;
 
-    fn addr(n: u8) -> Address {
-        let mut bytes = [0u8; 20];
-        bytes[19] = n;
-        Address::from(bytes)
+    fn v2(id: u8, t0: u8, t1: u8, r0: u128, r1: u128) -> AnyPool {
+        AnyPool::UniswapV2(UniswapV2Pool::new(
+            Chain::Ethereum,
+            Address::repeat_byte(id),
+            Address::repeat_byte(t0),
+            Address::repeat_byte(t1),
+            18, 18,
+            U256::from(r0), U256::from(r1),
+        ))
     }
 
-    #[test]
-    fn test_find_cycles() {
-        let instr = vec![
-            TradeInstruction {
-                pool_id: addr(101),
-                token_in: addr(1),
-                token_out: addr(2),
-                amount_in: U256::from(100),
-                amount_out: U256::from(90),
-            },
-            TradeInstruction {
-                pool_id: addr(102),
-                token_in: addr(2),
-                token_out: addr(1),
-                amount_in: U256::from(90),
-                amount_out: U256::from(110),
-            },
-        ];
-
-        let cycles = find_cycles_from_instructions(&instr, 10);
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0].len(), 2);
-    }
-
-    #[test]
-    fn test_split_instruction() {
-        let instr = TradeInstruction {
-            pool_id: Address::ZERO,
-            token_in: addr(1),
-            token_out: addr(2),
-            amount_in: U256::from(1000),
-            amount_out: U256::from(900),
-        };
-
-        let targets = vec![
-            SplitTarget { pool_id: addr(101), bps: 3000 },
-            SplitTarget { pool_id: addr(102), bps: 7000 },
-        ];
-
-        let legs = split_instruction(&instr, &targets).unwrap();
-        assert_eq!(legs.len(), 2);
-        assert_eq!(legs[0].amount_in, U256::from(300));
-        assert_eq!(legs[0].amount_out, U256::from(270));
-        assert_eq!(legs[1].amount_in, U256::from(700));
-        assert_eq!(legs[1].amount_out, U256::from(630));
-
-        // Test rounding
-        let targets2 = vec![
-            SplitTarget { pool_id: addr(101), bps: 3333 },
-            SplitTarget { pool_id: addr(102), bps: 6667 },
-        ];
-        let legs2 = split_instruction(&instr, &targets2).unwrap();
-        assert_eq!(legs2[0].amount_in, U256::from(333));
-        assert_eq!(legs2[1].amount_in, U256::from(667));
-        assert_eq!(legs2[0].amount_in + legs2[1].amount_in, U256::from(1000));
-    }
-
-    #[test]
-    fn test_decompose_flow_simple() {
-        let instr = vec![
-            TradeInstruction {
-                pool_id: addr(101),
-                token_in: addr(1),
-                token_out: addr(2),
-                amount_in: U256::from(1000000),
-                amount_out: U256::ZERO,
-            },
-            TradeInstruction {
-                pool_id: addr(102),
-                token_in: addr(2),
-                token_out: addr(1),
-                amount_in: U256::from(1000000),
-                amount_out: U256::ZERO,
-            },
-        ];
-
-        let cycles = decompose_flow(&instr, addr(1));
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0].len(), 2);
-        assert_eq!(cycles[0][0].amount_in, U256::from(1000000));
-        assert_eq!(cycles[0][1].amount_in, U256::from(1000000));
-    }
-
-    #[test]
-    fn test_decompose_flow_complex() {
-        // 1 -> 2 -> 3 -> 1 (10000)
-        // 1 -> 4 -> 1 (5000)
-        let instr = vec![
-            TradeInstruction { pool_id: addr(101), token_in: addr(1), token_out: addr(2), amount_in: U256::from(10000), amount_out: U256::ZERO },
-            TradeInstruction { pool_id: addr(102), token_in: addr(2), token_out: addr(3), amount_in: U256::from(10000), amount_out: U256::ZERO },
-            TradeInstruction { pool_id: addr(103), token_in: addr(3), token_out: addr(1), amount_in: U256::from(10000), amount_out: U256::ZERO },
-            TradeInstruction { pool_id: addr(104), token_in: addr(1), token_out: addr(4), amount_in: U256::from(5000), amount_out: U256::ZERO },
-            TradeInstruction { pool_id: addr(105), token_in: addr(4), token_out: addr(1), amount_in: U256::from(5000), amount_out: U256::ZERO },
-        ];
-
-        let cycles = decompose_flow(&instr, addr(1));
-        assert_eq!(cycles.len(), 2);
-
-        let total_legs: usize = cycles.iter().map(|c| c.len()).sum();
-        assert_eq!(total_legs, 5);
-    }
-
-    #[test]
-    fn test_decompose_flow_horizontal_slicing() {
-        // Let's create a branching flow starting from addr(1)
-        // Flow 1: 1 -> 2 -> 1 (capacity 10000)
-        // Flow 2: 1 -> 3 -> 1 (capacity 5000)
-        // Flow 3 (branching): 1 -> 4 -> 5 -> 1 (capacity 3000)
-        let instr = vec![
-            TradeInstruction { pool_id: addr(101), token_in: addr(1), token_out: addr(2), amount_in: U256::from(10000), amount_out: U256::ZERO },
-            TradeInstruction { pool_id: addr(102), token_in: addr(2), token_out: addr(1), amount_in: U256::from(10000), amount_out: U256::ZERO },
-            TradeInstruction { pool_id: addr(103), token_in: addr(1), token_out: addr(3), amount_in: U256::from(5000), amount_out: U256::ZERO },
-            TradeInstruction { pool_id: addr(104), token_in: addr(3), token_out: addr(1), amount_in: U256::from(5000), amount_out: U256::ZERO },
-            TradeInstruction { pool_id: addr(105), token_in: addr(1), token_out: addr(4), amount_in: U256::from(3000), amount_out: U256::ZERO },
-            TradeInstruction { pool_id: addr(106), token_in: addr(4), token_out: addr(5), amount_in: U256::from(3000), amount_out: U256::ZERO },
-            TradeInstruction { pool_id: addr(107), token_in: addr(5), token_out: addr(1), amount_in: U256::from(3000), amount_out: U256::ZERO },
-        ];
-
-        let cycles = decompose_flow(&instr, addr(1));
-        
-        // Should find exactly 3 cycles
-        assert_eq!(cycles.len(), 3);
-
-        // All cycles must start and end with addr(1)
-        for cycle in &cycles {
-            assert_eq!(cycle.first().unwrap().token_in, addr(1));
-            assert_eq!(cycle.last().unwrap().token_out, addr(1));
+    fn leg(pool: u8, t_in: u8, t_out: u8) -> TradeInstruction {
+        TradeInstruction {
+            pool_id: Address::repeat_byte(pool),
+            token_in: crate::token_id::TokenId::evm(Address::repeat_byte(t_in)),
+            token_out: crate::token_id::TokenId::evm(Address::repeat_byte(t_out)),
+            amount_in: U256::ZERO,
+            amount_out: U256::ZERO,
         }
-
-        // The first cycle traced should be the one with the largest capacity: 1 -> 2 -> 1 (capacity 10000)
-        assert_eq!(cycles[0].len(), 2);
-        assert_eq!(cycles[0][0].pool_id, addr(101));
-        assert_eq!(cycles[0][0].amount_in, U256::from(10000));
-
-        // The second cycle: 1 -> 3 -> 1 (capacity 5000)
-        assert_eq!(cycles[1].len(), 2);
-        assert_eq!(cycles[1][0].pool_id, addr(103));
-        assert_eq!(cycles[1][0].amount_in, U256::from(5000));
-
-        // The third cycle: 1 -> 4 -> 5 -> 1 (capacity 3000)
-        assert_eq!(cycles[2].len(), 3);
-        assert_eq!(cycles[2][0].pool_id, addr(105));
-        assert_eq!(cycles[2][0].amount_in, U256::from(3000));
     }
 
+    /// Closed-form x* must be the argmax of the (constant-product) cycle profit:
+    /// verify p(x*) ≥ p(0.8·x*) and p(x*) ≥ p(1.25·x*) using the exact CP math.
     #[test]
-    fn test_simulate_cycle_amount() {
-        use crate::pools::UniswapV2Pool;
-        use crate::engine::Chain;
-
-        let token1 = addr(1);
-        let token2 = addr(2);
-
-        // Mock pools: 1:1 ratio
-        let pool1 = AnyPool::UniswapV2(UniswapV2Pool::new(
-            Chain::Ethereum, addr(101), token1, token2, 18, 18,
-            U256::from(1000000), U256::from(1000000)
-        ));
-        let pool2 = AnyPool::UniswapV2(UniswapV2Pool::new(
-            Chain::Ethereum, addr(102), token2, token1, 18, 18,
-            U256::from(1000000), U256::from(1000000)
-        ));
-
-        let cycle = vec![
-            TradeInstruction { pool_id: addr(101), token_in: token1, token_out: token2, amount_in: U256::ZERO, amount_out: U256::ZERO },
-            TradeInstruction { pool_id: addr(102), token_in: token2, token_out: token1, amount_in: U256::ZERO, amount_out: U256::ZERO },
+    fn test_analytic_optimum_is_argmax() {
+        // A→B (balanced) then B→A (2:1 imbalanced → arb exists). Fee-free.
+        let r: u128 = 1_000_000_000_000_000_000_000; // 1e21
+        let pools = vec![
+            v2(1, 10, 11, r, r),        // pool1: A,B = (r, r)
+            v2(2, 11, 10, r, 2 * r),    // pool2: B,A = (r, 2r) → A cheap, profit
         ];
+        let cycle = vec![leg(1, 10, 11), leg(2, 11, 10)]; // A→B→A
 
-        let (out, simulated) = simulate_cycle_amount(U256::from(1000), &cycle, &[pool1, pool2]).unwrap();
-        assert!(out < U256::from(1000)); // Due to fees
-        assert_eq!(simulated.len(), 2);
-        assert_eq!(simulated[0].amount_in, U256::from(1000));
-        assert!(simulated[0].amount_out > U256::ZERO);
-        assert_eq!(simulated[1].amount_in, simulated[0].amount_out);
-    }
+        let (x_star, pred_profit) = analytic_optimal_input(&cycle, &pools)
+            .expect("profitable cycle must yield an optimum");
+        assert!(x_star > U256::ZERO);
 
-    #[test]
-    fn test_reconstruct_nnls() {
-        use crate::pools::UniswapV2Pool;
-        use crate::engine::Chain;
-
-        let t1 = addr(1);
-        let t2 = addr(2);
-
-        // Cycle 1: 1 -> 2 -> 1 (Very efficient)
-        let p1 = AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(101), t1, t2, 18, 18, U256::from(10000000), U256::from(10000000)));
-        let p2 = AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(102), t2, t1, 18, 18, U256::from(10000000), U256::from(10000000)));
-
-        let cycle1 = vec![
-            TradeInstruction { pool_id: addr(101), token_in: t1, token_out: t2, amount_in: U256::ZERO, amount_out: U256::ZERO },
-            TradeInstruction { pool_id: addr(102), token_in: t2, token_out: t1, amount_in: U256::ZERO, amount_out: U256::ZERO },
-        ];
-
-        let instr = TradeInstruction {
-            pool_id: Address::ZERO,
-            token_in: t1,
-            token_out: t1,
-            amount_in: U256::from(1000),
-            amount_out: U256::from(500), // Want 500 profit
+        // Exact constant-product cycle output for a given input, using each
+        // pool's real fee (γ = 1 − fee_ppm/1e6) — must mirror analytic math.
+        let cp = |x: f64| -> f64 {
+            let mut amt = x;
+            for l in &cycle {
+                let p = pools.iter().find(|p| p.metadata().id == l.pool_id).unwrap();
+                let m = p.metadata();
+                let gamma = 1.0 - m.fee_ppm as f64 / 1_000_000.0;
+                let (r0, r1) = p.reserves();
+                let (rin, rout) = if l.token_in == crate::token_id::TokenId::evm(m.tokens[0]) {
+                    (u256_to_f64(r0), u256_to_f64(r1))
+                } else {
+                    (u256_to_f64(r1), u256_to_f64(r0))
+                };
+                amt = gamma * rout * amt / (rin + gamma * amt);
+            }
+            amt
         };
-
-        let result = reconstruct_instruction_nnls(&instr, &[cycle1], &[p1, p2], 100).unwrap();
-        assert!(!result.is_empty());
-        assert!(result[0][0].amount_in > U256::ZERO);
+        let xs = u256_to_f64(x_star);
+        let p_star = cp(xs) - xs;
+        assert!(p_star > 0.0, "profit at x* must be positive");
+        // Predicted profit matches the exact CP profit at x* (within fp tol).
+        assert!((p_star - pred_profit).abs() <= pred_profit.abs() * 1e-6 + 1.0,
+            "pred={pred_profit} actual={p_star}");
+        // x* is the argmax: ±20% moves don't improve profit (tol 1 wei for fp).
+        assert!(p_star >= (cp(0.8 * xs) - 0.8 * xs) - 1.0, "x* not >= 0.8x*");
+        assert!(p_star >= (cp(1.25 * xs) - 1.25 * xs) - 1.0, "x* not >= 1.25x*");
     }
 
     #[test]
-    fn test_decompose_flow_mixed_decimals() {
-        use crate::pools::UniswapV2Pool;
-        use crate::engine::Chain;
+    fn test_analytic_no_optimum_when_balanced() {
+        // Both pools balanced → no arb (A == C at the margin) → None.
+        let r: u128 = 1_000_000_000_000_000_000_000;
+        let pools = vec![v2(1, 10, 11, r, r), v2(2, 11, 10, r, r)];
+        let cycle = vec![leg(1, 10, 11), leg(2, 11, 10)];
+        // Fee-free balanced round-trip: out(x) < x for x>0, A==C → not profitable.
+        assert!(analytic_optimal_input(&cycle, &pools).is_none());
+    }
 
-        let weth = addr(1);
-        let usdc = addr(2);
-        let dai = addr(3);
+    // --- Osmosis GAMM (weighted-product) analytic-optimum tests ---
 
-        let ten_pow_18 = U256::from(10).pow(U256::from(18));
-        let ten_pow_17 = U256::from(10).pow(U256::from(17));
-        let ten_pow_6 = U256::from(10).pow(U256::from(6));
+    use crate::cosmos::osmosis::gamm::{GammAsset, OsmosisGammPool};
+    use crate::pool::CosmosPool;
+    use crate::token_id::TokenId;
 
-        // Mock pools:
-        // pool 1: WETH/USDC (18 dec, 6 dec). reserve0 = 100 WETH, reserve1 = 300,000 USDC
-        let pool1 = AnyPool::UniswapV2(UniswapV2Pool::new(
-            Chain::Ethereum, addr(101), weth, usdc, 18, 6,
-            U256::from(100) * ten_pow_18, U256::from(300_000) * ten_pow_6
-        ));
+    /// Build a 2-asset GAMM pool with explicit numeric `pool_id`, denoms, weights,
+    /// reserves, and swap fee. `pool_id` drives the synthesized `metadata().id`.
+    #[allow(clippy::too_many_arguments)] // test factory needs all GAMM parameters to cover both asset slots
+    fn gamm(
+        pool_id: u64,
+        d_in: &str,
+        w_in: u64,
+        r_in: u128,
+        d_out: &str,
+        w_out: u64,
+        r_out: u128,
+        fee_bps: u32,
+    ) -> AnyPool {
+        AnyPool::Cosmos(CosmosPool::OsmosisGamm(OsmosisGammPool {
+            pool_id,
+            assets: vec![
+                GammAsset { token: TokenId::cosmos(d_in), weight: w_in, reserve: r_in, exponent: 6 },
+                GammAsset { token: TokenId::cosmos(d_out), weight: w_out, reserve: r_out, exponent: 6 },
+            ],
+            swap_fee_bps: fee_bps,
+        }))
+    }
 
-        // pool 2: USDC/DAI (6 dec, 18 dec). reserve0 = 300,000 USDC, reserve1 = 300,000 DAI
-        let pool2 = AnyPool::UniswapV2(UniswapV2Pool::new(
-            Chain::Ethereum, addr(102), usdc, dai, 6, 18,
-            U256::from(300_000) * ten_pow_6, U256::from(300_000) * ten_pow_18
-        ));
+    /// metadata().id Address synthesized from a numeric Osmosis pool id (matches
+    /// AnyPool::metadata for Cosmos).
+    fn gamm_pool_addr(pool_id: u64) -> Address {
+        let mut id = [0u8; 20];
+        id[12..].copy_from_slice(&pool_id.to_be_bytes());
+        Address::from(id)
+    }
 
-        // pool 3: DAI/WETH (18 dec, 18 dec). reserve0 = 300,000 DAI, reserve1 = 105 WETH (slight WETH premium/profit)
-        let pool3 = AnyPool::UniswapV2(UniswapV2Pool::new(
-            Chain::Ethereum, addr(103), dai, weth, 18, 18,
-            U256::from(300_000) * ten_pow_18, U256::from(105) * ten_pow_18
-        ));
+    fn gamm_leg(pool_id: u64, d_in: &str, d_out: &str) -> TradeInstruction {
+        TradeInstruction {
+            pool_id: gamm_pool_addr(pool_id),
+            token_in: TokenId::cosmos(d_in),
+            token_out: TokenId::cosmos(d_out),
+            amount_in: U256::ZERO,
+            amount_out: U256::ZERO,
+        }
+    }
 
-        let pools = vec![pool1, pool2, pool3];
+    /// Exact cycle output for a GAMM cycle at input `x` (base units), composing
+    /// each leg's `quote_out`. Mirrors what an on-chain probe would compute.
+    fn gamm_cycle_out(cycle: &[TradeInstruction], pools: &[AnyPool], x: f64) -> f64 {
+        let mut amt = x.max(0.0) as u128;
+        for l in cycle {
+            let pool = pools.iter().find(|p| p.metadata().id == l.pool_id).unwrap();
+            let AnyPool::Cosmos(CosmosPool::OsmosisGamm(g)) = pool else { panic!() };
+            let in_idx = if g.assets[0].token == l.token_in { 0 } else { 1 };
+            amt = g.quote_out(in_idx, amt);
+        }
+        amt as f64
+    }
 
-        // Let's create trade instructions:
-        // WETH -> USDC (amount_in = 1 WETH)
-        // USDC -> DAI (amount_in = 2970 USDC)
-        // DAI -> WETH (amount_in = 2960 DAI)
-        let instr = vec![
-            TradeInstruction {
-                pool_id: addr(101),
-                token_in: weth,
-                token_out: usdc,
-                amount_in: ten_pow_18, // 1 WETH
-                amount_out: U256::from(2970) * ten_pow_6,
-            },
-            TradeInstruction {
-                pool_id: addr(102),
-                token_in: usdc,
-                token_out: dai,
-                amount_in: U256::from(2970) * ten_pow_6,
-                amount_out: U256::from(2960) * ten_pow_18,
-            },
-            TradeInstruction {
-                pool_id: addr(103),
-                token_in: dai,
-                token_out: weth,
-                amount_in: U256::from(2960) * ten_pow_18,
-                amount_out: U256::from(103) * ten_pow_17, // 1.03 WETH
-            },
+    /// 50/50 GAMM cycle reduces to constant product: the analytic Möbius optimum
+    /// must be the argmax of the exact GAMM cycle profit (matches a numeric sweep).
+    #[test]
+    fn test_gamm_50_50_optimum_matches_sweep() {
+        // A→B (balanced) then B→A (imbalanced 1:2 → arb). 20 bps swap fee each.
+        let r: u128 = 1_000_000_000_000; // 1e12 base units
+        let pools = vec![
+            gamm(101, "uA", 1, r, "uB", 1, r, 20),
+            gamm(102, "uB", 1, r, "uA", 1, 2 * r, 20),
         ];
+        let cycle = vec![gamm_leg(101, "uA", "uB"), gamm_leg(102, "uB", "uA")];
 
-        let cycles = decompose_flow_with_pools(&instr, &pools, weth);
-        
-        // Should find exactly 1 cycle
-        assert_eq!(cycles.len(), 1);
-        assert_eq!(cycles[0].len(), 3);
+        let (x_star, pred) = analytic_optimal_input(&cycle, &pools)
+            .expect("profitable 50/50 GAMM cycle must yield an optimum");
+        let xs = u256_to_f64(x_star);
+        assert!(xs > 0.0);
 
-        // Verify the cycle details:
-        // The first leg should be WETH -> USDC
-        assert_eq!(cycles[0][0].pool_id, addr(101));
-        assert_eq!(cycles[0][0].token_in, weth);
-        assert_eq!(cycles[0][0].token_out, usdc);
-        // amount_in of the first leg should be close to 1 WETH (since it's peeled)
-        assert!(cycles[0][0].amount_in > U256::from(9) * ten_pow_17); // > 0.9 WETH
-        
-        // Second leg should be USDC -> DAI
-        assert_eq!(cycles[0][1].pool_id, addr(102));
-        assert_eq!(cycles[0][1].token_in, usdc);
-        assert_eq!(cycles[0][1].token_out, dai);
-        // amount_in of second leg should be around 2970 USDC (which is ~2.97 * 10^9 raw units)
-        assert!(cycles[0][1].amount_in > U256::from(2900) * ten_pow_6);
+        // Numeric sweep: x* must beat a wide geometric ladder around it.
+        let p_star = gamm_cycle_out(&cycle, &pools, xs) - xs;
+        assert!(p_star > 0.0, "profit at x* must be positive (got {p_star})");
+        for f in [0.5f64, 0.8, 0.9, 1.1, 1.25, 1.5, 2.0] {
+            let pf = gamm_cycle_out(&cycle, &pools, f * xs) - f * xs;
+            assert!(p_star >= pf - 2.0, "x* not argmax: f={f} p_star={p_star} pf={pf}");
+        }
+        // Predicted profit (Möbius) tracks the exact GAMM profit at x* (rounding tol).
+        assert!((p_star - pred).abs() <= pred.abs() * 1e-3 + 4.0,
+            "pred={pred} actual={p_star}");
+    }
 
-        // Third leg should be DAI -> WETH
-        assert_eq!(cycles[0][2].pool_id, addr(103));
-        assert_eq!(cycles[0][2].token_in, dai);
-        assert_eq!(cycles[0][2].token_out, weth);
+    /// General-weight (80/20 & 20/80) GAMM cycle is NOT a clean Möbius; the
+    /// numeric fallback optimum must match a brute-force numeric sweep maximum.
+    #[test]
+    fn test_gamm_weighted_optimum_matches_sweep() {
+        let r: u128 = 1_000_000_000_000;
+        let pools = vec![
+            // uA(w=8) / uB(w=2), balanced reserves.
+            gamm(201, "uA", 8, r, "uB", 2, r, 20),
+            // uB(w=2) / uA(w=8), uA side richer → round-trip arb.
+            gamm(202, "uB", 2, r, "uA", 8, 3 * r, 20),
+        ];
+        let cycle = vec![gamm_leg(201, "uA", "uB"), gamm_leg(202, "uB", "uA")];
+
+        let (x_star, pred) = analytic_optimal_input(&cycle, &pools)
+            .expect("profitable weighted GAMM cycle must yield an optimum");
+        let xs = u256_to_f64(x_star);
+        assert!(xs > 0.0);
+        let p_star = gamm_cycle_out(&cycle, &pools, xs) - xs;
+        assert!(p_star > 0.0, "profit at x* must be positive (got {p_star})");
+
+        // Brute-force numeric sweep over a wide geometric ladder; x* must be
+        // within a small tolerance of the true sweep maximum.
+        let mut best = f64::NEG_INFINITY;
+        let mut best_x = 0.0;
+        let lo = (xs / 16.0).max(1.0);
+        let n = 4000usize;
+        for k in 0..=n {
+            let t = k as f64 / n as f64;
+            // geometric grid from lo to 16*xs
+            let x = lo * (16.0 * xs / lo).powf(t);
+            let p = gamm_cycle_out(&cycle, &pools, x) - x;
+            if p > best {
+                best = p;
+                best_x = x;
+            }
+        }
+        assert!(best > 0.0, "sweep found no profit");
+        // Analytic optimum profit within 0.5% of the sweep best.
+        assert!(p_star >= best - best.abs() * 5e-3 - 4.0,
+            "analytic p_star={p_star} below sweep best={best} (best_x={best_x}, x*={xs})");
+        // And the predicted profit is in the same ballpark as realized.
+        assert!((p_star - pred).abs() <= pred.abs() * 1e-2 + 8.0,
+            "pred={pred} actual={p_star}");
+    }
+
+    // --- Osmosis concentrated-liquidity (V3-style) analytic-optimum tests ---
+
+    use crate::cosmos::osmosis::cl::OsmosisClPool;
+
+    /// Build a CL pool with explicit numeric `pool_id`, token0/token1 denoms,
+    /// `sqrt_price`, `liquidity`, and swap fee. `pool_id` drives `metadata().id`.
+    fn cl(
+        pool_id: u64,
+        d0: &str,
+        d1: &str,
+        sqrt_price: f64,
+        liquidity: f64,
+        fee_bps: u32,
+    ) -> AnyPool {
+        AnyPool::Cosmos(CosmosPool::OsmosisCl(OsmosisClPool {
+            pool_id,
+            token0: TokenId::cosmos(d0),
+            token1: TokenId::cosmos(d1),
+            sqrt_price,
+            liquidity,
+            tick_spacing: 100,
+            swap_fee_bps: fee_bps,
+            decimals: (6, 6),
+        }))
+    }
+
+    /// Exact cycle output for a CL cycle at input `x` (base units), composing each
+    /// leg's `quote_out`. Mirrors what an on-chain probe would compute.
+    fn cl_cycle_out(cycle: &[TradeInstruction], pools: &[AnyPool], x: f64) -> f64 {
+        let mut amt = x.max(0.0) as u128;
+        for l in cycle {
+            let pool = pools.iter().find(|p| p.metadata().id == l.pool_id).unwrap();
+            let AnyPool::Cosmos(CosmosPool::OsmosisCl(c)) = pool else { panic!() };
+            let in_idx = if c.token0 == l.token_in { 0 } else { 1 };
+            amt = c.quote_out(in_idx, amt);
+        }
+        amt as f64
+    }
+
+    /// A 2-leg CL cycle. CL's single-tick virtual reserves make each leg an EXACT
+    /// constant-product Möbius, so the analytic optimum must be the argmax of the
+    /// exact CL cycle profit (matches a numeric sweep, no fallback needed).
+    #[test]
+    fn test_cl_optimum_matches_sweep() {
+        // Pool A: uA(token0) -> uB(token1) at P=1 (sqrtP=1), deep liquidity.
+        // Pool B: uB(token0) -> uA(token1) at P=1.1 (uA cheaper here) -> round-trip arb.
+        let liq = 1.0e15_f64;
+        let pools = vec![
+            cl(301, "uA", "uB", 1.0, liq, 20),
+            cl(302, "uB", "uA", 1.1f64.sqrt(), liq, 20),
+        ];
+        let cycle = vec![gamm_leg(301, "uA", "uB"), gamm_leg(302, "uB", "uA")];
+
+        let (x_star, pred) = analytic_optimal_input(&cycle, &pools)
+            .expect("profitable CL cycle must yield an optimum");
+        let xs = u256_to_f64(x_star);
+        assert!(xs > 0.0);
+
+        let p_star = cl_cycle_out(&cycle, &pools, xs) - xs;
+        assert!(p_star > 0.0, "profit at x* must be positive (got {p_star})");
+
+        // Brute-force numeric sweep over a wide geometric ladder; the analytic x*
+        // must be within a small tolerance of the true sweep maximum.
+        let mut best = f64::NEG_INFINITY;
+        let mut best_x = 0.0;
+        let lo = (xs / 16.0).max(1.0);
+        let n = 4000usize;
+        for k in 0..=n {
+            let t = k as f64 / n as f64;
+            let x = lo * (16.0 * xs / lo).powf(t);
+            let p = cl_cycle_out(&cycle, &pools, x) - x;
+            if p > best {
+                best = p;
+                best_x = x;
+            }
+        }
+        assert!(best > 0.0, "sweep found no profit");
+        assert!(p_star >= best - best.abs() * 5e-3 - 4.0,
+            "analytic p_star={p_star} below sweep best={best} (best_x={best_x}, x*={xs})");
+        // Möbius predicted profit tracks the exact CL profit at x* (rounding tol).
+        assert!((p_star - pred).abs() <= pred.abs() * 1e-3 + 4.0,
+            "pred={pred} actual={p_star}");
+    }
+
+    // --- Osmosis stableswap (Solidly scaled-invariant) analytic-optimum tests ---
+
+    use crate::cosmos::osmosis::stableswap::{OsmosisStablePool, StableAsset};
+
+    /// Build a 2-asset stableswap pool with explicit numeric `pool_id`, denoms,
+    /// reserves, scaling factors, and swap fee. `pool_id` drives `metadata().id`.
+    #[allow(clippy::too_many_arguments)] // test factory needs all stable params for both asset slots
+    fn stable(
+        pool_id: u64,
+        d_in: &str,
+        r_in: u128,
+        sf_in: u64,
+        d_out: &str,
+        r_out: u128,
+        sf_out: u64,
+        fee_bps: u32,
+    ) -> AnyPool {
+        AnyPool::Cosmos(CosmosPool::OsmosisStable(OsmosisStablePool {
+            pool_id,
+            assets: vec![
+                StableAsset { token: TokenId::cosmos(d_in), reserve: r_in, scaling_factor: sf_in, exponent: 6 },
+                StableAsset { token: TokenId::cosmos(d_out), reserve: r_out, scaling_factor: sf_out, exponent: 6 },
+            ],
+            swap_fee_bps: fee_bps,
+        }))
+    }
+
+    /// Exact cycle output for a stableswap cycle at input `x` (base units),
+    /// composing each leg's `quote_out`. Mirrors an on-chain probe.
+    fn stable_cycle_out(cycle: &[TradeInstruction], pools: &[AnyPool], x: f64) -> f64 {
+        let mut amt = x.max(0.0) as u128;
+        for l in cycle {
+            let pool = pools.iter().find(|p| p.metadata().id == l.pool_id).unwrap();
+            let AnyPool::Cosmos(CosmosPool::OsmosisStable(s)) = pool else { panic!() };
+            let in_idx = if s.assets[0].token == l.token_in { 0 } else { 1 };
+            amt = s.quote_out(in_idx, amt);
+        }
+        amt as f64
+    }
+
+    /// A 2-leg stableswap cycle. The Solidly invariant is NOT a clean Möbius, so
+    /// the numeric fallback optimum must match a brute-force numeric sweep maximum.
+    #[test]
+    fn test_stable_optimum_matches_sweep() {
+        // Pool A: uA balanced with uB (symmetric, ~1:1). Pool B: uB->uA where the
+        // uA side is richer, so the round trip uA->uB->uA clears an arb.
+        let r: u128 = 1_000_000_000_000; // 1e12 base units
+        let pools = vec![
+            stable(401, "uA", r, 1, "uB", r, 1, 5),
+            stable(402, "uB", r, 1, "uA", 12 * r / 10, 1, 5),
+        ];
+        let cycle = vec![gamm_leg(401, "uA", "uB"), gamm_leg(402, "uB", "uA")];
+
+        let (x_star, pred) = analytic_optimal_input(&cycle, &pools)
+            .expect("profitable stableswap cycle must yield an optimum");
+        let xs = u256_to_f64(x_star);
+        assert!(xs > 0.0);
+        let p_star = stable_cycle_out(&cycle, &pools, xs) - xs;
+        assert!(p_star > 0.0, "profit at x* must be positive (got {p_star})");
+
+        // Brute-force numeric sweep over a wide geometric ladder; x* must be within
+        // a small tolerance of the true sweep maximum.
+        let mut best = f64::NEG_INFINITY;
+        let mut best_x = 0.0;
+        let lo = (xs / 16.0).max(1.0);
+        let n = 4000usize;
+        for k in 0..=n {
+            let t = k as f64 / n as f64;
+            let x = lo * (16.0 * xs / lo).powf(t);
+            let p = stable_cycle_out(&cycle, &pools, x) - x;
+            if p > best {
+                best = p;
+                best_x = x;
+            }
+        }
+        assert!(best > 0.0, "sweep found no profit");
+        // Analytic optimum profit within 0.5% of the sweep best.
+        assert!(p_star >= best - best.abs() * 5e-3 - 4.0,
+            "analytic p_star={p_star} below sweep best={best} (best_x={best_x}, x*={xs})");
+        // Predicted profit in the same ballpark as realized.
+        assert!((p_star - pred).abs() <= pred.abs() * 1e-2 + 8.0,
+            "pred={pred} actual={p_star}");
+    }
+
+    // --- Astroport xyk (constant-product, fee-on-output) analytic-optimum tests ---
+
+    use crate::cosmos::astroport::stable::{AstroStableAsset, AstroportStablePool};
+    use crate::cosmos::astroport::xyk::{AstroAsset, AstroportXykPool};
+
+    /// metadata().id for an Astroport pair is keccak(contract)[12..]. Mirror it so
+    /// test legs reference the right pool.
+    fn astro_addr(contract: &str) -> Address {
+        Address::from_slice(&alloy::primitives::keccak256(contract.as_bytes())[12..])
+    }
+
+    /// Build an Astroport xyk pair from a contract string, denoms, reserves, fee.
+    fn astro_xyk(contract: &str, d_in: &str, r_in: u128, d_out: &str, r_out: u128, fee_bps: u32) -> AnyPool {
+        AnyPool::Cosmos(CosmosPool::AstroportXyk(AstroportXykPool {
+            contract: contract.to_string(),
+            assets: vec![
+                AstroAsset { token: TokenId::cosmos(d_in), reserve: r_in, exponent: 6 },
+                AstroAsset { token: TokenId::cosmos(d_out), reserve: r_out, exponent: 6 },
+            ],
+            fee_bps,
+        }))
+    }
+
+    /// Build an Astroport stable pair from a contract string, denoms, reserves,
+    /// amp, fee.
+    #[allow(clippy::too_many_arguments)] // test factory needs all stable params for both asset slots
+    fn astro_stable(
+        contract: &str,
+        d_in: &str,
+        r_in: u128,
+        d_out: &str,
+        r_out: u128,
+        amp: f64,
+        fee_bps: u32,
+    ) -> AnyPool {
+        AnyPool::Cosmos(CosmosPool::AstroportStable(AstroportStablePool {
+            contract: contract.to_string(),
+            assets: vec![
+                AstroStableAsset { token: TokenId::cosmos(d_in), reserve: r_in, exponent: 6 },
+                AstroStableAsset { token: TokenId::cosmos(d_out), reserve: r_out, exponent: 6 },
+            ],
+            amp,
+            fee_bps,
+        }))
+    }
+
+    /// A trade-instruction leg keyed on an Astroport pair contract string.
+    fn astro_leg(contract: &str, d_in: &str, d_out: &str) -> TradeInstruction {
+        TradeInstruction {
+            pool_id: astro_addr(contract),
+            token_in: TokenId::cosmos(d_in),
+            token_out: TokenId::cosmos(d_out),
+            amount_in: U256::ZERO,
+            amount_out: U256::ZERO,
+        }
+    }
+
+    /// Exact cycle output for an Astroport cycle at input `x`, composing each
+    /// leg's `quote_out` (works across mixed xyk / stable legs). Mirrors a probe.
+    fn astro_cycle_out(cycle: &[TradeInstruction], pools: &[AnyPool], x: f64) -> f64 {
+        let mut amt = x.max(0.0) as u128;
+        for l in cycle {
+            let pool = pools.iter().find(|p| p.metadata().id == l.pool_id).unwrap();
+            amt = match pool {
+                AnyPool::Cosmos(CosmosPool::AstroportXyk(p)) => {
+                    let in_idx = if p.assets[0].token == l.token_in { 0 } else { 1 };
+                    p.quote_out(in_idx, amt)
+                }
+                AnyPool::Cosmos(CosmosPool::AstroportStable(p)) => {
+                    let in_idx = if p.assets[0].token == l.token_in { 0 } else { 1 };
+                    p.quote_out(in_idx, amt)
+                }
+                _ => panic!("non-Astroport leg in astro_cycle_out"),
+            };
+        }
+        amt as f64
+    }
+
+    /// Astroport xyk is a clean Möbius (fee on output), so the analytic optimum is
+    /// EXACT — it must be the argmax of the composed-cycle profit (a numeric sweep
+    /// finds no better point).
+    #[test]
+    fn test_astro_xyk_optimum_matches_sweep() {
+        // uA→uB (balanced) then uB→uA (uA side richer → round-trip arb). 30 bps each.
+        let r: u128 = 1_000_000_000_000; // 1e12 base units
+        let pools = vec![
+            astro_xyk("pairAB", "uA", r, "uB", r, 30),
+            astro_xyk("pairBA", "uB", r, "uA", 2 * r, 30),
+        ];
+        let cycle = vec![astro_leg("pairAB", "uA", "uB"), astro_leg("pairBA", "uB", "uA")];
+
+        let (x_star, pred) = analytic_optimal_input(&cycle, &pools)
+            .expect("profitable Astroport xyk cycle must yield an optimum");
+        let xs = u256_to_f64(x_star);
+        assert!(xs > 0.0);
+
+        let p_star = astro_cycle_out(&cycle, &pools, xs) - xs;
+        assert!(p_star > 0.0, "profit at x* must be positive (got {p_star})");
+
+        // x* must be the argmax: a wide geometric ladder finds nothing better.
+        for f in [0.5f64, 0.8, 0.9, 1.1, 1.25, 1.5, 2.0] {
+            let pf = astro_cycle_out(&cycle, &pools, f * xs) - f * xs;
+            assert!(p_star >= pf - 2.0, "x* not argmax: f={f} p_star={p_star} pf={pf}");
+        }
+        // Möbius predicted profit tracks the exact xyk profit at x* (rounding tol).
+        assert!((p_star - pred).abs() <= pred.abs() * 1e-3 + 4.0,
+            "pred={pred} actual={p_star}");
+    }
+
+    /// Astroport stable uses the Curve invariant (NOT a Möbius), so the numeric
+    /// fallback optimum must match a brute-force numeric sweep maximum.
+    #[test]
+    fn test_astro_stable_optimum_matches_sweep() {
+        // Pool A: uA balanced with uB (symmetric ~1:1). Pool B: uB→uA where the uA
+        // side is richer, so uA→uB→uA clears an arb. amp=20, 5 bps fee each (a
+        // higher amp flattens the curve enough that a 1.2× imbalance no longer
+        // clears the fees — see the amp/imbalance sweep in the design notes).
+        let r: u128 = 1_000_000_000_000; // 1e12 base units
+        let pools = vec![
+            astro_stable("stabAB", "uA", r, "uB", r, 20.0, 5),
+            astro_stable("stabBA", "uB", r, "uA", 12 * r / 10, 20.0, 5),
+        ];
+        let cycle = vec![astro_leg("stabAB", "uA", "uB"), astro_leg("stabBA", "uB", "uA")];
+
+        let (x_star, pred) = analytic_optimal_input(&cycle, &pools)
+            .expect("profitable Astroport stable cycle must yield an optimum");
+        let xs = u256_to_f64(x_star);
+        assert!(xs > 0.0);
+        let p_star = astro_cycle_out(&cycle, &pools, xs) - xs;
+        assert!(p_star > 0.0, "profit at x* must be positive (got {p_star})");
+
+        // Brute-force numeric sweep; x* must be within a small tolerance of the
+        // true sweep maximum.
+        let mut best = f64::NEG_INFINITY;
+        let mut best_x = 0.0;
+        let lo = (xs / 16.0).max(1.0);
+        let n = 4000usize;
+        for k in 0..=n {
+            let t = k as f64 / n as f64;
+            let x = lo * (16.0 * xs / lo).powf(t);
+            let p = astro_cycle_out(&cycle, &pools, x) - x;
+            if p > best {
+                best = p;
+                best_x = x;
+            }
+        }
+        assert!(best > 0.0, "sweep found no profit");
+        assert!(p_star >= best - best.abs() * 5e-3 - 4.0,
+            "analytic p_star={p_star} below sweep best={best} (best_x={best_x}, x*={xs})");
+        assert!((p_star - pred).abs() <= pred.abs() * 1e-2 + 8.0,
+            "pred={pred} actual={p_star}");
     }
 }

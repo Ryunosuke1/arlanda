@@ -3,6 +3,7 @@ use crate::constants::get_config;
 use crate::engine::Chain;
 use crate::errors::ArlandaError;
 use crate::pool::AnyPool;
+use crate::registry::DexFamily;
 use crate::pools::LiquidityBookPool;
 use alloy::providers::Provider;
 use alloy::sol;
@@ -24,11 +25,22 @@ sol! {
 
 pub struct LiquidityBookDiscovery {
     pub max_pairs: usize,
+    factory: Option<alloy::primitives::Address>,
 }
 
 impl LiquidityBookDiscovery {
     pub fn new() -> Self {
-        Self { max_pairs: 16 }
+        Self {
+            max_pairs: 16,
+            factory: None,
+        }
+    }
+
+    pub fn with_factory(factory: alloy::primitives::Address) -> Self {
+        Self {
+            max_pairs: 16,
+            factory: Some(factory),
+        }
     }
 }
 
@@ -39,13 +51,20 @@ impl Default for LiquidityBookDiscovery {
 }
 
 impl PoolDiscovery for LiquidityBookDiscovery {
-    async fn discover<P: Provider>(
+    async fn discover<P: Provider + Clone + 'static>(
         &self,
         provider: &P,
         chain: Chain,
     ) -> Result<Vec<AnyPool>, ArlandaError> {
         let config = get_config(chain);
-        let Some(factory_address) = config.liquidity_book_factory else {
+        let factory_address = self.factory.or_else(|| {
+            config
+                .dexes
+                .iter()
+                .find(|dex| dex.family == DexFamily::LiquidityBook)
+                .and_then(|dex| dex.factory)
+        });
+        let Some(factory_address) = factory_address else {
             return Ok(Vec::new());
         };
         if config.weth.is_zero() || config.usdc.is_zero() || config.weth == config.usdc {
@@ -110,15 +129,14 @@ mod tests {
             assert!(!config.weth.is_zero());
             assert!(!config.usdc.is_zero());
             assert_ne!(config.weth, config.usdc);
-            assert!(
-                config
-                    .liquidity_book_factory
-                    .is_some_and(|factory| !factory.is_zero())
-            );
+            let factory = config.dexes.iter()
+                .find(|dex| dex.family == DexFamily::LiquidityBook)
+                .and_then(|dex| dex.factory);
+            assert!(factory.is_some_and(|factory| !factory.is_zero()));
         }
-        assert_ne!(
-            get_config(Chain::Avalanche).liquidity_book_factory,
-            get_config(Chain::Mantle).liquidity_book_factory,
-        );
+        let factory_for = |chain| get_config(chain).dexes.iter()
+            .find(|dex| dex.family == DexFamily::LiquidityBook)
+            .and_then(|dex| dex.factory);
+        assert_ne!(factory_for(Chain::Avalanche), factory_for(Chain::Mantle));
     }
 }
