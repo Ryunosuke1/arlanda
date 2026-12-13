@@ -1,5 +1,5 @@
 use arlanda::{ArlandaError, Chain, CurveDiscovery, Engine, TradeInstruction, UniswapV2Discovery, UniswapV3Discovery, constants};
-use arlanda::discovery::{AnyDiscovery, velodrome_v2::VelodromeDiscovery};
+use arlanda::discovery::{AnyDiscovery, liquidity_book::LiquidityBookDiscovery, velodrome_v2::VelodromeDiscovery};
 use arlanda::solver::{Solver, SolverConfig};
 use arlanda::pool::DexType;
 use arlanda::pools::UniswapV2Pool;
@@ -83,6 +83,11 @@ sol! {
 sol! {
     interface IERC20 {
         function approve(address spender, uint256 amount) external returns (bool);
+        function transfer(address to, uint256 amount) external returns (bool);
+    }
+
+    interface ILiquidityBookPairRouter {
+        function swap(bool swapForY, address to) external returns (bytes32 amountsOut);
     }
 }
 
@@ -137,6 +142,7 @@ async fn contract_code_len(provider: &impl Provider, address: Address) -> Result
 fn encode_cycle_calldata(
     cycle: &[TradeInstruction],
     pool_info: &HashMap<Address, (DexType, u32)>,
+    pool_tokens: &HashMap<Address, [Address; 2]>,
     router: Address,
     block_deadline: u64,
     profit_token: Address,
@@ -220,6 +226,27 @@ fn encode_cycle_calldata(
                 });
             }
 
+            DexType::LiquidityBook => {
+                let transfer = IERC20::transferCall {
+                    to: leg.pool_id,
+                    amount: leg.amount_in,
+                };
+                calls.push(IArbitrageRouter::Call3 {
+                    target: leg.token_in,
+                    data: transfer.abi_encode().into(),
+                });
+                let swap = ILiquidityBookPairRouter::swapCall {
+                    swapForY: pool_tokens
+                        .get(&leg.pool_id)
+                        .is_some_and(|tokens| leg.token_in == tokens[0]),
+                    to: router,
+                };
+                calls.push(IArbitrageRouter::Call3 {
+                    target: leg.pool_id,
+                    data: swap.abi_encode().into(),
+                });
+            }
+
             _ => {
                 let swap_data: Vec<u8> = (
                     leg.token_in,
@@ -252,6 +279,7 @@ async fn simulate_cycle_onchain(
     router: Address,
     cycle: &[TradeInstruction],
     pool_info: &HashMap<Address, (DexType, u32)>,
+    pool_tokens: &HashMap<Address, [Address; 2]>,
     profit_token: Address,
     min_profit: U256,
 ) -> Result<U256, ArlandaError> {
@@ -270,7 +298,15 @@ async fn simulate_cycle_onchain(
         .ok_or_else(|| ArlandaError::RpcError("block not found".into()))?;
     let block_ts: u64 = block.header.timestamp;
     let deadline = block_ts + 3600; // +1 hour
-    let data = encode_cycle_calldata(cycle, pool_info, router, deadline, profit_token, min_profit);
+    let data = encode_cycle_calldata(
+        cycle,
+        pool_info,
+        pool_tokens,
+        router,
+        deadline,
+        profit_token,
+        min_profit,
+    );
 
     let tx = TransactionRequest {
         to: Some(TxKind::Call(router)),
@@ -300,13 +336,7 @@ async fn main() {
 
     let chain = std::env::var("CHAIN")
         .ok()
-        .map(|s| match s.to_lowercase().as_str() {
-            "arbitrum" => Chain::Arbitrum,
-            "optimism" => Chain::Optimism,
-            "base" => Chain::Base,
-            "polygon" => Chain::Polygon,
-            _ => Chain::Ethereum,
-        })
+        .and_then(|value| Chain::parse(&value))
         .unwrap_or(Chain::Ethereum);
 
     let config = constants::get_config(chain);
@@ -343,13 +373,13 @@ async fn main() {
     let subgraph_url = std::env::var("SUBGRAPH_URL").unwrap_or_else(|_| {
         config.uniswap_v2_subgraph_id
             .map(|id| constants::build_subgraph_url(id, "REDACTED"))
-            .unwrap_or_else(|| constants::UNISWAP_V2_SUBGRAPH_URL.to_string())
+            .unwrap_or_default()
     });
 
     let v3_subgraph_url = std::env::var("V3_SUBGRAPH_URL").unwrap_or_else(|_| {
         config.uniswap_v3_subgraph_id
             .map(|id| constants::build_subgraph_url(id, "REDACTED"))
-            .unwrap_or_else(|| constants::UNISWAP_V3_SUBGRAPH_URL.to_string())
+            .unwrap_or_default()
     });
     
     let velodrome_subgraph_url = std::env::var("VELODROME_SUBGRAPH_URL").unwrap_or_else(|_| {
@@ -366,8 +396,13 @@ async fn main() {
         .unwrap_or(weth_address);
 
     let mut engine = Engine::new(provider);
-    engine.add_discovery(AnyDiscovery::UniswapV2(UniswapV2Discovery::new(&subgraph_url)));
-    engine.add_discovery(AnyDiscovery::UniswapV3(UniswapV3Discovery::new(&v3_subgraph_url)));
+    if !subgraph_url.is_empty() {
+        engine.add_discovery(AnyDiscovery::UniswapV2(UniswapV2Discovery::new(&subgraph_url)));
+    }
+    if !v3_subgraph_url.is_empty() {
+        engine.add_discovery(AnyDiscovery::UniswapV3(UniswapV3Discovery::new(&v3_subgraph_url)));
+    }
+    engine.add_discovery(AnyDiscovery::LiquidityBook(LiquidityBookDiscovery::new()));
     
     if !velodrome_subgraph_url.is_empty() {
         engine.add_discovery(AnyDiscovery::Velodrome(VelodromeDiscovery::new(&velodrome_subgraph_url)));
@@ -420,12 +455,14 @@ async fn main() {
                 let min_profit = U256::from(1_000_000_000_000_000u128); // 0.001 ETH floor
 
                 let pool_info = &report.pool_info;
+                let pool_tokens = &report.pool_tokens;
                 for (i, cycle) in report.instructions.iter().enumerate() {
                     match simulate_cycle_onchain(
                         &provider_for_tx,
                         router_addr,
                         cycle,
                         pool_info,
+                        pool_tokens,
                         report.profit_token,
                         min_profit,
                     )

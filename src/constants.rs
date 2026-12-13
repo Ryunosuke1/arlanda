@@ -18,6 +18,8 @@ pub struct ChainConfig {
     pub uniswap_v3_subgraph_id: Option<&'static str>,
     /// Subgraph ID for Velodrome (Decentralized Gateway)
     pub velodrome_subgraph_id: Option<&'static str>,
+    /// Liquidity Book LBFactory address for this chain.
+    pub liquidity_book_factory: Option<Address>,
     /// Chainlink Feed Registry address (primarily Ethereum)
     pub chainlink_feed_registry: Option<Address>,
     /// Default RPC endpoints for this chain
@@ -34,6 +36,7 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
     uniswap_v2_subgraph_id: Some("A3Np3RQbaBA6oKJgiwDJeo5T3zrYfGHPWFYayMwtNDum"),
     uniswap_v3_subgraph_id: Some("5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV"),
     velodrome_subgraph_id: None,
+    liquidity_book_factory: None,
     chainlink_feed_registry: Some(address!("47Fb2585D2C56Fe188D0E6ec628a38b74fCeeeDf")),
     default_rpc_endpoints: &[
         "https://eth-mainnet.g.alchemy.com/v2/REDACTED",
@@ -52,6 +55,7 @@ pub const ARBITRUM_CONFIG: ChainConfig = ChainConfig {
     uniswap_v2_subgraph_id: None, // V2 is not prominent on Arbitrum
     uniswap_v3_subgraph_id: Some("FQ6JYszEKApsBpAmiHesRsd9Ygc6mzmpNRANeVQFYoVX"),
     velodrome_subgraph_id: None,
+    liquidity_book_factory: None,
     chainlink_feed_registry: Some(address!("47Fb2585D2C56Fe188D0E6ec628a38b74fCeeeDf")), // Arbitrum has a registry
     default_rpc_endpoints: &[
         "https://arb-mainnet.g.alchemy.com/v2/REDACTED",
@@ -69,6 +73,7 @@ pub const OPTIMISM_CONFIG: ChainConfig = ChainConfig {
     uniswap_v2_subgraph_id: None,
     uniswap_v3_subgraph_id: Some("Cghf4LfVqPiFw6fp6Y5X5Ubc8UpmUhSfJL82zwiBFLaj"),
     velodrome_subgraph_id: Some("BsBDqDf6rJJyxKACZrCHAa8Gaf384cmL2hxfLaDuB8XM"),
+    liquidity_book_factory: None,
     chainlink_feed_registry: None,
     default_rpc_endpoints: &[
         "https://opt-mainnet.g.alchemy.com/v2/REDACTED",
@@ -87,6 +92,7 @@ pub const BASE_CONFIG: ChainConfig = ChainConfig {
     uniswap_v2_subgraph_id: None,
     uniswap_v3_subgraph_id: Some("FUbEPQw1oMghy39fwWBFY5fE6MXPXZQtjncQy2cXdrNS"),
     velodrome_subgraph_id: None,
+    liquidity_book_factory: None,
     chainlink_feed_registry: None,
     default_rpc_endpoints: &[
         "https://base-mainnet.g.alchemy.com/v2/REDACTED",
@@ -104,11 +110,40 @@ pub const POLYGON_CONFIG: ChainConfig = ChainConfig {
     uniswap_v2_subgraph_id: Some("763927..."), // Placeholder
     uniswap_v3_subgraph_id: Some("3hCPRGf4z88VC5rsBKU5AA9FBBq5nF3jbKJG7VZCbhjm"),
     velodrome_subgraph_id: None,
+    liquidity_book_factory: None,
     chainlink_feed_registry: None,
     default_rpc_endpoints: &[
         "https://polygon-mainnet.g.alchemy.com/v2/REDACTED",
         "https://polygon.drpc.live/polygon/REDACTED",
     ],
+};
+
+pub const AVALANCHE_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Avalanche,
+    weth: address!("B31f66AA3C1e785363F0875A1B74E27b85FD66c7"),
+    usdc: address!("A7D7079b0FEaD91F3e65f86E8915Cb59C1a4C664"),
+    usds: None,
+    susds: None,
+    uniswap_v2_subgraph_id: None,
+    uniswap_v3_subgraph_id: None,
+    velodrome_subgraph_id: None,
+    liquidity_book_factory: Some(address!("8e42f2F4101563bF679975178e880FD87d3eFd4e")),
+    chainlink_feed_registry: None,
+    default_rpc_endpoints: &["https://api.avax.network/ext/bc/C/rpc"],
+};
+
+pub const MANTLE_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Mantle,
+    weth: address!("78c1b0c915c4faa5fffa6cabf0219da63d7f4cb8"),
+    usdc: address!("201EBa5CC46D216Ce6DC03F6a759e8E766e956aE"),
+    usds: None,
+    susds: None,
+    uniswap_v2_subgraph_id: None,
+    uniswap_v3_subgraph_id: None,
+    velodrome_subgraph_id: None,
+    liquidity_book_factory: Some(address!("a6630671775c4EA2743840F9A5016dCf2A104054")),
+    chainlink_feed_registry: None,
+    default_rpc_endpoints: &["https://rpc.mantle.xyz"],
 };
 
 /// Get the configuration for a specific chain.
@@ -119,6 +154,8 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Optimism => &OPTIMISM_CONFIG,
         Chain::Base => &BASE_CONFIG,
         Chain::Polygon => &POLYGON_CONFIG,
+        Chain::Avalanche => &AVALANCHE_CONFIG,
+        Chain::Mantle => &MANTLE_CONFIG,
     }
 }
 
