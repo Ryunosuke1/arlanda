@@ -1,6 +1,7 @@
 pragma solidity ^0.8.26;
 
 import {Script} from "forge-std/Script.sol";
+import {console} from "forge-std/console.sol";
 import {IPoolManager} from "@uniswap/v4-core/src/interfaces/IPoolManager.sol";
 import {ArbitrageRouter} from "../ArbitrageRouter.sol";
 
@@ -10,7 +11,8 @@ contract DeployScript is Script {
         // PoolManager on the forked chain
         address poolManager = vm.envAddress("POOL_MANAGER");
         vm.startBroadcast();
-        new ArbitrageRouter(IPoolManager(poolManager));
+        ArbitrageRouter router = new ArbitrageRouter(IPoolManager(poolManager));
         vm.stopBroadcast();
+        console.log("ARBITRAGE_ROUTER:", address(router));
     }
 }

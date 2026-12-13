@@ -16,13 +16,18 @@
 set -euo pipefail
 
 # Sepolia ArbitrageRouter — latest bytecode (V3 Balancer + Curve crypto legs).
-ROUTER="0x90ac9c9db46954ba9d4a420759c63ede71cae64a"
+ROUTER="${ARBITRAGE_ROUTER:-0x90ac9c9db46954ba9d4a420759c63ede71cae64a}"
 
 cd "$(dirname "$0")"
 
 export CHAIN=sepolia
 export ARBITRAGE_ROUTER="$ROUTER"
 export RUST_LOG="${RUST_LOG:-arlanda=info}"
+# If an explicit RPC is supplied, use that same Sepolia endpoint for discovery
+# and transaction submission rather than any inherited RPC_URLS override.
+if [[ -n "${RPC_URL:-}" ]]; then
+  export RPC_URLS="$RPC_URL"
+fi
 # Multi-tick V4 arbs can use ~4.6M gas; leave headroom (see broadcast gas note).
 export GAS_LIMIT="${GAS_LIMIT:-10000000}"
 
@@ -36,6 +41,7 @@ if [[ "${1:-}" == "--send" ]]; then
     echo "       export PRIVATE_KEY=0x...   then re-run with --send" >&2
     exit 1
   fi
+  export E2E_TESTNET=1
   echo "=== SEND mode: broadcasting profitable cycles via $ROUTER ==="
   echo "    signer: $(cast wallet address "$PRIVATE_KEY" 2>/dev/null || echo '<set>')"
   exec cargo "${CARGO_FLAGS[@]}"
