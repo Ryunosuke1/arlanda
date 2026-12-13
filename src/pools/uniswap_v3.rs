@@ -10,6 +10,7 @@ sol! {
     interface IUniswapV3Pool {
         function slot0() external view returns (uint160 sqrtPriceX96, int24 tick, uint16 observationIndex, uint16 observationCardinality, uint16 observationCardinalityNext, uint8 feeProtocol, bool unlocked);
         function liquidity() external view returns (uint128);
+        function fee() external view returns (uint24);
         function token0() external view returns (address);
         function token1() external view returns (address);
     }
@@ -43,6 +44,20 @@ pub struct UniswapV3Pool {
     pub liquidity: u128,
     pub tick: i32,
     pub fee_ppm: u32,
+    /// Value passed as the 4th `quoteExactInputSingle` param (the pool lookup
+    /// key). Defaults to `fee_ppm` (Uniswap/Pancake semantics: the quoter
+    /// resolves the pool via `factory.getPool(tokenIn, tokenOut, fee)`).
+    /// Ramses V3's QuoterV2 instead keys pools by tickSpacing
+    /// (verified 2026-12-07 on Elysium: its struct param is
+    /// `(address,address,uint256,int24,uint160)`), so Ramses pools set this
+    /// to the pool's tickSpacing at discovery time.
+    pub quote_key: u32,
+    /// When true, `refresh`/`refresh_many` also read the pool's live `fee()`
+    /// into `fee_ppm`. Ramses pools need this: their fee is dynamic
+    /// (WHYPE/USDC: creation fee 3000, live fee 350) and the creation fee
+    /// would overstate the analytic model's per-leg cost ~8.5x.
+    /// Uniswap/Pancake fees are immutable, so this stays false for them.
+    pub dynamic_fee: bool,
     pub stale: bool,
     /// QuoterV2 address used for on-chain quotes. Defaults to the canonical
     /// Uniswap V3 mainnet QuoterV2; minor chains / V3 forks (PancakeV3 etc.)
@@ -58,12 +73,26 @@ pub struct UniswapV3Pool {
 impl UniswapV3Pool {
     #[allow(clippy::too_many_arguments)] // pool constructor needs all fields; a builder would add indirection without clarity gain
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, sqrt_price_x96: U256, liquidity: u128, tick: i32, fee_ppm: u32) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_ppm, stale: false, quoter: crate::constants::UNISWAP_V3_QUOTER_V2, router: None }
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_ppm, quote_key: fee_ppm, dynamic_fee: false, stale: false, quoter: crate::constants::UNISWAP_V3_QUOTER_V2, router: None }
     }
 
     /// Override the QuoterV2 address (for non-mainnet chains and V3 forks).
     pub fn with_quoter(mut self, quoter: Address) -> Self {
         self.quoter = quoter;
+        self
+    }
+
+    /// Override the pool lookup key passed to the quoter (Ramses V3: the
+    /// pool's tickSpacing, not its fee).
+    pub fn with_quote_key(mut self, key: u32) -> Self {
+        self.quote_key = key;
+        self
+    }
+
+    /// Refresh the live fee from the pool on every refresh (Ramses V3:
+    /// dynamic fee; creation fee is not the live fee).
+    pub fn with_dynamic_fee(mut self) -> Self {
+        self.dynamic_fee = true;
         self
     }
 
@@ -90,7 +119,21 @@ impl UniswapV3Pool {
 
             let slot0_results = multicall_slot0.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
             let liq_results = multicall_liq.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-            
+
+            // Dynamic-fee pools (Ramses V3): one extra batched fee() call per
+            // such pool in this chunk; skipped entirely when none are present.
+            let dyn_idx: Vec<usize> = chunk.iter().enumerate()
+                .filter(|(_, p)| p.dynamic_fee).map(|(i, _)| i).collect();
+            let fee_results = if dyn_idx.is_empty() {
+                None
+            } else {
+                let mut multicall_fee = provider.multicall().dynamic();
+                for &i in &dyn_idx {
+                    multicall_fee = multicall_fee.add_dynamic(IUniswapV3Pool::new(chunk[i].id, provider).fee());
+                }
+                Some(multicall_fee.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?)
+            };
+
             for (i, pool) in chunk.iter_mut().enumerate() {
                 let slot0 = &slot0_results[i];
                 let liq = liq_results[i];
@@ -99,6 +142,11 @@ impl UniswapV3Pool {
                 pool.tick = slot0.tick.as_i32();
                 pool.liquidity = liq;
                 pool.stale = false;
+            }
+            if let Some(fees) = fee_results {
+                for (j, &i) in dyn_idx.iter().enumerate() {
+                    chunk[i].fee_ppm = fees[j].try_into().unwrap_or(chunk[i].fee_ppm);
+                }
             }
         }
 
@@ -109,7 +157,11 @@ impl UniswapV3Pool {
         let pool = IUniswapV3Pool::new(self.id, provider);
         let slot0 = pool.slot0().call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
         let liq = pool.liquidity().call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-        
+        if self.dynamic_fee {
+            let fee = pool.fee().call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+            self.fee_ppm = fee.try_into().unwrap_or(self.fee_ppm);
+        }
+
         self.sqrt_price_x96 = U256::from(slot0.sqrtPriceX96);
         self.tick = slot0.tick.as_i32();
         self.liquidity = liq;
@@ -139,7 +191,7 @@ impl UniswapV3Pool {
             tokenIn: token_in,
             tokenOut: token_out,
             amountIn: amount_in,
-            fee: alloy::primitives::Uint::<24, 1>::from(self.fee_ppm),
+            fee: alloy::primitives::Uint::<24, 1>::from(self.quote_key),
             sqrtPriceLimitX96: alloy::primitives::Uint::ZERO,
         };
 
@@ -173,7 +225,7 @@ impl UniswapV3Pool {
             tokenIn: token_in,
             tokenOut: token_out,
             amountIn: amount_in,
-            fee: alloy::primitives::Uint::<24, 1>::from(self.fee_ppm),
+            fee: alloy::primitives::Uint::<24, 1>::from(self.quote_key),
             sqrtPriceLimitX96: alloy::primitives::Uint::ZERO,
         };
         (self.quoter, IQuoterV2::quoteExactInputSingleCall { params }.abi_encode())
