@@ -413,6 +413,15 @@ pub const ARC_CONFIG: ChainConfig = ChainConfig {
 // published yet. Set WS_RPC_URL=wss://rpc1.monad.xyz (or a keyed endpoint) for the
 // event-driven mode — Monad's 400ms blocks make block-driven the right model
 // (there is no public mempool to watch for pending-tx MEV).
+/// PancakeSwap V3 QuoterV2 on Monad (official docs; verified on-chain
+/// 2026-12-13: bytecode 8,331 B, `factory()` = PancakeV3Factory
+/// 0x0BFb…1865, live WMON/USDC fee-500 quote returned).
+pub const MONAD_PANCAKE_V3_QUOTER_V2: Address = address!("B048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997");
+/// OctoSwap V3 (CL) QuoterV2 on Monad (official docs.octo.exchange;
+/// verified on-chain 2026-12-13: bytecode 8,314 B, `factory()` = Factory CL
+/// 0x30Db…D9CB, live WMON/USDC fee-500 quote returned).
+pub const MONAD_OCTOSWAP_V3_QUOTER_V2: Address = address!("F27Ba2b4ee5580Cb2A14FDF98CB981FF0ae149F4");
+
 pub const MONAD_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Monad,
     weth: address!("3bd359C1119dA7Da1D913D1C4D2B7c461115433A"), // WMON
@@ -435,10 +444,21 @@ pub const MONAD_CONFIG: ChainConfig = ChainConfig {
     // V3_MIN_TVL on Monad (the TVL filter only applies to schemas that have it,
     // e.g. Pangolin).
     dexes: &[
-        DexEntry::with_env("pancakeswap_v3", DexFamily::UniswapV3, "3HDDn1pVbPkeBYY78wgxC7KManzoPC3xNUgU89ta5rVL", None, "PANCAKE_V3_SUBGRAPH_URL"),
+        // Quoters verified on-chain 2026-12-13 (bytecode, `factory()` match,
+        // live WMON/USDC quoteExactInputSingle). Without them the pool default
+        // is the mainnet QuoterV2, whose Monad code is not a quoter, so every
+        // V3 validation eth_call fails (same failure as Sepolia pre-PR #51).
+        DexEntry::with_env("pancakeswap_v3", DexFamily::UniswapV3, "3HDDn1pVbPkeBYY78wgxC7KManzoPC3xNUgU89ta5rVL", Some(MONAD_PANCAKE_V3_QUOTER_V2), "PANCAKE_V3_SUBGRAPH_URL"),
+        // Swyrl / Pangolin (Monad) quoters: no official source found
+        // 2026-12-13, left None (unverifiable) rather than guessed.
         DexEntry::with_env("swyrl_v3", DexFamily::UniswapV3, "6PzPWpUDhnxo6YQ981eQgZeCxvEHDvna6GYYmD8bscbR", None, "SWYRL_V3_SUBGRAPH_URL"),
         DexEntry::with_env("pangolin_v3", DexFamily::UniswapV3, "4DYq4VfA9qnjo2HD8nMFyCn1gov8YmbZ1JnEYk9ELFGu", None, "PANGOLIN_V3_SUBGRAPH_URL"),
-        DexEntry::with_env("octoswap_v3", DexFamily::UniswapV3, "Av8VjmhkXkj3kGoMxA2HyiMFqpY9QAXkozCvpEVL8GAn", None, "OCTO_V3_SUBGRAPH_URL"),
+        DexEntry::with_env("octoswap_v3", DexFamily::UniswapV3, "Av8VjmhkXkj3kGoMxA2HyiMFqpY9QAXkozCvpEVL8GAn", Some(MONAD_OCTOSWAP_V3_QUOTER_V2), "OCTO_V3_SUBGRAPH_URL"),
+        // Official Uniswap V3 (factory 0x204f…0498, QuoterV2 0x661e…f08d,
+        // both verified on-chain with live pools/quotes 2026-12-13) is NOT
+        // wired: no verified subgraph ID, and on-chain PoolCreated scan from
+        // factory deploy block 29,255,827 to head ~130M is impractical on
+        // public RPC (same reason as the subgraph choice above).
     ],
 };
 
