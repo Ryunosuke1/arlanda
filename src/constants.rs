@@ -6,6 +6,7 @@ use crate::engine::Chain;
 #[derive(Debug, Clone, Copy)]
 pub struct ChainConfig {
     pub chain: Chain,
+    pub chain_id: u64,
     pub weth: Address,
     pub usdc: Address,
     /// Optional USDS address for Sky Protocol
@@ -22,11 +23,21 @@ pub struct ChainConfig {
     pub chainlink_feed_registry: Option<Address>,
     /// Default RPC endpoints for this chain
     pub default_rpc_endpoints: &'static [&'static str],
+    pub dex_entries: &'static [DexEntry],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DexEntry {
+    pub name: &'static str,
+    pub factory: Address,
+    pub quoter: Address,
+    pub from_block: u64,
 }
 
 // --- Ethereum Mainnet ---
 pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Ethereum,
+    chain_id: 1,
     weth: address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"),
     usdc: address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"),
     usds: Some(address!("dc035d45d973E3EC169d22766439399F43e44331")),
@@ -40,11 +51,13 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
         "https://lb.drpc.live/ethereum/REDACTED",
         "https://mainnet.gateway.tenderly.co/REDACTED",
     ],
+    dex_entries: &[],
 };
 
 // --- Arbitrum One ---
 pub const ARBITRUM_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Arbitrum,
+    chain_id: 42161,
     weth: address!("82aF49447D8a07e3bd95BD0d56f35241523fBab1"),
     usdc: address!("af88d065e77c8cC2239327C5EDb3A432268e5831"),
     usds: None,
@@ -57,11 +70,13 @@ pub const ARBITRUM_CONFIG: ChainConfig = ChainConfig {
         "https://arb-mainnet.g.alchemy.com/v2/REDACTED",
         "https://arbitrum.drpc.live/arbitrum/REDACTED",
     ],
+    dex_entries: &[],
 };
 
 // --- Optimism ---
 pub const OPTIMISM_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Optimism,
+    chain_id: 10,
     weth: address!("4200000000000000000000000000000000000006"),
     usdc: address!("0b2C639c533813f4Aa9D7837CAf62653d097Ff85"),
     usds: None,
@@ -75,11 +90,13 @@ pub const OPTIMISM_CONFIG: ChainConfig = ChainConfig {
         "https://optimism.drpc.live/optimism/REDACTED",
         "https://mainnet.optimism.io",
     ],
+    dex_entries: &[],
 };
 
 // --- Base ---
 pub const BASE_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Base,
+    chain_id: 8453,
     weth: address!("4200000000000000000000000000000000000006"),
     usdc: address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
     usds: None,
@@ -92,11 +109,13 @@ pub const BASE_CONFIG: ChainConfig = ChainConfig {
         "https://base-mainnet.g.alchemy.com/v2/REDACTED",
         "https://base.drpc.live/base/REDACTED",
     ],
+    dex_entries: &[],
 };
 
 // --- Polygon ---
 pub const POLYGON_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Polygon,
+    chain_id: 137,
     weth: address!("7ceB23fD6bC0adD59E62ac25578270cFf1b9f619"),
     usdc: address!("3c499c542cEF5E3811e1192ce70d8cC03d5c3359"),
     usds: None,
@@ -109,6 +128,29 @@ pub const POLYGON_CONFIG: ChainConfig = ChainConfig {
         "https://polygon-mainnet.g.alchemy.com/v2/REDACTED",
         "https://polygon.drpc.live/polygon/REDACTED",
     ],
+    dex_entries: &[],
+};
+
+pub const SONIC_UNISWAP_V3: DexEntry = DexEntry {
+    name: "uniswap-v3",
+    factory: address!("cb2436774c3e191c85056d248ef4260ce5f27a9d"),
+    quoter: address!("5911cb3633e764939edc2d92b7e1ad375bb57649"),
+    from_block: 1_693_557,
+};
+
+pub const SONIC_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Sonic,
+    chain_id: 146,
+    weth: address!("039e2fb66102314ce7b64ce5ce3e5183bc94ad38"),
+    usdc: address!("29219dd400f2bf60e5a23d13be72b486d4038894"),
+    usds: None,
+    susds: None,
+    uniswap_v2_subgraph_id: None,
+    uniswap_v3_subgraph_id: None,
+    velodrome_subgraph_id: None,
+    chainlink_feed_registry: None,
+    default_rpc_endpoints: &["https://rpc.soniclabs.com"],
+    dex_entries: &[SONIC_UNISWAP_V3],
 };
 
 /// Get the configuration for a specific chain.
@@ -119,6 +161,7 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Optimism => &OPTIMISM_CONFIG,
         Chain::Base => &BASE_CONFIG,
         Chain::Polygon => &POLYGON_CONFIG,
+        Chain::Sonic => &SONIC_CONFIG,
     }
 }
 
@@ -244,4 +287,26 @@ pub fn default_ethereum_token_set() -> HashSet<Address> {
 /// Helper to build a Subgraph URL from an ID and an API key.
 pub fn build_subgraph_url(id: &str, api_key: &str) -> String {
     format!("https://gateway.thegraph.com/api/{}/subgraphs/id/{}", api_key, id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn sonic_config_has_valid_unique_uniswap_v3_entry() {
+        let config = get_config(Chain::Sonic);
+        assert_eq!(config.chain_id, 146);
+        assert_ne!(config.weth, Address::ZERO);
+        assert_ne!(config.usdc, Address::ZERO);
+        assert_ne!(config.weth, config.usdc);
+        assert_eq!(config.dex_entries.len(), 1);
+        assert_eq!(config.dex_entries[0].name, "uniswap-v3");
+
+        let names: HashSet<_> = config.dex_entries.iter().map(|dex| dex.name).collect();
+        assert_eq!(names.len(), config.dex_entries.len());
+
+        assert!(config.default_rpc_endpoints.iter().all(|url| !url.contains('@')));
+    }
 }

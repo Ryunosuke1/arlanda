@@ -44,6 +44,7 @@ pub enum Chain {
     Optimism,
     Base,
     Polygon,
+    Sonic,
 }
 
 /// Results of a successful route optimization.

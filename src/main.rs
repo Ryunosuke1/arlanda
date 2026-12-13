@@ -21,6 +21,17 @@ fn addr(n: u8) -> Address {
     Address::from(bytes)
 }
 
+fn parse_chain(chain: &str) -> Chain {
+    match chain.to_lowercase().as_str() {
+        "arbitrum" => Chain::Arbitrum,
+        "optimism" => Chain::Optimism,
+        "base" => Chain::Base,
+        "polygon" => Chain::Polygon,
+        "sonic" => Chain::Sonic,
+        _ => Chain::Ethereum,
+    }
+}
+
 async fn legacy_solver_demo() {
     let p1 = arlanda::pool::AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(10), addr(1), addr(2), 18, 18, U256::from(1000000u64), U256::from(1000000u64)));
     let p2 = arlanda::pool::AnyPool::UniswapV2(UniswapV2Pool::new(Chain::Ethereum, addr(11), addr(1), addr(2), 18, 18, U256::from(1000000u64), U256::from(1100000u64)));
@@ -299,14 +310,7 @@ async fn main() {
     tracing_subscriber::fmt::init();
 
     let chain = std::env::var("CHAIN")
-        .ok()
-        .map(|s| match s.to_lowercase().as_str() {
-            "arbitrum" => Chain::Arbitrum,
-            "optimism" => Chain::Optimism,
-            "base" => Chain::Base,
-            "polygon" => Chain::Polygon,
-            _ => Chain::Ethereum,
-        })
+        .map(|s| parse_chain(&s))
         .unwrap_or(Chain::Ethereum);
 
     let config = constants::get_config(chain);
@@ -340,17 +344,17 @@ async fn main() {
     // Clone provider before moving it into Engine — we need it for eth_call later.
     let provider_for_tx = provider.clone();
 
-    let subgraph_url = std::env::var("SUBGRAPH_URL").unwrap_or_else(|_| {
-        config.uniswap_v2_subgraph_id
-            .map(|id| constants::build_subgraph_url(id, "REDACTED"))
-            .unwrap_or_else(|| constants::UNISWAP_V2_SUBGRAPH_URL.to_string())
-    });
+    let subgraph_url = std::env::var("SUBGRAPH_URL")
+        .ok()
+        .or_else(|| config.uniswap_v2_subgraph_id
+            .map(|id| constants::build_subgraph_url(id, "REDACTED")))
+        .or_else(|| (chain == Chain::Ethereum).then(|| constants::UNISWAP_V2_SUBGRAPH_URL.to_string()));
 
-    let v3_subgraph_url = std::env::var("V3_SUBGRAPH_URL").unwrap_or_else(|_| {
-        config.uniswap_v3_subgraph_id
-            .map(|id| constants::build_subgraph_url(id, "REDACTED"))
-            .unwrap_or_else(|| constants::UNISWAP_V3_SUBGRAPH_URL.to_string())
-    });
+    let v3_subgraph_url = std::env::var("V3_SUBGRAPH_URL")
+        .ok()
+        .or_else(|| config.uniswap_v3_subgraph_id
+            .map(|id| constants::build_subgraph_url(id, "REDACTED")))
+        .or_else(|| (chain == Chain::Ethereum).then(|| constants::UNISWAP_V3_SUBGRAPH_URL.to_string()));
     
     let velodrome_subgraph_url = std::env::var("VELODROME_SUBGRAPH_URL").unwrap_or_else(|_| {
         config.velodrome_subgraph_id
@@ -366,8 +370,12 @@ async fn main() {
         .unwrap_or(weth_address);
 
     let mut engine = Engine::new(provider);
-    engine.add_discovery(AnyDiscovery::UniswapV2(UniswapV2Discovery::new(&subgraph_url)));
-    engine.add_discovery(AnyDiscovery::UniswapV3(UniswapV3Discovery::new(&v3_subgraph_url)));
+    if let Some(subgraph_url) = subgraph_url {
+        engine.add_discovery(AnyDiscovery::UniswapV2(UniswapV2Discovery::new(&subgraph_url)));
+    }
+    if let Some(v3_subgraph_url) = v3_subgraph_url {
+        engine.add_discovery(AnyDiscovery::UniswapV3(UniswapV3Discovery::new(&v3_subgraph_url)));
+    }
     
     if !velodrome_subgraph_url.is_empty() {
         engine.add_discovery(AnyDiscovery::Velodrome(VelodromeDiscovery::new(&velodrome_subgraph_url)));
@@ -458,5 +466,16 @@ async fn main() {
         Err(e) => {
             eprintln!("Engine flow failed: {}", e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sonic_cli_chain_name_round_trips() {
+        assert_eq!(parse_chain("sonic"), Chain::Sonic);
+        assert_eq!(parse_chain("SONIC"), Chain::Sonic);
     }
 }

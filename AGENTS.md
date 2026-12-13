@@ -10,7 +10,7 @@
 
 ## Run
 - `cargo run --bin arlanda` — connects to Ethereum mainnet via endpoints in `src/constants.rs`. Requires no env vars by default (API keys are in code for Alchemy/DRPC/Tenderly).
-- Env vars: `CHAIN` (ethereum|arbitrum|optimism|base|polygon), `SUBGRAPH_URL`, `V3_SUBGRAPH_URL`, `PROFIT_TOKEN`.
+- Env vars: `CHAIN` (ethereum|arbitrum|optimism|base|polygon|sonic), `SUBGRAPH_URL`, `V3_SUBGRAPH_URL`, `PROFIT_TOKEN`. Sonic defaults to the public `https://rpc.soniclabs.com` endpoint.
 - Subgraph gateways embed a hardcoded API key (`REDACTED`); override via env or constants.
 
 ## Architecture
