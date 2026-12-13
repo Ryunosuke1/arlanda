@@ -421,6 +421,17 @@ pub const MONAD_PANCAKE_V3_QUOTER_V2: Address = address!("B048Bbc1Ee6b733FFfCFb9
 /// verified on-chain 2026-12-13: bytecode 8,314 B, `factory()` = Factory CL
 /// 0x30Db…D9CB, live WMON/USDC fee-500 quote returned).
 pub const MONAD_OCTOSWAP_V3_QUOTER_V2: Address = address!("F27Ba2b4ee5580Cb2A14FDF98CB981FF0ae149F4");
+/// Official Uniswap V3 QuoterV2 on Monad (verified on-chain 2026-12-13:
+/// `factory()` = 0x204f…0498, live WMON/USDC quote returned).
+pub const MONAD_UNISWAP_V3_QUOTER_V2: Address = address!("661E93cca42AfacB172121EF892830cA3b70F08d");
+// V3 factories on Monad — used to verify GeckoTerminal-enumerated pool
+// candidates on-chain (`factory()` must match). Each confirmed 2026-12-14
+// via the venue quoter's `factory()` and/or a live pool's `factory()`.
+pub const MONAD_UNISWAP_V3_FACTORY: Address = address!("204FAca1764B154221e35c0d20aBb3c525710498");
+pub const MONAD_PANCAKE_V3_FACTORY: Address = address!("0BFbCF9fa4F9c56B0F40a671Ad40E0805A091865");
+pub const MONAD_OCTOSWAP_V3_FACTORY: Address = address!("30Db57a29acf3641dfC3885af2e5F1f5a408d9CB");
+pub const MONAD_SWYRL_V3_FACTORY: Address = address!("02a898F85a6984213Ac6d2577ff3406394172abf");
+pub const MONAD_PANGOLIN_V3_FACTORY: Address = address!("44805F92db5bb31B54632A55fC4b2b7E885B0e0e");
 
 pub const MONAD_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Monad,
@@ -436,29 +447,28 @@ pub const MONAD_CONFIG: ChainConfig = ChainConfig {
         "wss://rpc.monad.xyz",
         "https://monad-mainnet.drpc.org",
     ],
-    // Subgraph discovery (The Graph decentralized network) — verified, queryable
-    // IDs on the WMON/USDC/WETH universe. On-chain factory scans were impractical
-    // here (Monad's ~5M-block range took ~1h on the public RPC and Uniswap V3 had
-    // zero pools). These minimal-schema v3 subgraphs lack `totalValueLockedUSD`,
-    // so UniswapV3Discovery auto-falls back to ordering by `liquidity`. Set a low
-    // V3_MIN_TVL on Monad (the TVL filter only applies to schemas that have it,
-    // e.g. Pangolin).
+    // Discovery: GeckoTerminal pool enumeration + on-chain factory
+    // verification (see discovery::geckoterminal_v3). The previous subgraph
+    // IDs (pancake 3HDDn1…, swyrl 6PzPWp…, pangolin 4DYq4V…, octo Av8Vjm…)
+    // all died with "subgraph not found: no allocations", and eth_getLogs is
+    // capped at 100 blocks/request on the public RPC and dRPC free tier
+    // (measured 2026-12-14; head ~130.5M), so a PoolCreated scan is ~1M
+    // requests — impractical. GeckoTerminal only enumerates candidates;
+    // factory/token/fee/decimals are read on-chain.
     dexes: &[
         // Quoters verified on-chain 2026-12-13 (bytecode, `factory()` match,
         // live WMON/USDC quoteExactInputSingle). Without them the pool default
         // is the mainnet QuoterV2, whose Monad code is not a quoter, so every
         // V3 validation eth_call fails (same failure as Sepolia pre-PR #51).
-        DexEntry::with_env("pancakeswap_v3", DexFamily::UniswapV3, "3HDDn1pVbPkeBYY78wgxC7KManzoPC3xNUgU89ta5rVL", Some(MONAD_PANCAKE_V3_QUOTER_V2), "PANCAKE_V3_SUBGRAPH_URL"),
+        DexEntry::geckoterminal_v3("uniswap_v3", "monad/uniswap-v3-monad", MONAD_UNISWAP_V3_FACTORY, Some(MONAD_UNISWAP_V3_QUOTER_V2)),
+        DexEntry::geckoterminal_v3("pancakeswap_v3", "monad/pancakeswap-v3-monad", MONAD_PANCAKE_V3_FACTORY, Some(MONAD_PANCAKE_V3_QUOTER_V2)),
+        DexEntry::geckoterminal_v3("octoswap_v3", "monad/octoswap-cl", MONAD_OCTOSWAP_V3_FACTORY, Some(MONAD_OCTOSWAP_V3_QUOTER_V2)),
         // Swyrl / Pangolin (Monad) quoters: no official source found
-        // 2026-12-13, left None (unverifiable) rather than guessed.
-        DexEntry::with_env("swyrl_v3", DexFamily::UniswapV3, "6PzPWpUDhnxo6YQ981eQgZeCxvEHDvna6GYYmD8bscbR", None, "SWYRL_V3_SUBGRAPH_URL"),
-        DexEntry::with_env("pangolin_v3", DexFamily::UniswapV3, "4DYq4VfA9qnjo2HD8nMFyCn1gov8YmbZ1JnEYk9ELFGu", None, "PANGOLIN_V3_SUBGRAPH_URL"),
-        DexEntry::with_env("octoswap_v3", DexFamily::UniswapV3, "Av8VjmhkXkj3kGoMxA2HyiMFqpY9QAXkozCvpEVL8GAn", Some(MONAD_OCTOSWAP_V3_QUOTER_V2), "OCTO_V3_SUBGRAPH_URL"),
-        // Official Uniswap V3 (factory 0x204f…0498, QuoterV2 0x661e…f08d,
-        // both verified on-chain with live pools/quotes 2026-12-13) is NOT
-        // wired: no verified subgraph ID, and on-chain PoolCreated scan from
-        // factory deploy block 29,255,827 to head ~130M is impractical on
-        // public RPC (same reason as the subgraph choice above).
+        // 2026-12-13/14, left None (unverifiable) rather than guessed — the
+        // registry skips quoter-less entries, so these activate as soon as a
+        // verified quoter is wired here.
+        DexEntry::geckoterminal_v3("swyrl_v3", "monad/swyrl-cl", MONAD_SWYRL_V3_FACTORY, None),
+        DexEntry::geckoterminal_v3("pangolin_v3", "monad/pangolin-v3-monad", MONAD_PANGOLIN_V3_FACTORY, None),
     ],
 };
 
