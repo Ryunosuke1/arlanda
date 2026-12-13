@@ -1,6 +1,7 @@
 use alloy::primitives::{address, Address};
 use std::collections::HashSet;
 use crate::engine::Chain;
+use crate::registry::{DexEntry, DexFamily};
 
 /// Configuration for a specific blockchain network.
 #[derive(Debug, Clone, Copy)]
@@ -12,18 +13,14 @@ pub struct ChainConfig {
     pub usds: Option<Address>,
     /// Optional sUSDS address for Sky Protocol
     pub susds: Option<Address>,
-    /// Subgraph ID for Uniswap V2 (Decentralized Gateway)
-    pub uniswap_v2_subgraph_id: Option<&'static str>,
-    /// Subgraph ID for Uniswap V3 (Decentralized Gateway)
-    pub uniswap_v3_subgraph_id: Option<&'static str>,
-    /// Subgraph ID for Velodrome (Decentralized Gateway)
-    pub velodrome_subgraph_id: Option<&'static str>,
-    /// Liquidity Book LBFactory address for this chain.
-    pub liquidity_book_factory: Option<Address>,
-    /// Chainlink Feed Registry address (primarily Ethereum)
-    pub chainlink_feed_registry: Option<Address>,
     /// Default RPC endpoints for this chain
     pub default_rpc_endpoints: &'static [&'static str],
+    /// The chain's DEX deployments — the single source of truth for discovery.
+    /// Onboard a minor-chain fork by adding a [`DexEntry`] row here: no new code,
+    /// as long as it's a known [`DexFamily`](crate::registry::DexFamily). Each
+    /// entry's subgraph URL resolves from its `env_override` (if set) else its
+    /// `subgraph_id`. Built into discoveries by [`crate::registry::build_discoveries`].
+    pub dexes: &'static [DexEntry],
 }
 
 // --- Ethereum Mainnet ---
@@ -31,17 +28,35 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Ethereum,
     weth: address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"),
     usdc: address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"),
-    usds: Some(address!("dc035d45d973E3EC169d22766439399F43e44331")),
+    usds: Some(address!("dC035D45d973E3EC169d2276DDab16f1e407384F")),
     susds: Some(address!("a3931d71877C0E7a3148CB7Eb4463524FEc27fbD")),
-    uniswap_v2_subgraph_id: Some("A3Np3RQbaBA6oKJgiwDJeo5T3zrYfGHPWFYayMwtNDum"),
-    uniswap_v3_subgraph_id: Some("5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV"),
-    velodrome_subgraph_id: None,
-    liquidity_book_factory: None,
-    chainlink_feed_registry: Some(address!("47Fb2585D2C56Fe188D0E6ec628a38b74fCeeeDf")),
     default_rpc_endpoints: &[
         "https://eth-mainnet.g.alchemy.com/v2/REDACTED",
         "https://lb.drpc.live/ethereum/REDACTED",
         "https://mainnet.gateway.tenderly.co/REDACTED",
+    ],
+    dexes: &[
+        DexEntry::with_env("uniswap_v2", DexFamily::UniswapV2, "A3Np3RQbaBA6oKJgiwDJeo5T3zrYfGHPWFYayMwtNDum", None, "SUBGRAPH_URL"),
+        DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV", None, "V3_SUBGRAPH_URL"),
+        DexEntry::with_env("uniswap_v4", DexFamily::UniswapV4, "DiYPVdygkfjDWhbxGSqAQxwBKmfKnkWQojqeM2rkLb3G", None, "V4_SUBGRAPH_URL"),
+        // SushiSwap — V2 enumerated on-chain (fast); V3 via Messari subgraph.
+        // Each carries its own swap router so the execution leg hits Sushi's pool.
+        DexEntry::onchain_v2("sushiswap_v2", SUSHISWAP_V2_FACTORY).with_router(SUSHISWAP_V2_ROUTER),
+        DexEntry::with_env("sushiswap_v3", DexFamily::UniswapV3Messari, SUSHISWAP_V3_SUBGRAPH_ID, Some(SUSHISWAP_V3_QUOTER_V2), "SUSHI_V3_SUBGRAPH_URL").with_router(SUSHISWAP_V3_ROUTER),
+        // Sky + Spark: fixed-rate PSM (USDS/DAI ↔ USDC 1:1) and ERC-4626 savings
+        // vault legs (sUSDS↔USDS, sDAI↔DAI). Synthetic — no subgraph/factory.
+        DexEntry::sky("sky_spark"),
+        // Balancer V2 weighted pools — listed via the Balancer GraphQL API.
+        DexEntry::balancer("balancer_v2", BALANCER_V2_VAULT),
+        // Curve StableSwap-NG — on-chain factory enumeration (crvUSD/USDe/GHO/…).
+        DexEntry::curve_onchain("curve_stableswap_ng", CURVE_STABLE_NG_FACTORY),
+        // Curve Tricrypto-NG (CryptoSwap) — WETH/WBTC/USDT/crvUSD volatile pools.
+        DexEntry::curve_crypto_onchain("curve_tricrypto_ng", CURVE_TRICRYPTO_NG_FACTORY),
+        // PancakeSwap V3 (on-chain PoolCreated scan; quoter is Uniswap-compatible)
+        // + thin UniswapV2 forks (ShibaSwap, Fraxswap), each with its swap router.
+        DexEntry::onchain_v3("pancakeswap_v3", PANCAKESWAP_V3_FACTORY, PANCAKESWAP_V3_QUOTER_V2, PANCAKESWAP_V3_FROM_BLOCK).with_router(PANCAKESWAP_V3_ROUTER),
+        DexEntry::onchain_v2("shibaswap", SHIBASWAP_FACTORY).with_router(SHIBASWAP_ROUTER),
+        DexEntry::onchain_v2("fraxswap_v2", FRAXSWAP_V2_FACTORY).with_router(FRAXSWAP_V2_ROUTER),
     ],
 };
 
@@ -52,14 +67,13 @@ pub const ARBITRUM_CONFIG: ChainConfig = ChainConfig {
     usdc: address!("af88d065e77c8cC2239327C5EDb3A432268e5831"),
     usds: None,
     susds: None,
-    uniswap_v2_subgraph_id: None, // V2 is not prominent on Arbitrum
-    uniswap_v3_subgraph_id: Some("FQ6JYszEKApsBpAmiHesRsd9Ygc6mzmpNRANeVQFYoVX"),
-    velodrome_subgraph_id: None,
-    liquidity_book_factory: None,
-    chainlink_feed_registry: Some(address!("47Fb2585D2C56Fe188D0E6ec628a38b74fCeeeDf")), // Arbitrum has a registry
     default_rpc_endpoints: &[
         "https://arb-mainnet.g.alchemy.com/v2/REDACTED",
         "https://arbitrum.drpc.live/arbitrum/REDACTED",
+    ],
+    dexes: &[
+        // V2 is not prominent on Arbitrum.
+        DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "FQ6JYszEKApsBpAmiHesRsd9Ygc6mzmpNRANeVQFYoVX", None, "V3_SUBGRAPH_URL"),
     ],
 };
 
@@ -70,33 +84,339 @@ pub const OPTIMISM_CONFIG: ChainConfig = ChainConfig {
     usdc: address!("0b2C639c533813f4Aa9D7837CAf62653d097Ff85"),
     usds: None,
     susds: None,
-    uniswap_v2_subgraph_id: None,
-    uniswap_v3_subgraph_id: Some("Cghf4LfVqPiFw6fp6Y5X5Ubc8UpmUhSfJL82zwiBFLaj"),
-    velodrome_subgraph_id: Some("BsBDqDf6rJJyxKACZrCHAa8Gaf384cmL2hxfLaDuB8XM"),
-    liquidity_book_factory: None,
-    chainlink_feed_registry: None,
+    // 5 endpoints → alloy FallbackLayer load-balances the heavy refresh/validation
+    // burst across them and routes around throttled ones. The 3 public ones below
+    // are verified to answer eth_getLogs (needed for incremental refresh); keyed
+    // Alchemy + dRPC lead for throughput. RPC_URLS (csv) overrides at runtime.
     default_rpc_endpoints: &[
         "https://opt-mainnet.g.alchemy.com/v2/REDACTED",
         "https://optimism.drpc.live/optimism/REDACTED",
         "https://mainnet.optimism.io",
+        "https://optimism-rpc.publicnode.com",
+        "https://op-pokt.nodies.app",
+    ],
+    dexes: &[
+        DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "Cghf4LfVqPiFw6fp6Y5X5Ubc8UpmUhSfJL82zwiBFLaj", None, "V3_SUBGRAPH_URL"),
+        DexEntry::with_env("uniswap_v4", DexFamily::UniswapV4, "6RBtsmGUYfeLeZsYyxyKSUiaA6WpuC69shMEQ1Cfuj9u", None, "V4_SUBGRAPH_URL"),
+        DexEntry::with_env("velodrome_slipstream", DexFamily::Slipstream, "BsBDqDf6rJJyxKACZrCHAa8Gaf384cmL2hxfLaDuB8XM", None, "VELODROME_SUBGRAPH_URL"),
+        DexEntry::with_env("velodrome_v2", DexFamily::SolidlyV2, "A4Y1A82YhSLTn998BVVELC8eWzhi992k4ZitByvssxqA", None, "VELODROME_V2_SUBGRAPH_URL"),
     ],
 };
 
 // --- Base ---
+/// Uniswap V3 on Base — canonical QuoterV2 + SwapRouter02 (both verified on-chain
+/// to carry code at chainId 0x2105). Used by the Messari-schema V3 discovery for
+/// accurate on-chain quotes (the Base V3 subgraph's TVL field is unreliable).
+pub const BASE_UNIV3_QUOTER_V2: Address   = address!("3d4e44eb1374240ce5f1b871ab261cd16335b76a");
+pub const BASE_UNIV3_SWAP_ROUTER: Address = address!("2626664c2603336e57b271c5c0b26f421741e481");
+/// Aerodrome PoolFactory (Solidly vAMM/sAMM) on Base — ~28k pools, enumerated
+/// on-chain (no usable subgraph for the basic pools). Cap the scan to the most
+/// recent N with SOLIDLY_MAX_POOLS, or the uncapped scan will hammer the RPC.
+pub const AERODROME_POOL_FACTORY: Address = address!("420dd381b31aef6683db6b902084cb0ffece40da");
+
 pub const BASE_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Base,
     weth: address!("4200000000000000000000000000000000000006"),
     usdc: address!("833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"),
     usds: None,
     susds: None,
-    uniswap_v2_subgraph_id: None,
-    uniswap_v3_subgraph_id: Some("FUbEPQw1oMghy39fwWBFY5fE6MXPXZQtjncQy2cXdrNS"),
-    velodrome_subgraph_id: None,
-    liquidity_book_factory: None,
-    chainlink_feed_registry: None,
+    // The keyed Alchemy app does NOT have Base enabled and base.drpc.live was
+    // unresponsive — both removed. These three public endpoints each answer
+    // eth_chainId=0x2105 (8453) and eth_getCode (verified). RPC_URLS (csv) overrides.
     default_rpc_endpoints: &[
-        "https://base-mainnet.g.alchemy.com/v2/REDACTED",
-        "https://base.drpc.live/base/REDACTED",
+        "https://mainnet.base.org",
+        "https://base.publicnode.com",
+        "https://base-rpc.publicnode.com",
+    ],
+    dexes: &[
+        // Aerodrome Slipstream (CL) — ~90% of Base concentrated-liquidity volume.
+        // The "Aerodrome Base Full" subgraph uses the Uniswap-V3 schema (no
+        // `tickSpacing` field); the Slipstream discovery detects that and falls back
+        // to a tickSpacing-less query, defaulting the spacing downstream (only the
+        // execution leg consumes it — CL quoting is off-chain from sqrtPrice/liquidity).
+        DexEntry::with_env("aerodrome_slipstream", DexFamily::Slipstream, "GENunSHWLBXm59mBSgPzQ8metBEp9YDfdqwFr91Av1UM", None, "VELODROME_SUBGRAPH_URL"),
+        // Uniswap V3 on Base — only a Messari-schema subgraph (`liquidityPools`) is
+        // queryable on the gateway, so use the Messari family + on-chain QuoterV2 for
+        // accurate quotes, and carry SwapRouter02 for the execution leg.
+        DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3Messari, "FUbEPQw1oMghy39fwWBFY5fE6MXPXZQtjncQy2cXdrNS", Some(BASE_UNIV3_QUOTER_V2), "V3_SUBGRAPH_URL").with_router(BASE_UNIV3_SWAP_ROUTER),
+        // Aerodrome basic (Solidly vAMM/sAMM) — no usable subgraph, so enumerate the
+        // PoolFactory on-chain. ~28k pools: SOLIDLY_MAX_POOLS caps the scan to the
+        // most-recent N (where meme pairs live). This is where most Base meme
+        // liquidity actually sits (the CL subgraph above is blue-chip).
+        DexEntry::onchain_solidly("aerodrome_v2", AERODROME_POOL_FACTORY),
+    ],
+};
+
+// --- Avalanche C-Chain ---
+pub const AVALANCHE_LB_FACTORY: Address = address!("8e42f2F4101563bF679975178e880FD87d3eFd4e");
+pub const AVALANCHE_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Avalanche,
+    weth: address!("B31f66AA3C1e785363F0875A1B74E27b85FD66c7"),
+    usdc: address!("A7D7079b0FEaD91F3e65f86E8915Cb59C1a4C664"),
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://api.avax.network/ext/bc/C/rpc"],
+    dexes: &[DexEntry::liquidity_book("trader_joe_liquidity_book", AVALANCHE_LB_FACTORY)],
+};
+
+// --- Mantle ---
+pub const MANTLE_LB_FACTORY: Address = address!("a6630671775c4EA2743840F9A5016dCf2A104054");
+pub const MANTLE_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Mantle,
+    weth: address!("78c1b0c915c4faa5fffa6cabf0219da63d7f4cb8"),
+    usdc: address!("201EBa5CC46D216Ce6DC03F6a759e8E766e956aE"),
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://rpc.mantle.xyz"],
+    dexes: &[DexEntry::liquidity_book("merchant_moe_liquidity_book", MANTLE_LB_FACTORY)],
+};
+
+// --- ZKsync Era (chain 324) ---
+// UniV2-fork factories (verified on-chain: factory() reverse-lookup from live
+// WETH/USDC.e pools; each answers allPairsLength()/allPairs() + getReserves()).
+// Multicall3 is at the canonical address on ZKsync, so on-chain enumeration works.
+// SyncSwap (largest TVL) uses a non-standard vault interface — wired separately.
+pub const ZKSYNC_KOI_FACTORY: Address     = address!("40be1cba6c5b47cdf9da7f963b6f761f4c60627d");
+pub const ZKSYNC_SPACEFI_FACTORY: Address = address!("0700fb51560cfc8f896b2c812499d17c5b0bf6a7");
+pub const ZKSYNC_GEMSWAP_FACTORY: Address = address!("065c8703132f2a38be3d2dbf7be6be455930560c");
+// PancakeSwap V3 on ZKsync (UniV3 fork; all addresses verified on-chain by name).
+// Discovered via SUBGRAPH (the on-chain PoolCreated scan spans 62M+ blocks and overruns
+// public-RPC eth_getLogs limits — unstable: hangs or returns 0). The Graph decentralized
+// network hosts "exchange v3 zksync" (standard Uniswap-V3 schema: pools{token0,token1,
+// feeTier,...}); same QuoterV2 as Uniswap V3, fee tiers 100/500/2500/10000. Resolved with
+// the baked gateway key; override the endpoint with ZKSYNC_PANCAKE_V3_SUBGRAPH if desired.
+pub const ZKSYNC_PANCAKESWAP_V3_FACTORY: Address   = address!("1bb72e0cbbea93c08f535fc7856e0338d7f7a8ab");
+pub const ZKSYNC_PANCAKESWAP_V3_QUOTER_V2: Address = address!("3d146fce6c1006857750cbe8af44f76a28041ccc");
+pub const ZKSYNC_PANCAKESWAP_V3_FROM_BLOCK: u64    = 8_639_214;
+// The Graph decentralized-network subgraph id for PancakeSwap V3 on ZKsync Era.
+pub const ZKSYNC_PANCAKESWAP_V3_SUBGRAPH_ID: &str  = "3dKr3tYxTuwiRLkU9vPj3MvZeUmeuGgWURbFC72ZBpYY";
+// SyncSwap — ZKsync's largest DEX ($23M+). Vault-based; enumerated from its global
+// PoolMaster (poolsLength/pools(i)). poolType 1=classic→UniswapV2, 2=stable→Solidly.
+pub const ZKSYNC_SYNCSWAP_MASTER: Address = address!("bb05918e9b4ba9fe2c8384d223f0844867909ffb");
+// iZiSwap (iZUMi) on ZKsync — a Discretized-Liquidity (point-based CL) AMM, #2 by
+// volume on the chain. Discovered via the iZUMi ZKsync subgraph (free Studio
+// endpoint; izumi-fork schema pools{tokenX,tokenY,feeTier}); exact amount-out via
+// the Quoter (no-limit variant). Factory 0x575Bfc57…6957 (unused — subgraph lists pools).
+pub const ZKSYNC_IZISWAP_QUOTER: Address = address!("30c089574551516e5f1169c32c6d429c92bf3cd7");
+pub const ZKSYNC_IZUMI_SUBGRAPH: &str = "https://api.studio.thegraph.com/query/24334/izumi-zksync-subgraph/version/latest";
+// Maverick V2 on ZKsync — bin AMM. Factory enumeration + MaverickV2Quoter.calculateSwap.
+pub const ZKSYNC_MAVERICK_V2_FACTORY: Address = address!("7a6902af768a06bdfab4f076552036bf68d1dc56");
+pub const ZKSYNC_MAVERICK_V2_QUOTER: Address  = address!("3e1c4b57c9d9624f2841f07c6328d3c25ca30c79");
+
+pub const ZKSYNC_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Zksync,
+    weth: address!("5aea5775959fbc2557cc8789bc1bf90a239d9a91"),
+    // USDC.e (bridged) — the unit every listed pool quotes in. Native USDC exists
+    // too but the deep liquidity / the cross-DEX dislocations are on USDC.e.
+    usdc: address!("3355df6d4c9c3035724fd0e3914de96a5a83aaf4"),
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &[
+        "https://mainnet.era.zksync.io",
+        "https://zksync.drpc.org",
+    ],
+    dexes: &[
+        DexEntry::onchain_v2("koi", ZKSYNC_KOI_FACTORY),
+        DexEntry::onchain_v2("spacefi", ZKSYNC_SPACEFI_FACTORY),
+        DexEntry::onchain_v2("gemswap", ZKSYNC_GEMSWAP_FACTORY),
+        // PancakeSwap V3 via subgraph (UniV3 family + ZKsync QuoterV2). The on-chain
+        // PoolCreated scan is unstable on public RPCs (62M-block range), so we use the
+        // decentralized-network subgraph; ZKSYNC_PANCAKE_V3_SUBGRAPH overrides the URL.
+        DexEntry::with_env("pancakeswap_v3", DexFamily::UniswapV3, ZKSYNC_PANCAKESWAP_V3_SUBGRAPH_ID, Some(ZKSYNC_PANCAKESWAP_V3_QUOTER_V2), "ZKSYNC_PANCAKE_V3_SUBGRAPH"),
+        DexEntry::syncswap("syncswap", ZKSYNC_SYNCSWAP_MASTER),
+        // iZiSwap (iZUMi DL-AMM, #2 by volume) — subgraph + eth_call Quoter. Custom
+        // CL pool type (AnyPool::IziSwap); V3-style virtual reserves for cycle-finding.
+        DexEntry::izumi("iziswap", ZKSYNC_IZUMI_SUBGRAPH, ZKSYNC_IZISWAP_QUOTER, "ZKSYNC_IZUMI_SUBGRAPH"),
+        // Maverick V2 (bin AMM) — on-chain factory enumeration + calculateSwap Quoter.
+        DexEntry::maverick("maverick_v2", ZKSYNC_MAVERICK_V2_FACTORY, ZKSYNC_MAVERICK_V2_QUOTER),
+    ],
+};
+
+// --- Circle Arc testnet (chain id 5042002, EVM L1) ---
+// Plain EVM (alloy/Multicall3/revm all work) — wired like ZKsync's on-chain
+// factory venues, NO EraVM caveat. Monitor-only (no execution path). Multicall3
+// is at the canonical address. USDC is the native gas token, exposed as a 6-dec
+// ERC-20 at 0x3600…0000; EURC (0x89b5…d72a, 6 dec) is the most-traded base.
+//
+// DEX #1: a UniswapV2 fork (factory verified on-chain — pools answer
+// factory()/token0()/token1(), emit standard Sync/Swap). Enumerated via
+// allPairsLength/allPairs (no log scan), so V2 discovery is robust.
+//
+// DEX #2: "Synthra" — a UniswapV3 fork (factory verified on-chain:
+// SynthraV3Factory, pools answer factory()/token0()/token1()/fee(), fee tier
+// 3000, standard V3 Swap). Its QuoterV2 is UNVERIFIED: the explorer name-search
+// surfaces several QuoterV2/SwapRouter contracts but none whose factory() returns
+// the Synthra factory, and the factory's deploy era (~block 8.2M) is too deep to
+// page the deployer's tx history to. So the quoter is left env-overridable via
+// `ARC_V3_QUOTER` (set it to the verified Synthra QuoterV2 to enable exact V3
+// quotes; discovery/PoolCreated scan runs regardless).
+//
+// `eth_getLogs` is capped at a 10k-block range on Arc; `onchain_v3` already pages
+// in 10k chunks. The chain head is ~45.7M and the V3 factory deployed at block
+// 8_195_415, so a from-deploy scan is ~3.7k windows (slow but correct). For a fast
+// partial scan set `V3_FROM_BLOCK=<head-N>` (e.g. head-200000). V2 needs no scan.
+// arc_v2 is "AxphaAMMFactory" (verified on Blockscout) — a UniswapV2 fork, NOT
+// UnitFlow. arc_v3 is "SynthraV3Factory". UnitFlow is a wholly separate DEX
+// (its own V2.5/V3 forks) wired below; no double-wiring.
+pub const ARC_V2_FACTORY: Address      = address!("63830a168bba4bdfc7b83e17b462d1ae86f9ce0a");
+pub const ARC_V3_FACTORY: Address      = address!("0fb6eeda6e90e90797083861a75d15752a27f59c");
+/// SynthraV3Factory deploy block (verified via the factory's creation tx on the
+/// Blockscout explorer) — the correct lower bound for the PoolCreated scan.
+pub const ARC_V3_FROM_BLOCK: u64       = 8_195_415;
+/// Arc USDC — native gas token, ERC-20 interface, **6 decimals** (NOT 18). Base
+/// + profit token. The `PROFIT_TOKEN` env can swap in EURC for testing.
+pub const ARC_USDC: Address            = address!("3600000000000000000000000000000000000000");
+/// Arc EURC (6 decimals) — the most-traded base in the live pools.
+pub const ARC_EURC: Address            = address!("89b50855aa3be2f677cd6303cec089b5f319d72a");
+
+// --- Curve on Arc testnet (verified LIVE + active: 2807 StableSwap + 320
+// CryptoSwap exchange logs / 10k blocks via on-chain probe) ---
+// Both factories enumerate via `pool_count()` + `pool_list(i)` (no event scan,
+// so no from_block needed). The exact get_dy gate runs on-chain per pool.
+//
+// StableSwap-NG factory (verified, Blockscout name "factory"): pools answer
+// `coins(i)`/`A()`/int128 `get_dy`; `get_coins(pool)` returns a dynamic
+// `address[]` — exactly the shape CurveStableNgFactoryDiscovery reads. The NG
+// pools (e.g. 0x269b…fcfe, 0x74d8…25d4, 0x86e5…2474) do NOT expose `factory()`;
+// this is the deployer that created them (pool_count() = 0xb70 ≈ 2928 pools).
+pub const ARC_CURVE_STABLE_NG_FACTORY: Address = address!("8271e06E5887FE5ba05234f5315c19f3Ec90E8aD");
+// CryptoSwap factory (verified: pool 0x05b2…84de's factory() returns it).
+// It is **Twocrypto-NG**, not Tricrypto: `get_coins(pool)` returns a fixed
+// `address[2]` (2 words, no array header) and `coins(2)` reverts → 2-coin pools.
+// pool_count() = 0x20f ≈ 527 pools; crypto get_dy is uint256-indexed.
+pub const ARC_CURVE_TWOCRYPTO_NG_FACTORY: Address = address!("e7fbd704b938cb8fe26313c3464d4b7b7348c88c");
+
+// --- UnitFlow Finance on Arc testnet (multi-AMM DEX, app.unitflow.finance) ---
+// Distinct from arc_v2 (Axpha) / arc_v3 (Synthra). Addresses from
+// docs.unitflow.finance/docs/dev/contracts, each verified on-chain.
+//
+// V2.5 factory "ArcFlowV25Factory" (verified): standard allPairsLength()/
+// allPairs(i) UniV2 enumeration (allPairsLength = 0x63d1 ≈ 25553 pairs).
+pub const ARC_UNITFLOW_V2_FACTORY: Address = address!("d67F63A4F26a497b364d1C82e6747Aec8B5743a5");
+// V3 factory "UnitFlowV3Factory" (verified): UniV3 fork — feeAmountTickSpacing
+// 500→10, 3000→60. Its Quoter (below) is VERIFIED — Quoter.factory() returns
+// this factory, so exact V3 quotes are enabled by default (unlike Synthra).
+pub const ARC_UNITFLOW_V3_FACTORY: Address = address!("Ab6A8AAb7d490007634ef59d424b5d89688a1971");
+// UnitFlow V3 Quoter (verified: factory() == ARC_UNITFLOW_V3_FACTORY).
+pub const ARC_UNITFLOW_V3_QUOTER: Address  = address!("121aeB6DEf00F6F67665008CaC1C19805886ed1a");
+// UnitFlowV3Factory deploy block (creation tx 0xbb78…b16e on Blockscout) — the
+// lower bound for the 10k-paged PoolCreated scan (head ~45.7M → ~1.2k windows).
+pub const ARC_UNITFLOW_V3_FROM_BLOCK: u64  = 34_039_102;
+
+pub const ARC_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Arc,
+    // Arc has no WETH; USDC (native gas token) is the unit every pool quotes in.
+    weth: ARC_USDC,
+    usdc: ARC_USDC,
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://rpc.testnet.arc.network"],
+    dexes: &[
+        // UniswapV2 fork — robust on-chain allPairs enumeration (no log scan).
+        DexEntry::onchain_v2("arc_v2", ARC_V2_FACTORY),
+        // Synthra V3 fork — PoolCreated scan (10k-chunk paged). QuoterV2 UNVERIFIED:
+        // supply it via ARC_V3_QUOTER to enable exact V3 quotes. Discovery runs
+        // without it; without a quoter the V3 leg is skipped at build_discoveries.
+        DexEntry::onchain_v3_env("arc_v3", ARC_V3_FACTORY, None, ARC_V3_FROM_BLOCK, "ARC_V3_QUOTER"),
+        // Curve StableSwap-NG — factory enumeration (pool_count/pool_list, no scan).
+        // int128 get_dy gate; 2-coin pools only. EURC/USDC/arc-token stable pairs.
+        DexEntry::curve_onchain("arc_curve_stableswap_ng", ARC_CURVE_STABLE_NG_FACTORY),
+        // Curve Twocrypto-NG (CryptoSwap, 2-coin) — factory enumeration. uint256
+        // get_dy gate; emits the single [0,1] crypto pair per pool.
+        DexEntry::curve_twocrypto_onchain("arc_curve_twocrypto_ng", ARC_CURVE_TWOCRYPTO_NG_FACTORY),
+        // UnitFlow V2.5 fork — on-chain allPairs enumeration (no log scan).
+        DexEntry::onchain_v2("unitflow_v2", ARC_UNITFLOW_V2_FACTORY),
+        // UnitFlow V3 fork — PoolCreated scan (10k-chunk paged). Quoter VERIFIED
+        // (baked default), still overridable via UNITFLOW_V3_QUOTER.
+        DexEntry::onchain_v3_env("unitflow_v3", ARC_UNITFLOW_V3_FACTORY, Some(ARC_UNITFLOW_V3_QUOTER), ARC_UNITFLOW_V3_FROM_BLOCK, "UNITFLOW_V3_QUOTER"),
+    ],
+};
+
+// --- Monad (mainnet, chain id 143, ~400ms blocks, no global public mempool) ---
+// Verified addresses: Uniswap V3 (official) + OctoSwap V2/V3 (native). Discovery
+// is on-chain (factory enumeration) since no decentralized subgraph IDs are
+// published yet. Set WS_RPC_URL=wss://rpc1.monad.xyz (or a keyed endpoint) for the
+// event-driven mode — Monad's 400ms blocks make block-driven the right model
+// (there is no public mempool to watch for pending-tx MEV).
+pub const MONAD_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Monad,
+    weth: address!("3bd359C1119dA7Da1D913D1C4D2B7c461115433A"), // WMON
+    usdc: address!("754704Bc059F8C67012fEd69BC8A327a5aafb603"), // native USDC (Circle)
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &[
+        "https://rpc1.monad.xyz",
+        "https://rpc.monad.xyz",
+        "https://monad-mainnet.drpc.org",
+    ],
+    // Subgraph discovery (The Graph decentralized network) — verified, queryable
+    // IDs on the WMON/USDC/WETH universe. On-chain factory scans were impractical
+    // here (Monad's ~5M-block range took ~1h on the public RPC and Uniswap V3 had
+    // zero pools). These minimal-schema v3 subgraphs lack `totalValueLockedUSD`,
+    // so UniswapV3Discovery auto-falls back to ordering by `liquidity`. Set a low
+    // V3_MIN_TVL on Monad (the TVL filter only applies to schemas that have it,
+    // e.g. Pangolin).
+    dexes: &[
+        DexEntry::with_env("pancakeswap_v3", DexFamily::UniswapV3, "3HDDn1pVbPkeBYY78wgxC7KManzoPC3xNUgU89ta5rVL", None, "PANCAKE_V3_SUBGRAPH_URL"),
+        DexEntry::with_env("swyrl_v3", DexFamily::UniswapV3, "6PzPWpUDhnxo6YQ981eQgZeCxvEHDvna6GYYmD8bscbR", None, "SWYRL_V3_SUBGRAPH_URL"),
+        DexEntry::with_env("pangolin_v3", DexFamily::UniswapV3, "4DYq4VfA9qnjo2HD8nMFyCn1gov8YmbZ1JnEYk9ELFGu", None, "PANGOLIN_V3_SUBGRAPH_URL"),
+        DexEntry::with_env("octoswap_v3", DexFamily::UniswapV3, "Av8VjmhkXkj3kGoMxA2HyiMFqpY9QAXkozCvpEVL8GAn", None, "OCTO_V3_SUBGRAPH_URL"),
+    ],
+};
+
+// --- Unichain (mainnet, chain id 130, ~1s blocks, OP Stack L2) ---
+// Uniswap V2/V3/V4 are all native first-party deployments at the deterministic
+// `0x1f9840...0000000{2,3,4}` factory/PoolManager addresses. WETH follows the OP
+// Stack predeploy convention. V2/V3 discovery is on-chain (Uniswap factories are
+// genesis-pre-deployed here, so `from_block: 0` is correct; the `eth_getLogs`
+// chunker handles paging). V4 discovery is left to env override for now.
+pub const UNICHAIN_V2_FACTORY: Address      = address!("1f98400000000000000000000000000000000002");
+pub const UNICHAIN_V2_ROUTER02: Address     = address!("284f11109359a7e1306c3e447ef14d38400063ff");
+pub const UNICHAIN_V3_FACTORY: Address      = address!("1f98400000000000000000000000000000000003");
+pub const UNICHAIN_V3_SWAP_ROUTER02: Address = address!("73855d06De49d0fE4A9c42636Ba96c62da12FF9C");
+pub const UNICHAIN_V3_QUOTER_V2: Address    = address!("385A5cf5F83e99f7BB2852b6A19C3538b9FA7658");
+pub const UNICHAIN_V4_POOL_MANAGER: Address = address!("1f98400000000000000000000000000000000004");
+pub const UNICHAIN_V4_QUOTER: Address       = address!("333E3C607b141b18FF6De9F258db6e77fE7491e0");
+pub const UNICHAIN_V4_STATE_VIEW: Address   = address!("86e8631A016f9068C3F085faF484eE3F5fdee8f2");
+
+pub const UNICHAIN_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Unichain,
+    weth: address!("4200000000000000000000000000000000000006"), // WETH (OP Stack predeploy)
+    usdc: address!("078D782b760474a361dDA0AF3839290b0EF57AD6"), // native USDC (Circle)
+    usds: None,
+    susds: None,
+    // 5 endpoints → FallbackLayer load-balances the refresh/validation burst and
+    // routes around throttled ones. RPC_URLS (csv) overrides at runtime.
+    default_rpc_endpoints: &[
+        // Keyed dRPC (full-venue, no public throttling). Unichain has NO per-chain
+        // subdomain on drpc.live — use the load-balancer entry. Verified 2026-06.
+        "https://lb.drpc.live/unichain/REDACTED",
+        // Official public RPC (Uniswap-operated).
+        "https://mainnet.unichain.org",
+        // Verified public endpoints (answer eth_getLogs for incremental refresh).
+        "https://unichain-rpc.publicnode.com",
+        "https://unichain.gateway.tenderly.co",
+        // dRPC public (back-up; may 429 on heavy log scans).
+        "https://unichain.drpc.org",
+    ],
+    dexes: &[
+        // All three Uniswap deployments via The Graph decentralized network
+        // (Unichain-specific subgraph ids verified 2026-06, indexed up-to-date,
+        // no indexing errors). Subgraph is preferred over on-chain because:
+        //   - V2 has ~1.04M pairs; on-chain `allPairs` enumeration is ~5k+
+        //     multicall roundtrips and impractical on a public RPC.
+        //   - V3 PoolCreated scan from genesis is ~3 min wall clock vs ~3s
+        //     for the subgraph query.
+        // Each entry carries its execution router so swap legs route through
+        // the chain-specific deployment.
+        DexEntry::with_env("uniswap_v2", DexFamily::UniswapV2,
+            "8vvhJXc9Fi2xpc3wXtRpYrWVYfcxThU973HhBukmFh83", None, "SUBGRAPH_URL")
+            .with_router(UNICHAIN_V2_ROUTER02),
+        DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3,
+            "BCfy6Vw9No3weqVq9NhyGo4FkVCJep1ZN9RMJj5S32fX", Some(UNICHAIN_V3_QUOTER_V2), "V3_SUBGRAPH_URL")
+            .with_router(UNICHAIN_V3_SWAP_ROUTER02),
+        DexEntry::with_env("uniswap_v4", DexFamily::UniswapV4,
+            "EoCvJ5tyMLMJcTnLQwWpjAtPdn74PcrZgzfcT5bYxNBH", None, "V4_SUBGRAPH_URL"),
     ],
 };
 
@@ -107,43 +427,207 @@ pub const POLYGON_CONFIG: ChainConfig = ChainConfig {
     usdc: address!("3c499c542cEF5E3811e1192ce70d8cC03d5c3359"),
     usds: None,
     susds: None,
-    uniswap_v2_subgraph_id: Some("763927..."), // Placeholder
-    uniswap_v3_subgraph_id: Some("3hCPRGf4z88VC5rsBKU5AA9FBBq5nF3jbKJG7VZCbhjm"),
-    velodrome_subgraph_id: None,
-    liquidity_book_factory: None,
-    chainlink_feed_registry: None,
     default_rpc_endpoints: &[
         "https://polygon-mainnet.g.alchemy.com/v2/REDACTED",
         "https://polygon.drpc.live/polygon/REDACTED",
     ],
+    dexes: &[
+        DexEntry::with_env("uniswap_v2", DexFamily::UniswapV2, "763927...", None, "SUBGRAPH_URL"), // Placeholder id
+        DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "3hCPRGf4z88VC5rsBKU5AA9FBBq5nF3jbKJG7VZCbhjm", None, "V3_SUBGRAPH_URL"),
+    ],
 };
 
-pub const AVALANCHE_CONFIG: ChainConfig = ChainConfig {
-    chain: Chain::Avalanche,
-    weth: address!("B31f66AA3C1e785363F0875A1B74E27b85FD66c7"),
-    usdc: address!("A7D7079b0FEaD91F3e65f86E8915Cb59C1a4C664"),
+// --- Ethereum Sepolia (testnet) ---
+pub const SEPOLIA_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Sepolia,
+    weth: address!("fff9976782d46cc05630d1f6ebab18b2324d6b14"),
+    usdc: address!("1c7d4b196cb0c7b01d743fbc6116a902379c7238"),
     usds: None,
     susds: None,
-    uniswap_v2_subgraph_id: None,
-    uniswap_v3_subgraph_id: None,
-    velodrome_subgraph_id: None,
-    liquidity_book_factory: Some(address!("8e42f2F4101563bF679975178e880FD87d3eFd4e")),
-    chainlink_feed_registry: None,
-    default_rpc_endpoints: &["https://api.avax.network/ext/bc/C/rpc"],
+    default_rpc_endpoints: &[
+        "https://ethereum-sepolia-rpc.publicnode.com",
+        "https://sepolia.drpc.org",
+        "https://rpc.sepolia.org",
+    ],
+    dexes: &[
+        DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "2vXTcbEvA3TGTufatwRVUXQjJZDKCHmzZmZKYYXxaeeR", None, "V3_SUBGRAPH_URL"),
+        DexEntry::with_env("uniswap_v4", DexFamily::UniswapV4, "7KUyzQckjY261mNAtcBp6yof6Vfxhsge7M4K3CDFopdQ", None, "V4_SUBGRAPH_URL"),
+        // Curve Twocrypto-NG is deployed on Sepolia at the same factory address;
+        // enumerated on-chain so the engine can route through the seeded
+        // USDC/WETH crypto pool (dislocation testing).
+        DexEntry::curve_twocrypto_onchain("curve_twocrypto_ng", CURVE_TWOCRYPTO_NG_FACTORY_SEPOLIA),
+    ],
 };
 
-pub const MANTLE_CONFIG: ChainConfig = ChainConfig {
-    chain: Chain::Mantle,
-    weth: address!("78c1b0c915c4faa5fffa6cabf0219da63d7f4cb8"),
-    usdc: address!("201EBa5CC46D216Ce6DC03F6a759e8E766e956aE"),
+/// Curve Twocrypto-NG factory on Sepolia (same deterministic address pattern;
+/// verified on-chain to expose `pool_count`/`pool_list`/`get_coins -> address[2]`).
+pub const CURVE_TWOCRYPTO_NG_FACTORY_SEPOLIA: Address = address!("98EE851a00abeE0d95D08cF4Ca2BdCE32aeaAF7F");
+
+// --- Kaia mainnet (formerly Klaytn; chain id 8217) ---
+// DragonSwap (PancakeSwap V2/V3 fork) is the dominant DEX. Its subgraph has no
+// indexer allocations on The Graph gateway, so its `dexes` use on-chain factory
+// enumeration (see registry DiscoverySource::OnchainFactory) rather than a
+// subgraph id. WKAIA reports symbol "WKLAY" on-chain (pre-rename) but is the
+// canonical wrapped native. Addresses verified against the Kaia public RPC and
+// the dragon-swap-klaytn/dragon-smart-contracts `deployments/cypress.json`.
+pub const KAIA_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Kaia,
+    weth: address!("19Aac5f612f524B754CA7e7c41cbFa2E981A4432"), // WKAIA (canonical wrapped native)
+    usdc: address!("608792Deb376CCE1c9FA4D0E6B7b44f507CfFa6A"), // USDC (DragonSwap whitelist)
     usds: None,
     susds: None,
-    uniswap_v2_subgraph_id: None,
-    uniswap_v3_subgraph_id: None,
-    velodrome_subgraph_id: None,
-    liquidity_book_factory: Some(address!("a6630671775c4EA2743840F9A5016dCf2A104054")),
-    chainlink_feed_registry: None,
-    default_rpc_endpoints: &["https://rpc.mantle.xyz"],
+    default_rpc_endpoints: &[
+        "https://public-en.node.kaia.io",
+        "https://rpc.ankr.com/kaia",
+        "https://klaytn.drpc.org",
+    ],
+    // DragonSwap V2/V3 (PancakeSwap forks) via on-chain factory enumeration —
+    // Kaia's subgraph has no indexer allocations. V3 scan starts at the factory
+    // deploy block (145_315_248, binary-searched on-chain).
+    dexes: &[
+        DexEntry::onchain_v2("dragonswap_v2", DRAGONSWAP_V2_FACTORY),
+        DexEntry::onchain_v3("dragonswap_v3", DRAGONSWAP_V3_FACTORY, DRAGONSWAP_V3_QUOTER_V2, 145_315_248),
+        DexEntry::klayswap("klayswap", KLAYSWAP_FACTORY),
+    ],
+};
+
+// --- Kaia Kairos testnet (formerly Baobab; chain id 1001) ---
+// DragonSwap V2 is deployed at the SAME addresses as mainnet (factory present,
+// ~6 dust test pairs). V3 factory is NOT at the mainnet address on Kairos, and
+// KLAYswap is absent — so Kairos runs DragonSwap V2 only. Wrapped native
+// (WKAIA-testnet) read from the V2 Router's WETH(). Used for execution testing.
+pub const KAIA_KAIROS_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::KaiaKairos,
+    weth: address!("043c471bEe060e00A56CcD02c0Ca286808a5A436"), // WKAIA (Kairos testnet)
+    usdc: address!("043c471bEe060e00A56CcD02c0Ca286808a5A436"), // no canonical testnet USDC; reuse wrapped native
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &[
+        "https://public-en-kairos.node.kaia.io",
+        "https://rpc.ankr.com/kaia_testnet",
+    ],
+    dexes: &[
+        DexEntry::onchain_v2("dragonswap_v2", DRAGONSWAP_V2_FACTORY),
+    ],
+};
+
+// --- Kava EVM mainnet (chain id 2222) ---
+// Kinetix Finance (Uniswap V2/V3 fork) is the main spot DEX; addresses from
+// kinetixfi/v3-deploy-scripts. Equilibre (Solidly/ve(3,3) fork) is the other
+// live DEX — added once an on-chain Solidly discovery exists. Discovery is
+// on-chain factory enumeration (subgraph availability unconfirmed).
+// NOTE: WKAVA + the V3 deploy block are pending on-chain verification.
+pub const KAVA_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Kava,
+    weth: address!("c86c7C0eFbd6A49B35E8714C5f59D99De09A225b"), // WKAVA (verified: symbol "WKAVA")
+    usdc: address!("fa9343c3897324496a05fc75abed6bac29f8a40f"), // axlUSDC (6-dec; verified via Equilibre pairs)
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &[
+        "https://evm.kava.io",
+        "https://kava-evm.publicnode.com",
+        "https://rpc.ankr.com/kava_evm",
+    ],
+    dexes: &[
+        DexEntry::onchain_v2("kinetix_v2", KINETIX_V2_FACTORY),
+        // from_block 0 = scan from genesis. The Kava public RPC prunes historical
+        // state (getCode/getLogs over old blocks return empty), so the deploy
+        // block can't be binary-searched here; 0 is correct but slow on cold
+        // start (cached after). Set the real deploy block via kavascan for speed.
+        DexEntry::onchain_v3("kinetix_v3", KINETIX_V3_FACTORY, KINETIX_V3_QUOTER_V2, 0),
+        DexEntry::onchain_solidly("equilibre", EQUILIBRE_FACTORY),
+    ],
+};
+
+// --- Kava EVM testnet (chain id 2221) ---
+// Skeleton: DEX deployments on Kava testnet are unverified, so `dexes` is empty
+// until confirmed on-chain. Used for execution testing once an executor is
+// deployed there.
+pub const KAVA_TESTNET_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::KavaTestnet,
+    weth: address!("c86c7C0eFbd6A49B35E8714C5f59D99De09A225b"), // TODO: verify testnet WKAVA
+    usdc: address!("c86c7C0eFbd6A49B35E8714C5f59D99De09A225b"),
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://evm.testnet.kava.io"],
+    dexes: &[],
+};
+
+// --- Tempo mainnet (Stripe/Paradigm payments L1; chain id 4217) ---
+// Uniswap V2/V3 (deployed at launch) via on-chain factory enumeration — reuses
+// the existing infra. Tempo has NO native gas token (gas paid in TIP-20
+// stablecoins, tx type 0x54), so the loop anchors at pathUSD, and EXECUTION
+// needs a fee-token adaptation (the standard EIP-1559 broadcast won't work).
+// Addresses verified on-chain (V2 factory = 25 pairs, V3 factory/QuoterV2/router,
+// Multicall3, pathUSD/WETH9 all present).
+pub const TEMPO_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Tempo,
+    weth: address!("20C0000000000000000000000000000000000000"), // pathUSD (quote token; arb anchor — Tempo has no ETH)
+    usdc: address!("20C0000000000000000000000000000000000000"), // pathUSD
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://rpc.tempo.xyz"],
+    dexes: &[
+        DexEntry::onchain_v2("uniswap_v2", TEMPO_UNIV2_FACTORY),
+        DexEntry::onchain_v3("uniswap_v3", TEMPO_UNIV3_FACTORY, TEMPO_UNIV3_QUOTER_V2, 0),
+    ],
+};
+
+// --- Tempo Moderato testnet (chain id 42431) ---
+pub const TEMPO_TESTNET_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::TempoTestnet,
+    weth: address!("20C0000000000000000000000000000000000000"),
+    usdc: address!("20C0000000000000000000000000000000000000"),
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://rpc.moderato.tempo.xyz"],
+    dexes: &[], // verify testnet DEX deployments on-chain before wiring
+};
+
+// --- Osmosis mainnet (Cosmos SDK app-chain; chain id `osmosis-1`) ---
+//
+// Cosmos chain — NOT EVM. Pools are GAMM weighted-product AMMs read over the
+// LCD (REST) API; there is no Multicall3, no swap router, and no Uniswap-style
+// quoter. The `weth`/`usdc` Address fields are unused for Cosmos discovery
+// (which keys tokens on `TokenId::cosmos(denom)`); they are set to the zero
+// address as placeholders. The base/profit token is `uosmo` — resolved at the
+// engine layer as `TokenId::cosmos("uosmo")`. `default_rpc_endpoints[0]` holds
+// the LCD base URL (env-overridable via `OSMOSIS_LCD`); `dexes` is empty because
+// Cosmos discovery is dispatched on `Chain::kind() == Cosmos`, not via the
+// EVM `DexEntry`/`build_discoveries` registry.
+pub const OSMOSIS_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Osmosis,
+    weth: Address::ZERO,
+    usdc: Address::ZERO,
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://lcd.osmosis.zone"],
+    dexes: &[],
+};
+
+// --- Neutron mainnet (Cosmos SDK app-chain; chain id `neutron-1`) ---
+//
+// Cosmos chain — NOT EVM. The DEX is Astroport (a CosmWasm contract suite) read
+// over the LCD (REST) API via CosmWasm smart queries against the Astroport
+// factory; there is no Multicall3, no swap router, and no Uniswap-style quoter.
+// The `weth`/`usdc` Address fields are unused for Cosmos discovery (which keys
+// tokens on `TokenId::cosmos(denom)`); they are zeroed placeholders. The
+// base/profit token is `untrn` — resolved at the engine layer as
+// `TokenId::cosmos("untrn")`. `default_rpc_endpoints[0]` holds the LCD base URL
+// (env-overridable via `NEUTRON_LCD`); `dexes` is empty because Cosmos
+// discovery dispatches on `Chain::kind() == Cosmos`, not the EVM `DexEntry`
+// registry. The default LCD is publicnode: it tolerates the Astroport
+// discovery's CosmWasm query burst, whereas polkachu (`neutron-api.polkachu.com`)
+// sustained-rate-limits it with HTTP 429 and `rest-kralum.neutron-1.neutron.org`
+// times out. Raise `ASTROPORT_MAX_POOLS` past its default with a dedicated LCD.
+pub const NEUTRON_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Neutron,
+    weth: Address::ZERO,
+    usdc: Address::ZERO,
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://neutron-rest.publicnode.com"],
+    dexes: &[],
 };
 
 /// Get the configuration for a specific chain.
@@ -156,6 +640,41 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Polygon => &POLYGON_CONFIG,
         Chain::Avalanche => &AVALANCHE_CONFIG,
         Chain::Mantle => &MANTLE_CONFIG,
+        Chain::Monad => &MONAD_CONFIG,
+        Chain::Unichain => &UNICHAIN_CONFIG,
+        Chain::Zksync => &ZKSYNC_CONFIG,
+        Chain::Sepolia => &SEPOLIA_CONFIG,
+        Chain::Kaia => &KAIA_CONFIG,
+        Chain::KaiaKairos => &KAIA_KAIROS_CONFIG,
+        Chain::Kava => &KAVA_CONFIG,
+        Chain::KavaTestnet => &KAVA_TESTNET_CONFIG,
+        Chain::Tempo => &TEMPO_CONFIG,
+        Chain::TempoTestnet => &TEMPO_TESTNET_CONFIG,
+        Chain::Arc => &ARC_CONFIG,
+        Chain::Osmosis => &OSMOSIS_CONFIG,
+        Chain::Neutron => &NEUTRON_CONFIG,
+    }
+}
+
+/// Default subgraph TVL floor (USD) for V2/V3 pool discovery, per chain. Used
+/// when `V2_MIN_TVL`/`V3_MIN_TVL` are unset.
+///
+/// Established, deep-liquidity chains keep a high $1M floor so the default
+/// `cargo run` doesn't pull thousands of mid-tail pools and stall the on-chain
+/// refresh. Newer/thinner chains (Unichain, Monad, Kaia, Kava, Tempo, testnets)
+/// where the top pool is far below $1M default to $1 — high enough to exclude
+/// sub-cent dust (which would otherwise explode the refresh) yet low enough to
+/// reach the real mid/long-tail. The engine's on-chain liquidity filter trims
+/// whatever dust slips through.
+pub fn default_min_tvl_usd(chain: Chain) -> u64 {
+    match chain {
+        Chain::Ethereum
+        | Chain::Arbitrum
+        | Chain::Optimism
+        | Chain::Base
+        | Chain::Polygon => 1_000_000,
+        // Thin / emerging chains + testnets: $1 floor.
+        _ => 1,
     }
 }
 
@@ -168,6 +687,106 @@ pub const UNISWAP_V2_ROUTER: Address = address!("7a250d5630B4cF539739dF2C5dAcb4c
 // Uniswap V3 Router
 pub const UNISWAP_V3_ROUTER: Address = address!("E592427A0AEce92De3Edee1F18E0157C05861564");
 
+/// Uniswap V3 **SwapRouter02** per chain (V02 — `exactInputSingle` has no
+/// `deadline` field; this is what's deployed on Sepolia and mainnet, and what
+/// `ArbitrageRouter._execV3Swap` targets). NOT the legacy V1 SwapRouter above.
+pub fn uniswap_v3_router(chain: Chain) -> Address {
+    match chain {
+        Chain::Sepolia => address!("3bfa4769fb09eefc5a80d6e87c3b9c650f7ae48e"),
+        // DragonSwap V3 SwapRouter (PancakeV3 fork) — same address on Kaia & Kairos.
+        Chain::Kaia | Chain::KaiaKairos => address!("A324880f884036E3d21a09B90269E1aC57c7EC8a"),
+        // Kinetix V3 SwapRouter02 on Kava.
+        Chain::Kava | Chain::KavaTestnet => KINETIX_V3_ROUTER,
+        // Uniswap SwapRouter02 on Tempo.
+        Chain::Tempo | Chain::TempoTestnet => TEMPO_SWAP_ROUTER02,
+        // Uniswap SwapRouter02 on Unichain (chain-specific deployment, not the
+        // mainnet address).
+        Chain::Unichain => UNICHAIN_V3_SWAP_ROUTER02,
+        _ => address!("68b3465833fb72a70ecdf485e0e4c7bd8665fc45"),
+    }
+}
+
+/// Per-chain Uniswap-V2-fork router (target for V2 swap legs). DragonSwap on
+/// Kaia, Kinetix on Kava, canonical UniswapV2 elsewhere.
+pub fn uniswap_v2_router(chain: Chain) -> Address {
+    match chain {
+        Chain::Kaia | Chain::KaiaKairos => DRAGONSWAP_V2_ROUTER,
+        Chain::Kava | Chain::KavaTestnet => KINETIX_V2_ROUTER,
+        // Tempo's SwapRouter02 handles V2 too (execution not yet supported).
+        Chain::Tempo | Chain::TempoTestnet => TEMPO_SWAP_ROUTER02,
+        // Unichain has a first-party Uniswap V2 deployment with a chain-specific
+        // router address (NOT the canonical mainnet UniswapV2 router).
+        Chain::Unichain => UNICHAIN_V2_ROUTER02,
+        _ => UNISWAP_V2_ROUTER,
+    }
+}
+
+// --- Kinetix Finance (Uniswap V2/V3 fork) on Kava — kinetixfi/v3-deploy-scripts.
+/// Kinetix V3 factory (PoolCreated enumeration).
+pub const KINETIX_V3_FACTORY: Address = address!("2dBB6254231C5569B6A4313c6C1F5Fe1340b35C2");
+/// Kinetix V3 QuoterV2 (accurate on-chain quotes).
+pub const KINETIX_V3_QUOTER_V2: Address = address!("fa737a10f74831aA3cC1D4e3BdcC6aF997f16CCD");
+/// Kinetix V3 SwapRouter02.
+pub const KINETIX_V3_ROUTER: Address = address!("c8f22018D3c5f5A4101fB1448d5E5CcdDA4f123e");
+/// Kinetix V2 factory (allPairs enumeration).
+pub const KINETIX_V2_FACTORY: Address = address!("E8E917BC80A26CDacc9aA42C0F4965d2E1Fa52da");
+/// Kinetix V2 Router02.
+pub const KINETIX_V2_ROUTER: Address = address!("A95612940e99260f9f7Aa66b91B4754881A663e9");
+
+// --- Equilibre (Solidly/ve(3,3) fork) on Kava — equilibre-finance/contracts.
+/// Equilibre PairFactory (allPairs enumeration; getFee(bool)·100 = fee_ppm).
+pub const EQUILIBRE_FACTORY: Address = address!("A138FAFc30f6Ec6980aAd22656F2F11C38B56a95");
+/// Equilibre Router (Solidly V1 Route `{from,to,stable}` — verified on-chain).
+pub const EQUILIBRE_ROUTER: Address = address!("1bE24971f67F7f3E02E43F3Fb167EA55Cdc072C1");
+
+/// Per-chain Solidly-fork router (target for Solidly swap legs). `None` where no
+/// Solidly DEX is deployed.
+pub fn solidly_router(chain: Chain) -> Option<Address> {
+    match chain {
+        Chain::Kava | Chain::KavaTestnet => Some(EQUILIBRE_ROUTER),
+        _ => None,
+    }
+}
+
+// --- Tempo (Uniswap V2/V3 on chain 4217) — verified on-chain.
+/// pathUSD predeploy (the canonical USD quote token; 6 decimals).
+pub const TEMPO_PATHUSD: Address = address!("20C0000000000000000000000000000000000000");
+pub const TEMPO_UNIV2_FACTORY: Address = address!("f9EC577a4E45B5278BB7Cf60FCBc20c3acAef68f");
+pub const TEMPO_UNIV3_FACTORY: Address = address!("24a3d4757E330890A8b8978028c9e58E04611fd6");
+pub const TEMPO_UNIV3_QUOTER_V2: Address = address!("53ab5d7a69db158f621b43ee70423da1e1403c2a");
+/// Uniswap SwapRouter02 on Tempo (handles V2 + V3). NOTE: execution on Tempo is
+/// not yet supported — no native gas token (TIP-20 fee tokens, tx type 0x54).
+pub const TEMPO_SWAP_ROUTER02: Address = address!("7e9d53081e961201837336bcd81f52ae92691a8f");
+
+/// DragonSwap V2 Router (PancakeV2 fork) — same address on Kaia & Kairos. Target
+/// for V2 swap legs in [`crate::registry::DexFamily::UniswapV2`] execution.
+pub const DRAGONSWAP_V2_ROUTER: Address = address!("8203cBc504CE43c3Cad07Be0e057f25B1d4DB578");
+
+/// `DragonArbExecutor` (V4-independent V2/V3 cycle executor) per chain. `None`
+/// where it isn't deployed. Kairos testnet deploy verified on-chain.
+pub fn dragon_arb_executor(chain: Chain) -> Option<Address> {
+    match chain {
+        Chain::KaiaKairos => Some(address!("be255A932aD07119eE01eb71590b567E5CC186b7")),
+        // Chain::Kaia => Some(...) once deployed on mainnet.
+        _ => None,
+    }
+}
+
+/// DragonSwap V3 QuoterV2 on Kaia (PancakeV3 fork). Same QuoterV2 interface as
+/// Uniswap V3, so the existing `IQuoterV2` ABI works. Verified deployed on-chain.
+pub const DRAGONSWAP_V3_QUOTER_V2: Address = address!("673d88960D320909af24db6eE7665aF223fec060");
+
+/// DragonSwap V2 factory (PancakeV2 fork) on Kaia — used for on-chain pool
+/// enumeration since the subgraph is unavailable.
+pub const DRAGONSWAP_V2_FACTORY: Address = address!("224302153096E3ba16c4423d9Ba102D365a94B2B");
+
+/// DragonSwap V3 factory (PancakeV3 fork) on Kaia.
+pub const DRAGONSWAP_V3_FACTORY: Address = address!("7431A23897ecA6913D5c81666345D39F27d946A4");
+
+/// KLAYswap (Ozys) factory on Kaia — custom constant-product AMM, enumerated via
+/// getPoolCount/getPoolAddress. Quotes use the pool's on-chain `estimatePos`.
+pub const KLAYSWAP_FACTORY: Address = address!("C6a2Ad8cc6e4A7E08fC37cC5954be07d499E7654");
+
 // Global defaults for backward compatibility where chain is not easily accessible
 pub const WETH_ADDRESS: Address = ETHEREUM_CONFIG.weth;
 pub const USDC_ADDRESS: Address = ETHEREUM_CONFIG.usdc;
@@ -176,6 +795,195 @@ pub const SUSDS_ADDRESS: Address = ETHEREUM_CONFIG.susds.unwrap();
 pub const DEFAULT_RPC_ENDPOINTS: &[&str] = ETHEREUM_CONFIG.default_rpc_endpoints;
 pub const UNISWAP_V2_SUBGRAPH_URL: &str = "https://gateway.thegraph.com/api/REDACTED/subgraphs/id/A3Np3RQbaBA6oKJgiwDJeo5T3zrYfGHPWFYayMwtNDum";
 pub const UNISWAP_V3_SUBGRAPH_URL: &str = "https://gateway.thegraph.com/api/REDACTED/subgraphs/id/5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV";
+
+/// Uniswap V3 QuoterV2 — accurate on-chain swap quotes including tick crossing.
+/// Use this instead of the in-memory constant-product approximation when accuracy matters.
+pub const UNISWAP_V3_QUOTER_V2: Address = address!("61fFE014bA17989E743c5F6cB21bF9697530B21e");
+
+// --- SushiSwap (Ethereum) ---
+// V2 is enumerated on-chain via `allPairs` (~4.6k pairs, fast multicall). V3 is
+// listed from a Messari-schema subgraph (Sushi has no Uniswap-schema gateway
+// subgraph), with its on-chain QuoterV2 attached for exact quotes.
+/// SushiSwap V2 factory (UniswapV2 fork, 0.3% fee). ~4.6k pairs via `allPairs`.
+pub const SUSHISWAP_V2_FACTORY: Address = address!("C0AEe478e3658e2610c5F7A4A2E1777cE9e4f2Ac");
+/// SushiSwap V3 QuoterV2. Verified on-chain: `factory()` -> Sushi V3 factory,
+/// `WETH9()` -> WETH. Same QuoterV2 interface as Uniswap V3.
+pub const SUSHISWAP_V3_QUOTER_V2: Address = address!("64e8802FE490fa7cc61d3463958199161Bb608A7");
+/// SushiSwap V3 Ethereum subgraph (Messari `liquidityPools` schema), verified
+/// queryable on the decentralized gateway.
+pub const SUSHISWAP_V3_SUBGRAPH_ID: &str = "2tGWMrDha4164KkFAfkU3rDCtuxGb4q1emXmFdLLzJ8x";
+/// SushiSwap V2 router (execution leg target). Verified: `factory()` -> Sushi V2
+/// factory. The ArbitrageRouter is router-agnostic — the V2 swap leg uses
+/// whatever router address the calldata carries.
+pub const SUSHISWAP_V2_ROUTER: Address = address!("d9e1cE17f2641f24aE83637ab66a2cca9C378B9F");
+/// SushiSwap V3 SwapRouter (execution leg target). Verified: `factory()` -> Sushi
+/// V3 factory. Same `exactInputSingle` (no-deadline) ABI as Uniswap SwapRouter02.
+pub const SUSHISWAP_V3_ROUTER: Address = address!("2214A42d8e2A1d20635c2cb0664422c528B6A432");
+
+// --- Balancer V2 (Ethereum) ---
+/// Balancer V2 Vault — the singleton entry point for every Balancer pool (same
+/// address on all chains). Pools are listed via the Balancer GraphQL API; exact
+/// quotes use `Vault.queryBatchSwap` via eth_call, and live balances via
+/// `Vault.getPoolTokens`.
+pub const BALANCER_V2_VAULT: Address = address!("BA12222222228d8Ba445958a75a0704d566BF2C8");
+/// Balancer V3 Vault (live balances) + Router (single-token exact-in quote). V3
+/// STABLE pools (where Balancer's stable liquidity migrated) use the pool address
+/// as the id and quote via the Router, not the V2 Vault.
+pub const BALANCER_V3_VAULT: Address = address!("bA1333333333a1BA1108E8412f11850A5C319bA9");
+pub const BALANCER_V3_ROUTER: Address = address!("AE563E3f8219521950555F5962419C8919758Ea2");
+
+/// Curve StableSwap-NG factory (Ethereum) — `pool_count`/`pool_list`/`get_coins`
+/// enumeration. NG pools reuse `CurvePool` (same `get_dy(int128,int128,uint256)`).
+pub const CURVE_STABLE_NG_FACTORY: Address = address!("6A8cbed756804B16E05E741eDaBd5cB544AE21bf");
+/// Curve Tricrypto-NG (CryptoSwap) factory — 3-coin pools; `get_dy` takes uint256
+/// indices and `get_coins` returns a fixed `address[3]`.
+pub const CURVE_TRICRYPTO_NG_FACTORY: Address = address!("0c0e5f2fF0ff18a3be9b835635039256dC4B4963");
+
+// --- PancakeSwap V3 + UniswapV2 forks (Ethereum) ---
+/// PancakeSwap V3 factory. Verified: its QuoterV2 `factory()` returns this; the
+/// QuoterV2 ABI matches Uniswap's, so the existing UniswapV3 model works.
+pub const PANCAKESWAP_V3_FACTORY: Address = address!("0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865");
+pub const PANCAKESWAP_V3_QUOTER_V2: Address = address!("B048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997");
+/// PancakeSwap V3 SmartRouter. NOTE: its `exactInputSingle` KEEPS the deadline
+/// param, so execution needs a deadline-carrying V3 leg (detection works now).
+pub const PANCAKESWAP_V3_ROUTER: Address = address!("1b81D678ffb9C0263b24A97847620C99d213eB14");
+/// PancakeSwap V3 factory first-code block (binary-searched) — PoolCreated scan.
+pub const PANCAKESWAP_V3_FROM_BLOCK: u64 = 16_950_686;
+/// ShibaSwap (UniswapV2 fork, 0.3%) — ~1040 pairs.
+pub const SHIBASWAP_FACTORY: Address = address!("115934131916C8b277DD010Ee02de363c09d037c");
+pub const SHIBASWAP_ROUTER:  Address = address!("03f7724180AA6b939894B5Ca4314783B0b36b329");
+/// Fraxswap V2 (UniswapV2 fork + TWAMM, 0.3%) — instantaneous quote is plain V2.
+pub const FRAXSWAP_V2_FACTORY: Address = address!("43eC799eAdd63848443E2347C49f5f52e8Fe0F6f");
+pub const FRAXSWAP_V2_ROUTER:  Address = address!("C14d550632db8592D1243Edc8B95b0Ad06703867");
+
+// --- Spark / Sky extra instruments (Ethereum) ---
+/// DAI — the legacy Maker stablecoin, bridged to the stable graph via the Maker
+/// litePSM (DAI↔USDC 1:1) and the DaiUsds converter (DAI↔USDS 1:1).
+pub const DAI_ADDRESS: Address = address!("6B175474E89094C44Da98b954EedeAC495271d0F");
+/// Spark sDAI (Savings DAI) — ERC-4626 vault over DAI; rate via `convertToAssets`.
+pub const SDAI_ADDRESS: Address = address!("83F20F44975D03b1b09e64809B757c47f942BEeA");
+/// Maker/Sky LitePSM (USDC) — 1:1 DAI↔USDC via sellGem/buyGem (fees 0).
+pub const LITEPSM_USDC: Address = address!("f6e72Db5454dd049d0788e411b06CfAF16853042");
+/// Sky DaiUsds 1:1 converter (daiToUsds / usdsToDai).
+pub const DAIUSDS_CONVERTER: Address = address!("3225737a9Bbb6473CB4a45b7244ACa2BeFdB276A");
+
+// --- Tier-1 mint/redeem venues (Ethereum) — SkyPool synthetic legs ---
+// All on-chain-verified. token0 = vault/wrapper, token1 = underlying. ERC-4626
+// `convertToAssets` unless a custom rate-view is noted in SkyDiscovery.
+// LST wrappers (custom rate views):
+pub const WSTETH_ADDRESS: Address = address!("7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0");
+pub const STETH_ADDRESS:  Address = address!("ae7ab96520DE3A18E5e111B5EaAb095312D7fE84");
+pub const WEETH_ADDRESS:  Address = address!("Cd5fE23C85820F7B72D0926FC9b05b43E359b7ee");
+pub const EETH_ADDRESS:   Address = address!("35fA164735182d8395aB8f76Dd25Ce1bA6b6f9E0");
+// Additional LSTs (rate view exact; on-chain redeem is NOT atomic — RocketPool
+// deposit-pool capacity / Coinbase / Ethena cooldown — so these widen DETECTION;
+// the flash-executable wrappers are wstETH/weETH + the instant-redeem 4626 vaults).
+pub const RETH_ADDRESS:   Address = address!("ae78736Cd615f374D3085123A210448E74Fc6393"); // getExchangeRate() 0xe6aa216c
+pub const CBETH_ADDRESS:  Address = address!("Be9895146f7AF43049ca1c1AE358B0541Ea49704"); // exchangeRate() 0x3ba0b9a9
+pub const SUSDE_ADDRESS:  Address = address!("9D39A5DE30e57443BfF2A8307A4256c8797A3497"); // ERC-4626 convertToAssets
+pub const USDE_ADDRESS:   Address = address!("4c9EDD5852cd905f086C759E8383e09bff1E68B3");
+// ERC-4626 savings vaults:
+pub const SFRXETH_ADDRESS: Address = address!("ac3E018457B222d93114458476f3E3416Abbe38F");
+pub const FRXETH_ADDRESS:  Address = address!("5E8422345238F34275888049021821E8E08CAa1f");
+pub const SCRVUSD_ADDRESS: Address = address!("0655977FEb2f289A4aB78af67BAB0d17aAb84367");
+pub const CRVUSD_ADDRESS:  Address = address!("f939E0A03FB07F59A73314E73794Be0E57ac1b4E");
+pub const SFRAX_ADDRESS:   Address = address!("A663B02CF0a4b149d2aD41910CB81e23e1c41c32");
+pub const FRAX_ADDRESS:    Address = address!("853d955aCEf822Db058eb8505911ED77F175b99e");
+pub const SFRXUSD_ADDRESS: Address = address!("cf62F905562626CfcDD2261162a51fd02Fc9c5b6");
+/// sfrxUSD's underlying is frxUSD (NOT FRAX) — verified via sfrxUSD.asset().
+pub const FRXUSD_ADDRESS:  Address = address!("Cacd6fd266aF91b8AeD52aCCC382b4e165586E29");
+pub const SDOLA_ADDRESS:   Address = address!("b45ad160634c528Cc3D2926d9807104FA3157305");
+pub const DOLA_ADDRESS:    Address = address!("865377367054516e17014CcdED1e7d814EDC9ce4");
+pub const STUSD_ADDRESS:   Address = address!("0022228a2cc5E7eF0274A7Baa600d44da5aB5776");
+pub const USDA_ADDRESS:    Address = address!("0000206329b97DB379d5E1Bf586BbDB969C63274");
+pub const WUSDM_ADDRESS:   Address = address!("57F5E098CaD7A3D1Eed53991D4d66C45C9AF7812");
+pub const USDM_ADDRESS:    Address = address!("59D9356E565Ab3A36dD77763Fc0d87fEaf85508C");
+pub const WOUSD_ADDRESS:   Address = address!("D2af830E8CBdFed6CC11Bab697bB25496ed6FA62");
+pub const OUSD_ADDRESS:    Address = address!("2A8e1E676Ec238d8A992307B495b45B3fEAa5e86");
+/// MetaMorpho steakhouse USDC vault (6-dec underlying).
+pub const STEAKUSDC_ADDRESS: Address = address!("BEEF01735c132Ada46AA9aA4c54623cAA92A64CB");
+
+/// Uniswap V4 singleton PoolManager (mainnet).
+pub const UNISWAP_V4_POOL_MANAGER: Address = address!("000000000004444c5dc75cB358380D2e3dE08A90");
+
+/// Velodrome V2 (Solidly) Router + PoolFactory on Optimism. The Router's
+/// `swapExactTokensForTokens(amountIn, min, Route[]{from,to,stable,factory}, to,
+/// deadline)` is NOT Uniswap-V2-compatible (Route struct, not address[] path), so
+/// it needs a dedicated execution leg. Verified on-chain (Router.defaultFactory()
+/// == this factory; getAmountsOut returns sane amounts).
+pub const VELODROME_V2_ROUTER_OP: Address = address!("a062aE8A9c5e11aaA026fc2670B0D65cCc8B2858");
+pub const VELODROME_V2_FACTORY_OP: Address = address!("F1046053aa5682b4F9a81b5481394DA16BE5FF5a");
+
+/// Velodrome/Aerodrome V2 (Solidly) Router + PoolFactory for `chain`. Returns
+/// `None` where not configured (the leg is then skipped at encode time).
+pub fn velodrome_v2_router(chain: Chain) -> Option<(Address, Address)> {
+    match chain {
+        Chain::Optimism => Some((VELODROME_V2_ROUTER_OP, VELODROME_V2_FACTORY_OP)),
+        _ => None,
+    }
+}
+
+/// Velodrome Slipstream (CL) SwapRouter on Optimism. Uniswap-V3-SwapRouter-style
+/// but its `exactInputSingle` params key by `int24 tickSpacing` (not `uint24
+/// fee`). Verified on-chain (code present).
+pub const VELODROME_CL_SWAP_ROUTER_OP: Address = address!("0792a633F0c19c351081CF4B211F68F79bCc9676");
+
+/// Velodrome/Aerodrome Slipstream (CL) SwapRouter for `chain`, or `None`.
+pub fn velodrome_cl_router(chain: Chain) -> Option<Address> {
+    match chain {
+        Chain::Optimism => Some(VELODROME_CL_SWAP_ROUTER_OP),
+        _ => None,
+    }
+}
+
+/// Uniswap V4 PoolManager per chain. The V4 swap-leg target MUST equal the
+/// address the deployed ArbitrageRouter was constructed with, otherwise the
+/// `target == poolManager` check fails and the leg falls through to a no-op.
+pub fn uniswap_v4_pool_manager(chain: Chain) -> Address {
+    match chain {
+        Chain::Sepolia => address!("e03a1074c86cfedd5c142c4f04f1a1536e203543"),
+        // Unichain V4 PoolManager is at the deterministic `...0004` slot rather
+        // than the mainnet singleton.
+        Chain::Unichain => UNICHAIN_V4_POOL_MANAGER,
+        // V4 PoolManager addresses DIFFER per chain (not a deterministic deploy).
+        // Verified on-chain (code present) — the mainnet default has NO code on
+        // these chains, which broke the router's `unlock()` + V4 log refresh.
+        Chain::Optimism => address!("9a13f98cb987694c9f086b1f5eb990eea8264ec3"),
+        Chain::Base => address!("498581ff718922c3f8e6a244956af099b2652b2b"),
+        Chain::Arbitrum => address!("360e68faccca8ca495c1b759fd9eee466db9fb32"),
+        Chain::Polygon => address!("67366782805870060151383f4bbff9dab53e5cd6"),
+        _ => UNISWAP_V4_POOL_MANAGER,
+    }
+}
+
+/// Uniswap V4 Quoter (mainnet). Returns `None` for chains where V4 isn't deployed
+/// (caller falls back to the in-memory concentrated-liquidity approximation).
+pub fn uniswap_v4_quoter(chain: Chain) -> Option<Address> {
+    match chain {
+        Chain::Ethereum => Some(address!("52F0E24D1c21C8A0cB1e5a5dD6198556BD9E1203")),
+        Chain::Sepolia => Some(address!("61B3f2011A92d183C7dbaDBdA940a7555Ccf9227")),
+        Chain::Unichain => Some(UNICHAIN_V4_QUOTER),
+        Chain::Optimism => Some(address!("1f3131a13296fb91c90870043742c3cdbff1a8d7")),
+        Chain::Base => Some(address!("0d5e0f971ed27fbff6c2837bf31316121532048d")),
+        Chain::Arbitrum => Some(address!("3972c00f7ed4885e145823eb7c655375d275a1c5")),
+        Chain::Polygon => Some(address!("b3d5c3dfc3a7aebff71895a7191796bffc2c81b9")),
+        _ => None,
+    }
+}
+
+/// Uniswap V4 StateView — read-only view over PoolManager state.
+pub fn uniswap_v4_state_view(chain: Chain) -> Option<Address> {
+    match chain {
+        Chain::Ethereum => Some(address!("7fFE42C4a5DEeA5b0feC41C94C136Cf115597227")),
+        Chain::Sepolia => Some(address!("E1Dd9c3fA50EDB962E442f60DfBc432e24537E4C")),
+        Chain::Unichain => Some(UNICHAIN_V4_STATE_VIEW),
+        Chain::Optimism => Some(address!("c18a3169788f4f75a170290584eca6395c75ecdb")),
+        Chain::Base => Some(address!("a3c0c9b65bad0b08107aa264b0f3db444b867a71")),
+        Chain::Arbitrum => Some(address!("76fd297e2d437cd7f76d50f01afe6160f86e9990")),
+        Chain::Polygon => Some(address!("5ea1bd7974c8a611cbab0bdcafcb1d9cc9b3ba5a")),
+        _ => None,
+    }
+}
 
 /// Curated default token universe for Ethereum Mainnet.
 /// Includes major stablecoins, blue-chips, LSTs, LRTs, and DeFi tokens.
@@ -273,9 +1081,10 @@ pub const ETHEREUM_DEFAULT_TOKENS: &[Address] = &[
     address!("95aD61b0a150d79219dCF64E1E6Cc01f0B64C4cE"), // SHIB
 ];
 
-/// Returns the default token universe for Ethereum Mainnet as a HashSet.
-pub fn default_ethereum_token_set() -> HashSet<Address> {
-    ETHEREUM_DEFAULT_TOKENS.iter().copied().collect()
+/// Returns the default token universe for Ethereum Mainnet as a HashSet of
+/// ecosystem-agnostic token identities (each an `Evm` address).
+pub fn default_ethereum_token_set() -> HashSet<crate::token_id::TokenId> {
+    ETHEREUM_DEFAULT_TOKENS.iter().map(|a| crate::token_id::TokenId::evm(*a)).collect()
 }
 
 /// Helper to build a Subgraph URL from an ID and an API key.

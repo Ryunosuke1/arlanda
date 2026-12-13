@@ -8,6 +8,17 @@ use crate::errors::ArlandaError;
 use crate::pool::AnyPool;
 use crate::pools::{UniswapV2Pool, CurvePool, IdentityPool};
 
+/// Per-family refresh timeout. `REFRESH_TIMEOUT_SECS` raises the floor (never
+/// lowers it) — useful against a lazily-fetched fork where the first refresh of
+/// each pool is a slow upstream round trip.
+fn refresh_timeout(default_secs: u64) -> Duration {
+    let floor = std::env::var("REFRESH_TIMEOUT_SECS").ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|e| e.max(default_secs))
+        .unwrap_or(default_secs);
+    Duration::from_secs(floor)
+}
+
 /// PoolEnumerator manages pool state refresh with configurable RPC transport.
 pub struct PoolEnumerator<P: Provider> {
     pub provider: P,
@@ -30,12 +41,18 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
         let mut velo_v2_v = Vec::new();
         let mut velo_v2_s = Vec::new();
         let mut velo_slip = Vec::new();
+        let mut uniswap_v4 = Vec::new();
+        let mut klayswap = Vec::new();
+        let mut balancer = Vec::new();
+        let mut iziswap = Vec::new();
+        let mut maverick = Vec::new();
         let mut liquidity_book = Vec::new();
 
         for pool in pools.iter_mut() {
             match pool {
                 AnyPool::UniswapV2(p) => uniswap_v2.push(p),
                 AnyPool::UniswapV3(p) => uniswap_v3.push(p),
+                AnyPool::UniswapV4(p) => uniswap_v4.push(p),
                 AnyPool::Curve(p) => curve.push(p),
                 AnyPool::Identity(p) => identity.push(p),
                 AnyPool::Aave(p) => aave.push(p),
@@ -45,37 +62,109 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
                 AnyPool::VelodromeV2Volatile(p) => velo_v2_v.push(p),
                 AnyPool::VelodromeV2Stable(p) => velo_v2_s.push(p),
                 AnyPool::VelodromeSlipstream(p) => velo_slip.push(p),
+                AnyPool::KlaySwap(p) => klayswap.push(p),
+                AnyPool::Balancer(p) => balancer.push(p),
+                // Liquidation legs carry rate/cap supplied by their discovery (from
+                // the latest oracle + position read) — nothing to batch-refresh here.
+                AnyPool::Liquidation(_) => {}
+                AnyPool::IziSwap(p) => iziswap.push(p),
+                AnyPool::Maverick(p) => maverick.push(p),
                 AnyPool::LiquidityBook(p) => liquidity_book.push(p),
+                // Cosmos pools are refreshed wholesale by LCD discovery, not via
+                // the on-chain batch-refresh path here.
+                AnyPool::Cosmos(_) => {}
             }
         }
 
+        // V4 + KLAYswap pools: refresh each individually (no batch path),
+        // best-effort and concurrent via getCurrentPool/StateView. Wrapped in a
+        // timeout so a chain with thousands of V4 pools (e.g. ~2.5k on Optimism)
+        // can't hang the whole tick on the cold refresh — pools not reached keep
+        // their last state (the CL-liquidity filter + Quoter still gate them).
+        // FOLLOW-UP: batch these StateView reads via extsload (one call for many
+        // pools) like the revm prefetch, instead of 2 sequential reads per pool.
+        if !uniswap_v4.is_empty() {
+            // Fast path: one extsload(bytes32[]) batch reads slot0+liquidity for
+            // many pools at once. The PoolManager is per-chain (all V4 pools in a
+            // run share the chain). Falls back to per-pool StateView reads if the
+            // batch errors (e.g. chain without extsload). Timeout-bounded either way.
+            let pm = crate::constants::uniswap_v4_pool_manager(uniswap_v4[0].chain);
+            let batched = timeout(
+                refresh_timeout(60),
+                crate::pools::UniswapV4Pool::refresh_many_extsload(&self.provider, pm, uniswap_v4.as_mut_slice()),
+            ).await;
+            let ok = matches!(batched, Ok(Ok(())));
+            if !ok {
+                tracing::warn!("V4 extsload batch refresh failed/timed out — per-pool fallback");
+                use futures::stream::{self, StreamExt};
+                let provider = self.provider.clone();
+                let conc: usize = std::env::var("V4_REFRESH_CONCURRENCY").ok()
+                    .and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(24);
+                let fut = stream::iter(uniswap_v4.iter_mut())
+                    .for_each_concurrent(conc, |p| {
+                        let provider = provider.clone();
+                        async move { let _ = p.refresh(&provider).await; }
+                    });
+                let _ = timeout(refresh_timeout(60), fut).await;
+            }
+        }
+        if !klayswap.is_empty() {
+            use futures::stream::{self, StreamExt};
+            let provider = self.provider.clone();
+            stream::iter(klayswap.iter_mut())
+                .for_each_concurrent(16, |p| {
+                    let provider = provider.clone();
+                    async move {
+                        // On refresh failure, flag stale so quote_swap rejects it
+                        // rather than pricing off last-known (now stale) reserves.
+                        if p.refresh(&provider).await.is_err() {
+                            p.stale = true;
+                        }
+                    }
+                })
+                .await;
+        }
+        if !balancer.is_empty() {
+            use futures::stream::{self, StreamExt};
+            let provider = self.provider.clone();
+            stream::iter(balancer.iter_mut())
+                .for_each_concurrent(16, |p| {
+                    let provider = provider.clone();
+                    async move {
+                        // refresh() already flags the pool stale on failure.
+                        let _ = p.refresh(&provider).await;
+                    }
+                })
+                .await;
+        }
+
         if !uniswap_v2.is_empty() {
-            timeout(Duration::from_secs(30), UniswapV2Pool::refresh_many(&self.provider, uniswap_v2.as_mut_slice()))
+            timeout(refresh_timeout(45), UniswapV2Pool::refresh_many(&self.provider, uniswap_v2.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during UniswapV2 pool refresh".to_string()))??;
         }
         if !uniswap_v3.is_empty() {
-            timeout(Duration::from_secs(120), crate::pools::UniswapV3Pool::refresh_many(&self.provider, uniswap_v3.as_mut_slice()))
+            timeout(refresh_timeout(120), crate::pools::UniswapV3Pool::refresh_many(&self.provider, uniswap_v3.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during UniswapV3 pool refresh".to_string()))??;
         }
         if !curve.is_empty() {
-            timeout(Duration::from_secs(60), CurvePool::refresh_many(&self.provider, curve.as_mut_slice()))
+            timeout(refresh_timeout(60), CurvePool::refresh_many(&self.provider, curve.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during Curve pool refresh".to_string()))??;
         }
         if !identity.is_empty() {
-            timeout(Duration::from_secs(10), IdentityPool::refresh_many(&self.provider, identity.as_mut_slice()))
+            timeout(refresh_timeout(10), IdentityPool::refresh_many(&self.provider, identity.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during Identity pool refresh".to_string()))??;
         }
         if !aave.is_empty() {
-            timeout(Duration::from_secs(10), crate::pools::AavePool::refresh_many(&self.provider, aave.as_mut_slice()))
+            timeout(refresh_timeout(10), crate::pools::AavePool::refresh_many(&self.provider, aave.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during Aave pool refresh".to_string()))??;
         }
         if !sky.is_empty() {
-            timeout(Duration::from_secs(10), crate::pools::SkyPool::refresh_many(&self.provider, sky.as_mut_slice()))
+            timeout(refresh_timeout(10), crate::pools::SkyPool::refresh_many(&self.provider, sky.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during Sky pool refresh".to_string()))??;
         }
@@ -106,10 +195,36 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during VelodromeSlipstream refresh".to_string()))??;
         }
-        for pool in liquidity_book {
-            timeout(Duration::from_secs(10), pool.refresh(&self.provider))
-                .await
-                .map_err(|_| ArlandaError::RpcError("RPC timeout during Liquidity Book refresh".to_string()))??;
+
+        // iZiSwap + Maverick (ZKsync custom CL). Their refresh_many is tolerant
+        // (per-pool errors → stale, never Err), and these are optional venues, so a
+        // batch timeout is non-fatal: keep last state rather than abort the tick.
+        if !iziswap.is_empty()
+            && timeout(refresh_timeout(60), crate::pools::IziSwapPool::refresh_many(&self.provider, iziswap.as_mut_slice())).await.is_err() {
+                tracing::warn!("iZiSwap pool refresh timed out — keeping last state");
+            }
+        if !maverick.is_empty()
+            && timeout(refresh_timeout(60), crate::pools::MaverickPool::refresh_many(&self.provider, maverick.as_mut_slice())).await.is_err() {
+                tracing::warn!("Maverick pool refresh timed out — keeping last state");
+            }
+        if !liquidity_book.is_empty() {
+            use futures::stream::{self, StreamExt};
+            let provider = self.provider.clone();
+            let refresh = stream::iter(liquidity_book.iter_mut())
+                .for_each_concurrent(16, |pool| {
+                    let provider = provider.clone();
+                    async move {
+                        if pool.refresh(&provider).await.is_err() {
+                            pool.stale = true;
+                        }
+                    }
+                });
+            if timeout(refresh_timeout(30), refresh).await.is_err() {
+                tracing::warn!("Liquidity Book pool refresh timed out — keeping last state");
+                for pool in &mut liquidity_book {
+                    pool.stale = true;
+                }
+            }
         }
 
         Ok(())

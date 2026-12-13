@@ -13,6 +13,9 @@ use reqwest::Url;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+const MAX_EXACT_EXECUTION_ERROR_BPS: u32 = 10;
+const MAX_ACTIVE_BIN_ERROR_BPS: u32 = 100;
+
 sol! {
     #[sol(rpc)]
     interface ILiveLbToken {
@@ -152,8 +155,8 @@ async fn assert_live_quotes<P: Provider>(provider: &P, chain: Chain) {
     let error = relative_error_bps(local_quote.amount_out, quote_xy.amount_out);
     eprintln!("{chain:?} local active-bin quote error: {error} bps");
     assert!(
-        error <= 1_000,
-        "active-bin approximation error {error} bps exceeded the 10% bound"
+        error <= MAX_ACTIVE_BIN_ERROR_BPS,
+        "active-bin approximation error {error} bps exceeded the 1% bound"
     );
 }
 
@@ -276,7 +279,7 @@ async fn liquidity_book_fork_swap_matches_solver_quote() {
         .expect("pair quote");
     let local_error = relative_error_bps(solver_quote.amount_out, exact_quote.amount_out);
     assert!(
-        local_error <= 1_000,
+        local_error <= MAX_ACTIVE_BIN_ERROR_BPS,
         "solver quote error was {local_error} bps"
     );
 
@@ -318,10 +321,17 @@ async fn liquidity_book_fork_swap_matches_solver_quote() {
         .await
         .expect("read output balance");
     let executed_out = output_after - output_before;
-    let execution_error = relative_error_bps(executed_out, solver_quote.amount_out);
-    eprintln!("fork swap execution error vs solver quote: {execution_error} bps");
+    let exact_execution_error = relative_error_bps(executed_out, exact_quote.amount_out);
+    let solver_execution_error = relative_error_bps(executed_out, solver_quote.amount_out);
+    eprintln!(
+        "fork swap execution error vs exact quote: {exact_execution_error} bps; vs active-bin quote: {solver_execution_error} bps"
+    );
     assert!(
-        execution_error <= 1_000,
-        "fork execution differed from solver quote by {execution_error} bps"
+        exact_execution_error <= MAX_EXACT_EXECUTION_ERROR_BPS,
+        "fork execution differed from exact pair quote by {exact_execution_error} bps"
+    );
+    assert!(
+        solver_execution_error <= MAX_ACTIVE_BIN_ERROR_BPS,
+        "fork execution differed from active-bin approximation by {solver_execution_error} bps"
     );
 }
