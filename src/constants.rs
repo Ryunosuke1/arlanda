@@ -606,6 +606,32 @@ pub const NEUTRON_CONFIG: ChainConfig = ChainConfig {
     dexes: &[],
 };
 
+// --- Sonic mainnet (chain id 146) ---
+// Native USDC and wrapped Sonic (wS). The Uniswap V3 factory, QuoterV2, and
+// first PoolCreated block were verified against Sonic RPC. No canonical Sonic
+// Uniswap V3 subgraph or verified Shadow Exchange deployment was found, so
+// discovery uses the factory and Shadow Exchange is intentionally omitted.
+pub const SONIC_UNISWAP_V3_FACTORY: Address = address!("cb2436774c3e191c85056d248ef4260ce5f27a9d");
+pub const SONIC_UNISWAP_V3_QUOTER_V2: Address = address!("5911cb3633e764939edc2d92b7e1ad375bb57649");
+pub const SONIC_UNISWAP_V3_FROM_BLOCK: u64 = 1_693_557;
+
+pub const SONIC_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Sonic,
+    weth: address!("039e2fb66102314ce7b64ce5ce3e5183bc94ad38"),
+    usdc: address!("29219dd400f2bf60e5a23d13be72b486d4038894"),
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://rpc.soniclabs.com"],
+    dexes: &[
+        DexEntry::onchain_v3(
+            "uniswap_v3",
+            SONIC_UNISWAP_V3_FACTORY,
+            SONIC_UNISWAP_V3_QUOTER_V2,
+            SONIC_UNISWAP_V3_FROM_BLOCK,
+        ),
+    ],
+};
+
 /// Get the configuration for a specific chain.
 pub fn get_config(chain: Chain) -> &'static ChainConfig {
     match chain {
@@ -627,6 +653,7 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Arc => &ARC_CONFIG,
         Chain::Osmosis => &OSMOSIS_CONFIG,
         Chain::Neutron => &NEUTRON_CONFIG,
+        Chain::Sonic => &SONIC_CONFIG,
     }
 }
 
@@ -647,7 +674,7 @@ pub fn default_min_tvl_usd(chain: Chain) -> u64 {
         | Chain::Optimism
         | Chain::Base
         | Chain::Polygon => 1_000_000,
-        // Thin / emerging chains + testnets: $1 floor.
+        // Thin / emerging chains + testnets (including Sonic): $1 floor.
         _ => 1,
     }
 }
