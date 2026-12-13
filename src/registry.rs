@@ -222,8 +222,8 @@ impl DexEntry {
         }
     }
 
-    /// Balancer V2 — `vault` is the singleton Vault address (the swap/quote
-    /// target). Pools are listed via the Balancer GraphQL API, not a scan.
+    /// Balancer V2 — `vault` is the singleton Vault address used to scan
+    /// `PoolRegistered` logs and read pool metadata on-chain.
     pub const fn balancer(name: &'static str, vault: Address) -> Self {
         Self {
             name, family: DexFamily::Balancer, subgraph_id: "", quoter: None,

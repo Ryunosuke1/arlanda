@@ -109,22 +109,28 @@ impl BalancerPool {
     /// Closed-form Balancer weighted out-given-in (raw units):
     ///   aOut = Bout * (1 - (Bin / (Bin + aIn*(1-fee)))^(Win/Wout))
     fn weighted_out(&self, token_in: Address, amount_in: U256) -> Option<U256> {
-        let (b_in, b_out, w_in, w_out) = if token_in == self.tokens[0] {
-            (self.balance0, self.balance1, self.weight0, self.weight1)
+        let (b_in, b_out, w_in, w_out, decimals_in, decimals_out) = if token_in == self.tokens[0] {
+            (self.balance0, self.balance1, self.weight0, self.weight1, self.token0_decimals, self.token1_decimals)
         } else {
-            (self.balance1, self.balance0, self.weight1, self.weight0)
+            (self.balance1, self.balance0, self.weight1, self.weight0, self.token1_decimals, self.token0_decimals)
         };
-        let (bin, bout) = (u256_to_f64(b_in), u256_to_f64(b_out));
+        let scale_in = Self::scaling_factor(decimals_in)?;
+        let scale_out = Self::scaling_factor(decimals_out)?;
+        let (bin, bout) = (u256_to_f64(b_in) * scale_in, u256_to_f64(b_out) * scale_out);
         let (win, wout) = (u256_to_f64(w_in), u256_to_f64(w_out));
         if bin <= 0.0 || bout <= 0.0 || win <= 0.0 || wout <= 0.0 { return None; }
         let fee = u256_to_f64(self.swap_fee) / WAD as f64;
         let gamma = 1.0 - fee;
-        let ain = u256_to_f64(amount_in) * gamma;
+        let ain = u256_to_f64(amount_in) * scale_in * gamma;
         if ain <= 0.0 { return None; }
         let base = bin / (bin + ain);
         let exponent = win / wout;
-        let aout = bout * (1.0 - base.powf(exponent));
+        let aout = bout * (1.0 - base.powf(exponent)) / scale_out;
         Some(f64_to_u256(aout))
+    }
+
+    fn scaling_factor(decimals: u8) -> Option<f64> {
+        (decimals <= 18).then(|| 10f64.powi(18 - decimals as i32))
     }
 }
 
@@ -316,5 +322,22 @@ mod tests {
         let (d0, d1) = p.compute_delta(1.1, 1.0);
         assert!(d0 < 0.0); // token0 flows out (to us)
         assert!(d1 > 0.0); // token1 flows in
+    }
+
+    #[test]
+    fn weighted_quote_normalizes_token_decimals() {
+        let mut p = pool_5050();
+        p.token1_decimals = 6;
+        p.balance0 = U256::from(10_000u64) * U256::from(WAD);
+        p.balance1 = U256::from(10_000_000_000u64);
+        p.swap_fee = U256::ZERO;
+        assert_eq!(
+            p.quote_swap(
+                crate::constants::WETH_ADDRESS,
+                crate::constants::USDC_ADDRESS,
+                U256::from(1_000u64) * U256::from(WAD),
+            ).unwrap().amount_out,
+            U256::from(909_090_909u64)
+        );
     }
 }

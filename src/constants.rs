@@ -46,7 +46,7 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
         // Sky + Spark: fixed-rate PSM (USDS/DAI ↔ USDC 1:1) and ERC-4626 savings
         // vault legs (sUSDS↔USDS, sDAI↔DAI). Synthetic — no subgraph/factory.
         DexEntry::sky("sky_spark"),
-        // Balancer V2 weighted pools — listed via the Balancer GraphQL API.
+        // Balancer V2 weighted pools — discovered from Vault PoolRegistered logs.
         DexEntry::balancer("balancer_v2", BALANCER_V2_VAULT),
         // Curve StableSwap-NG — on-chain factory enumeration (crvUSD/USDe/GHO/…).
         DexEntry::curve_onchain("curve_stableswap_ng", CURVE_STABLE_NG_FACTORY),
@@ -796,8 +796,8 @@ pub const SUSHISWAP_V3_ROUTER: Address = address!("2214A42d8e2A1d20635c2cb066442
 
 // --- Balancer V2 (Ethereum) ---
 /// Balancer V2 Vault — the singleton entry point for every Balancer pool (same
-/// address on all chains). Pools are listed via the Balancer GraphQL API; exact
-/// quotes use `Vault.queryBatchSwap` via eth_call, and live balances via
+/// address on all chains). Pools are discovered from `PoolRegistered` logs;
+/// exact quotes use `Vault.queryBatchSwap` via eth_call, and live balances via
 /// `Vault.getPoolTokens`.
 pub const BALANCER_V2_VAULT: Address = address!("BA12222222228d8Ba445958a75a0704d566BF2C8");
 /// Balancer V3 Vault (live balances) + Router (single-token exact-in quote). V3
