@@ -6,7 +6,7 @@ use std::time::Duration;
 use tokio::time::timeout;
 use crate::errors::ArlandaError;
 use crate::pool::AnyPool;
-use crate::pools::{UniswapV2Pool, CurvePool, IdentityPool};
+use crate::pools::{UniswapV2Pool, CurvePool, BalancerPool, IdentityPool};
 
 /// PoolEnumerator manages pool state refresh with configurable RPC transport.
 pub struct PoolEnumerator<P: Provider> {
@@ -22,6 +22,7 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
         let mut uniswap_v2 = Vec::new();
         let mut uniswap_v3 = Vec::new();
         let mut curve = Vec::new();
+        let mut balancer = Vec::new();
         let mut identity = Vec::new();
         let mut aave = Vec::new();
         let mut sky = Vec::new();
@@ -36,6 +37,7 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
                 AnyPool::UniswapV2(p) => uniswap_v2.push(p),
                 AnyPool::UniswapV3(p) => uniswap_v3.push(p),
                 AnyPool::Curve(p) => curve.push(p),
+                AnyPool::Balancer(p) => balancer.push(p),
                 AnyPool::Identity(p) => identity.push(p),
                 AnyPool::Aave(p) => aave.push(p),
                 AnyPool::Sky(p) => sky.push(p),
@@ -61,6 +63,11 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
             timeout(Duration::from_secs(60), CurvePool::refresh_many(&self.provider, curve.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during Curve pool refresh".to_string()))??;
+        }
+        if !balancer.is_empty() {
+            timeout(Duration::from_secs(60), BalancerPool::refresh_many(&self.provider, balancer.as_mut_slice()))
+                .await
+                .map_err(|_| ArlandaError::RpcError("RPC timeout during Balancer pool refresh".to_string()))??;
         }
         if !identity.is_empty() {
             timeout(Duration::from_secs(10), IdentityPool::refresh_many(&self.provider, identity.as_mut_slice()))
