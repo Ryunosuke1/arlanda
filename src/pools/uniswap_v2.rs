@@ -8,7 +8,7 @@ use crate::errors::ArlandaError;
 sol! {
     #[sol(rpc)]
     interface IUniswapV2Pair {
-        function getReserves() external view returns (uint112 reserve0, uint112 reserve1, uint32 blockTimestampLast);
+        function getReserves() external view returns (uint112 reserve0, uint112 reserve1);
         function token0() external view returns (address);
         function token1() external view returns (address);
     }
@@ -24,33 +24,84 @@ pub struct UniswapV2Pool {
     pub reserve0: U256,
     pub reserve1: U256,
     pub stale: bool,
+    /// Swap router for the execution leg. `None` = the chain's default UniswapV2
+    /// router; V2 forks (SushiSwap V2 etc.) set their own via
+    /// [`with_router`](Self::with_router) so the arb leg hits the right pool.
+    pub router: Option<Address>,
 }
 
 const MULTICALL_BATCH_SIZE: usize = 128;
 
 impl UniswapV2Pool {
+    #[allow(clippy::too_many_arguments)] // pool constructor needs all fields; a builder would add indirection without clarity gain
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, stale: false }
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, stale: false, router: None }
     }
 
-    pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
+    /// Override the swap router (for V2 forks like SushiSwap V2).
+    pub fn with_router(mut self, router: Address) -> Self {
+        self.router = Some(router);
+        self
+    }
+
+    pub async fn refresh_many<P: Provider + Clone>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
         if pools.is_empty() {
             return Ok(());
         }
 
-        for batch in pools.chunks_mut(MULTICALL_BATCH_SIZE) {
-            let multicall = batch.iter().fold(provider.multicall().dynamic(), |multicall, pool| {
-                multicall.add_dynamic(IUniswapV2Pair::new(pool.id, provider).getReserves())
-            });
+        // Run the per-batch `getReserves` multicalls concurrently (bounded) rather
+        // than one wave at a time: with thousands of V2 pools (e.g. SushiSwap's
+        // ~4.6k on Ethereum) a sequential pass blows the refresh timeout. We read
+        // concurrently, then assign back by index. A batch that fails (transient
+        // RPC/429) marks just its pools stale instead of aborting the whole refresh.
+        use futures::stream::{self, StreamExt};
+        const CONCURRENCY: usize = 8;
 
-            let reserves = multicall.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+        let ids: Vec<Address> = pools.iter().map(|p| p.id).collect();
+        let mut batches: Vec<(usize, Vec<Address>)> = Vec::new();
+        let mut start = 0;
+        while start < ids.len() {
+            let end = (start + MULTICALL_BATCH_SIZE).min(ids.len());
+            batches.push((start, ids[start..end].to_vec()));
+            start = end;
+        }
 
-            for (pool, res) in batch.iter_mut().zip(reserves) {
-                let pool = &mut **pool;
-                pool.reserve0 = U256::from(res.reserve0);
-                pool.reserve1 = U256::from(res.reserve1);
-                pool.stale = false;
+        let results = stream::iter(batches)
+            .map(|(start, batch_ids)| {
+                let provider = provider.clone();
+                async move {
+                    let n = batch_ids.len();
+                    let mut mc = provider.multicall().dynamic();
+                    for id in &batch_ids {
+                        mc = mc.add_dynamic(IUniswapV2Pair::new(*id, &provider).getReserves());
+                    }
+                    let res = mc.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()));
+                    (start, n, res)
+                }
+            })
+            .buffer_unordered(CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+
+        let mut failed = 0usize;
+        for (start, n, res) in results {
+            match res {
+                Ok(reserves) => {
+                    for (k, r) in reserves.into_iter().enumerate() {
+                        let pool = &mut *pools[start + k];
+                        pool.reserve0 = U256::from(r.reserve0);
+                        pool.reserve1 = U256::from(r.reserve1);
+                        pool.stale = false;
+                    }
+                }
+                Err(_) => {
+                    failed += n;
+                    for k in 0..n { pools[start + k].stale = true; }
+                }
             }
+        }
+        if failed > 0 {
+            tracing::warn!("UniswapV2 refresh: {} pool(s) marked stale after batch RPC failure", failed);
         }
 
         Ok(())
@@ -95,7 +146,7 @@ impl UniswapV2Pool {
 }
 
 impl Pool for UniswapV2Pool {
-    fn tokens(&self) -> &[Address] { &self.tokens }
+    fn tokens(&self) -> Vec<crate::token_id::TokenId> { self.tokens.iter().map(|t| crate::token_id::TokenId::evm(*t)).collect() }
     fn quote_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
         if !self.supports_pair(token_in, token_out) { return Err(ArlandaError::UnsupportedPair(token_in, token_out)); }
         if self.stale { return Err(ArlandaError::InvalidState("stale".into())); }
@@ -190,6 +241,7 @@ mod tests {
             token1_decimals: 18,
             chain: crate::engine::Chain::Ethereum,
             stale: false,
+            router: None,
         };
         assert_eq!(pool.metadata().fee_ppm, 3000, "UniswapV2 fee should be 3000 ppm (0.3%)");
     }

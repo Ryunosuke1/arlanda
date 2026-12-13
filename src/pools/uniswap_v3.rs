@@ -13,6 +13,23 @@ sol! {
         function token0() external view returns (address);
         function token1() external view returns (address);
     }
+
+    /// Uniswap V3 QuoterV2. `quoteExactInputSingle` is NOT view (it actually
+    /// runs the swap internally and then reverts), but calling it via `eth_call`
+    /// (or `provider.call(...)`) gets the return values without state mutation.
+    #[sol(rpc)]
+    interface IQuoterV2 {
+        struct QuoteExactInputSingleParams {
+            address tokenIn;
+            address tokenOut;
+            uint256 amountIn;
+            uint24 fee;
+            uint160 sqrtPriceLimitX96;
+        }
+        function quoteExactInputSingle(QuoteExactInputSingleParams memory params)
+            external
+            returns (uint256 amountOut, uint160 sqrtPriceX96After, uint32 initializedTicksCrossed, uint256 gasEstimate);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -27,11 +44,33 @@ pub struct UniswapV3Pool {
     pub tick: i32,
     pub fee_ppm: u32,
     pub stale: bool,
+    /// QuoterV2 address used for on-chain quotes. Defaults to the canonical
+    /// Uniswap V3 mainnet QuoterV2; minor chains / V3 forks (PancakeV3 etc.)
+    /// override it via [`with_quoter`](Self::with_quoter), since the quoter
+    /// address differs per deployment and a wrong one silently reverts.
+    pub quoter: Address,
+    /// SwapRouter for the execution leg. `None` = use the chain's default Uniswap
+    /// SwapRouter02; V3 forks (SushiSwap V3 etc.) set their own via
+    /// [`with_router`](Self::with_router) so the arb leg hits the right pool.
+    pub router: Option<Address>,
 }
 
 impl UniswapV3Pool {
+    #[allow(clippy::too_many_arguments)] // pool constructor needs all fields; a builder would add indirection without clarity gain
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, sqrt_price_x96: U256, liquidity: u128, tick: i32, fee_ppm: u32) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_ppm, stale: false }
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_ppm, stale: false, quoter: crate::constants::UNISWAP_V3_QUOTER_V2, router: None }
+    }
+
+    /// Override the QuoterV2 address (for non-mainnet chains and V3 forks).
+    pub fn with_quoter(mut self, quoter: Address) -> Self {
+        self.quoter = quoter;
+        self
+    }
+
+    /// Override the SwapRouter (for V3 forks like SushiSwap V3).
+    pub fn with_router(mut self, router: Address) -> Self {
+        self.router = Some(router);
+        self
     }
 
     pub async fn refresh_many<P: Provider + Clone + 'static>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
@@ -88,13 +127,67 @@ impl UniswapV3Pool {
 }
 
 impl UniswapV3Pool {
+    /// Accurate quote via the Uniswap V3 QuoterV2 contract. Falls back to the
+    /// in-memory constant-product approximation if the on-chain call fails
+    /// (e.g. when running against a chain where QuoterV2 isn't deployed).
+    ///
+    /// QuoterV2 actually runs the swap internally and then reverts to return
+    /// values via the revert data; alloy's generated `.call().await` handles
+    /// this correctly via `eth_call`.
     pub async fn eth_call_quote<P: Provider>(&self, provider: &P, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
-        self.quote_swap(token_in, token_out, amount_in)
+        let params = IQuoterV2::QuoteExactInputSingleParams {
+            tokenIn: token_in,
+            tokenOut: token_out,
+            amountIn: amount_in,
+            fee: alloy::primitives::Uint::<24, 1>::from(self.fee_ppm),
+            sqrtPriceLimitX96: alloy::primitives::Uint::ZERO,
+        };
+
+        let quoter = IQuoterV2::new(self.quoter, provider);
+        match quoter.quoteExactInputSingle(params).call().await {
+            Ok(ret) => Ok(QuoteResponse {
+                amount_out: ret.amountOut,
+                fee: U256::ZERO,
+                price_impact_bps: 0,
+            }),
+            Err(e) => {
+                // A QuoterV2 revert is on-chain truth that the swap is non-viable
+                // (e.g. amount_in crosses all initialized ticks / exhausts
+                // liquidity). Falling back to the single-range in-memory quote
+                // would return an optimistic amount that poisons the trusted
+                // on-chain cycle filter and reverts on execution. Propagate it.
+                Err(ArlandaError::RpcError(format!(
+                    "V3 QuoterV2 reverted for pool {:?} ({:?}→{:?}, amount_in={}): {}",
+                    self.id, token_in, token_out, amount_in, e
+                )))
+            }
+        }
+    }
+
+    /// QuoterV2 target + `quoteExactInputSingle` calldata for an exact-input
+    /// quote — for Multicall3-batched cycle simulation (vs the one-shot
+    /// `eth_call_quote`). Decode the result with [`decode_quote_output`].
+    pub fn quote_call(&self, token_in: Address, token_out: Address, amount_in: U256) -> (Address, Vec<u8>) {
+        use alloy::sol_types::SolCall;
+        let params = IQuoterV2::QuoteExactInputSingleParams {
+            tokenIn: token_in,
+            tokenOut: token_out,
+            amountIn: amount_in,
+            fee: alloy::primitives::Uint::<24, 1>::from(self.fee_ppm),
+            sqrtPriceLimitX96: alloy::primitives::Uint::ZERO,
+        };
+        (self.quoter, IQuoterV2::quoteExactInputSingleCall { params }.abi_encode())
+    }
+
+    /// Decode `amountOut` from a `quoteExactInputSingle` return.
+    pub fn decode_quote_output(bytes: &[u8]) -> Option<U256> {
+        use alloy::sol_types::SolCall;
+        IQuoterV2::quoteExactInputSingleCall::abi_decode_returns(bytes).ok().map(|r| r.amountOut)
     }
 }
 
 impl Pool for UniswapV3Pool {
-    fn tokens(&self) -> &[Address] { &self.tokens }
+    fn tokens(&self) -> Vec<crate::token_id::TokenId> { self.tokens.iter().map(|t| crate::token_id::TokenId::evm(*t)).collect() }
     fn quote_swap(&self, token_in: Address, _token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
         let sqrt_p = crate::pool::u256_to_f64(self.sqrt_price_x96) / (2.0f64.powi(96));
         let liq = self.liquidity as f64;
