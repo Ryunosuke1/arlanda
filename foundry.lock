@@ -1,4 +1,16 @@
 {
+  "contracts/lib/balancer-v2-monorepo": {
+    "rev": "316ded078ddc2f1b28da5804d25752af67453435"
+  },
+  "contracts/lib/forge-std": {
+    "rev": "620536fa5277db4e3fd46772d5cbc1ea0696fb43"
+  },
+  "contracts/lib/openzeppelin-contracts": {
+    "rev": "5fd1781b1454fd1ef8e722282f86f9293cacf256"
+  },
+  "contracts/lib/v4-core": {
+    "rev": "e50237c43811bd9b526eff40f26772152a42daba"
+  },
   "lib/v4-core": {
     "tag": {
       "name": "v4.0.0",

@@ -2,6 +2,9 @@
   "../lib/v4-core": {
     "rev": "e50237c43811bd9b526eff40f26772152a42daba"
   },
+  "lib/balancer-v2-monorepo": {
+    "rev": "316ded078ddc2f1b28da5804d25752af67453435"
+  },
   "lib/forge-std": {
     "tag": {
       "name": "v1.16.1",
