@@ -8,10 +8,9 @@ use crate::errors::ArlandaError;
 sol! {
     #[sol(rpc)]
     interface IVelodromeV2Pair {
-        function getReserves() external view returns (uint128 reserve0, uint128 reserve1);
+        function getReserves() external view returns (uint256 reserve0, uint256 reserve1);
         function token0() external view returns (address);
         function token1() external view returns (address);
-        function fee() external view returns (uint24);
     }
 }
 
@@ -29,17 +28,18 @@ pub struct VelodromeV2VolatilePool {
 }
 
 impl VelodromeV2VolatilePool {
+    #[allow(clippy::too_many_arguments)] // pool constructor needs all fields; a builder would add indirection without clarity gain
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, fee_ppm: u32) -> Self {
         Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, fee_ppm, stale: false }
     }
 
     pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
+        // Velodrome V2 pools expose no `fee()` getter (the fee lives in the
+        // PoolFactory); fee_ppm is set at discovery time. Only reserves refresh.
         let pool = IVelodromeV2Pair::new(self.id, provider);
         let reserves = pool.getReserves().call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-        let fee = pool.fee().call().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-        self.reserve0 = U256::from(reserves.reserve0);
-        self.reserve1 = U256::from(reserves.reserve1);
-        self.fee_ppm = fee.to::<u32>() * 100;
+        self.reserve0 = reserves.reserve0;
+        self.reserve1 = reserves.reserve1;
         self.stale = false;
         Ok(())
     }
@@ -47,19 +47,17 @@ impl VelodromeV2VolatilePool {
     pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
         if pools.is_empty() { return Ok(()); }
         for batch in pools.chunks_mut(32) {
+            // Only reserves are fetched. Velodrome V2 pools have no `fee()`
+            // (fee is held by the PoolFactory) and fee_ppm is set at discovery.
             let mut multicall_res = provider.multicall().dynamic();
-            let mut multicall_fee = provider.multicall().dynamic();
             for pool in batch.iter() {
                 multicall_res = multicall_res.add_dynamic(IVelodromeV2Pair::new(pool.id, provider).getReserves());
-                multicall_fee = multicall_fee.add_dynamic(IVelodromeV2Pair::new(pool.id, provider).fee());
             }
             let res_results = multicall_res.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-            let fee_results = multicall_fee.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
             for (i, pool) in batch.iter_mut().enumerate() {
                 let pool = &mut **pool;
-                pool.reserve0 = U256::from(res_results[i].reserve0);
-                pool.reserve1 = U256::from(res_results[i].reserve1);
-                pool.fee_ppm = fee_results[i].to::<u32>() * 100;
+                pool.reserve0 = res_results[i].reserve0;
+                pool.reserve1 = res_results[i].reserve1;
                 pool.stale = false;
             }
         }
@@ -78,7 +76,7 @@ impl VelodromeV2VolatilePool {
 }
 
 impl Pool for VelodromeV2VolatilePool {
-    fn tokens(&self) -> &[Address] { &self.tokens }
+    fn tokens(&self) -> Vec<crate::token_id::TokenId> { self.tokens.iter().map(|t| crate::token_id::TokenId::evm(*t)).collect() }
     fn quote_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
         if !self.supports_pair(token_in, token_out) { return Err(ArlandaError::UnsupportedPair(token_in, token_out)); }
         if self.stale { return Err(ArlandaError::InvalidState("stale".into())); }
