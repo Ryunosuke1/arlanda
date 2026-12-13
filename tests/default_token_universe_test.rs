@@ -11,7 +11,7 @@ fn test_discovery_config_default_universe() {
     let usdc = address!("A0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48");
     let weth = address!("C02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2");
 
-    assert!(tokens.contains(&usdc), "Should contain USDC");
-    assert!(tokens.contains(&weth), "Should contain WETH");
+    assert!(tokens.contains(&arlanda::token_id::TokenId::evm(usdc)), "Should contain USDC");
+    assert!(tokens.contains(&arlanda::token_id::TokenId::evm(weth)), "Should contain WETH");
     assert!(tokens.len() >= 80, "Universe should have at least 80 tokens, found {}", tokens.len());
 }

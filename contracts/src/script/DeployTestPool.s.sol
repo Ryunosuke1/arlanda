@@ -1,7 +1,12 @@
 pragma solidity ^0.8.26;
 
 import {Script} from "forge-std/Script.sol";
+import {console} from "forge-std/console.sol";
 import {IERC20} from "@openzeppelin/contracts/interfaces/IERC20.sol";
+
+interface IWETHDeposit {
+    function deposit() external payable;
+}
 
 /// @notice Deploys test liquidity on anvil fork.
 ///         forge script script/DeployTestPool.s.sol --rpc-url ... --broadcast
@@ -27,7 +32,7 @@ contract DeployTestPool is Script {
                 hex"ff",
                 FACTORY,
                 keccak256(abi.encodePacked(TOKEN0, TOKEN1)),
-                hex"96e8ac4277198ff8b6f785478aa9a39f403cb768dd02cbee326c3e7da18b1f1" // V2 init code hash
+                hex"96e8ac4277198ff8b6f785478aa9a39f403cb768dd02cbee326c3e7da18b1f1f" // V2 init code hash
             ))
         )));
 
@@ -51,10 +56,10 @@ contract DeployTestPool is Script {
 
         // 3. Deposit ETH to get WETH if needed
         if (TOKEN0 == WETH) {
-            IERC20(WETH).deposit{value: AMOUNT0}();
+            IWETHDeposit(WETH).deposit{value: AMOUNT0}();
         }
         if (TOKEN1 == WETH) {
-            IERC20(WETH).deposit{value: AMOUNT1}();
+            IWETHDeposit(WETH).deposit{value: AMOUNT1}();
         }
 
         // 4. Transfer tokens to pair

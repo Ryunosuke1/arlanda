@@ -4,10 +4,7 @@ use serde::{Deserialize, Serialize};
 use crate::errors::ArlandaError;
 use crate::engine::Chain;
 use crate::pool::AnyPool;
-use crate::pools::{
-    VelodromeV2VolatilePool, VelodromeV2StablePool,
-    VelodromeSlipstreamPool,
-};
+use crate::pools::{VelodromeV2VolatilePool, VelodromeV2StablePool};
 use super::PoolDiscovery;
 
 pub struct VelodromeDiscovery {
@@ -57,7 +54,7 @@ struct SubgraphToken {
 }
 
 impl PoolDiscovery for VelodromeDiscovery {
-    async fn discover<P: Provider>(&self, _provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
+    async fn discover<P: Provider + Clone + 'static>(&self, _provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
         let client = reqwest::Client::new();
         
         let mut pools: Vec<AnyPool> = Vec::new();
@@ -87,11 +84,10 @@ impl PoolDiscovery for VelodromeDiscovery {
                 .await
                 .map_err(|e| ArlandaError::RpcError(format!("Failed to parse Subgraph response: {}", e)))?;
 
-            if let Some(errors) = &data.errors {
-                if !errors.is_empty() {
+            if let Some(errors) = &data.errors
+                && !errors.is_empty() {
                     return Err(ArlandaError::RpcError(format!("Subgraph returned errors: {:?}", errors)));
                 }
-            }
 
             let subgraph_data = data.data.ok_or_else(|| ArlandaError::RpcError("No data in Subgraph response".to_string()))?;
             let len = subgraph_data.pools.len();

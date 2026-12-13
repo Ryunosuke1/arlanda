@@ -1,0 +1,5 @@
+# Foundry deploy/run artifacts — may embed sensitive values (keys, RPC URLs).
+# Never commit these.
+broadcast/
+cache/**/run-latest.json
+.DS_Store
