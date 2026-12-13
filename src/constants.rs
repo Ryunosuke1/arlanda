@@ -147,6 +147,30 @@ pub const BASE_CONFIG: ChainConfig = ChainConfig {
     ],
 };
 
+// --- Avalanche C-Chain ---
+pub const AVALANCHE_LB_FACTORY: Address = address!("8e42f2F4101563bF679975178e880FD87d3eFd4e");
+pub const AVALANCHE_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Avalanche,
+    weth: address!("B31f66AA3C1e785363F0875A1B74E27b85FD66c7"),
+    usdc: address!("A7D7079b0FEaD91F3e65f86E8915Cb59C1a4C664"),
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://api.avax.network/ext/bc/C/rpc"],
+    dexes: &[DexEntry::liquidity_book("trader_joe_liquidity_book", AVALANCHE_LB_FACTORY)],
+};
+
+// --- Mantle ---
+pub const MANTLE_LB_FACTORY: Address = address!("a6630671775c4EA2743840F9A5016dCf2A104054");
+pub const MANTLE_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Mantle,
+    weth: address!("78c1b0c915c4faa5fffa6cabf0219da63d7f4cb8"),
+    usdc: address!("201EBa5CC46D216Ce6DC03F6a759e8E766e956aE"),
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://rpc.mantle.xyz"],
+    dexes: &[DexEntry::liquidity_book("merchant_moe_liquidity_book", MANTLE_LB_FACTORY)],
+};
+
 // --- ZKsync Era (chain 324) ---
 // UniV2-fork factories (verified on-chain: factory() reverse-lookup from live
 // WETH/USDC.e pools; each answers allPairsLength()/allPairs() + getReserves()).
@@ -614,6 +638,8 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Optimism => &OPTIMISM_CONFIG,
         Chain::Base => &BASE_CONFIG,
         Chain::Polygon => &POLYGON_CONFIG,
+        Chain::Avalanche => &AVALANCHE_CONFIG,
+        Chain::Mantle => &MANTLE_CONFIG,
         Chain::Monad => &MONAD_CONFIG,
         Chain::Unichain => &UNICHAIN_CONFIG,
         Chain::Zksync => &ZKSYNC_CONFIG,

@@ -186,6 +186,12 @@ pub(crate) fn swap_v3_fixed_sentinel() -> Address {
     Address::new(b)
 }
 
+pub(crate) fn swap_liquidity_book_sentinel() -> Address {
+    let mut b = [0u8; 20];
+    b[19] = 19;
+    Address::new(b)
+}
+
 /// Sentinel for a Balancer V2 swap via the Vault. One sentinel covers both
 /// variants: data = (vault, poolId, tokenIn, tokenOut, amountIn, deadline) where
 /// amountIn == 0 means dynamic (swap the full current balanceOf(tokenIn)).
@@ -635,6 +641,15 @@ pub(crate) fn encode_cycle_calldata(
                 }
             }
 
+            DexType::LiquidityBook => {
+                let amount = if has_v4 { leg.amount_in } else { U256::ZERO };
+                let data: Vec<u8> = (leg.pool_id, token_in, token_out, amount).abi_encode_params();
+                calls.push(IArbitrageRouter::Call3 {
+                    target: swap_liquidity_book_sentinel(),
+                    data: data.into(),
+                });
+            }
+
             DexType::Balancer => {
                 // Fixed amount when the cycle has a V4 leg (preserve the V4 settle
                 // reserve, like the V2/V3 arms); dynamic balanceOf otherwise.
@@ -882,6 +897,13 @@ pub(crate) fn encode_mpo_dag(
                     data: data.into(),
                 });
             }
+            DexType::LiquidityBook => {
+                let data: Vec<u8> = (inst.pool_id, token_in, token_out, inst.amount_in).abi_encode_params();
+                calls.push(IArbitrageRouter::Call3 {
+                    target: swap_liquidity_book_sentinel(),
+                    data: data.into(),
+                });
+            }
             _ => {
                 // Unsupported DEX type for MPO direct — skip leg (its tokens won't flow)
                 tracing::debug!("encode_mpo_dag: skipping pool {:?} with unsupported dex_type {:?}", inst.pool_id, dex_type);
@@ -1094,6 +1116,13 @@ pub(crate) fn encode_merged_cycles(
                     ).abi_encode_params();
                     calls.push(IArbitrageRouter::Call3 {
                         target: swap_v3_fixed_sentinel(),
+                        data: data.into(),
+                    });
+                }
+                DexType::LiquidityBook => {
+                    let data: Vec<u8> = (leg.pool_id, token_in, token_out, leg.amount_in).abi_encode_params();
+                    calls.push(IArbitrageRouter::Call3 {
+                        target: swap_liquidity_book_sentinel(),
                         data: data.into(),
                     });
                 }

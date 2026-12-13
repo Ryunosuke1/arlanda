@@ -93,6 +93,7 @@ fn swap_velo_v2_sentinel() -> Address { sentinel(15) }
 fn swap_velo_v2_fixed_sentinel() -> Address { sentinel(16) }
 fn swap_slipstream_sentinel() -> Address { sentinel(17) }
 fn swap_slipstream_fixed_sentinel() -> Address { sentinel(18) }
+fn swap_liquidity_book_sentinel() -> Address { sentinel(19) }
 
 /// V4 PoolKey components needed to encode a swap, keyed by the pool's synthetic id.
 #[derive(Clone)]
@@ -417,6 +418,11 @@ impl ExecContext {
                         calls.push(IArbitrageRouter::Call3 { target: swap_v3_sentinel(), data: data.into() });
                     }
                 }
+                DexType::LiquidityBook => {
+                    let amount = if has_v4 { leg.amount_in } else { U256::ZERO };
+                    let data: Vec<u8> = (leg.pool_id, token_in, token_out, amount).abi_encode_params();
+                    calls.push(IArbitrageRouter::Call3 { target: swap_liquidity_book_sentinel(), data: data.into() });
+                }
                 DexType::Balancer => {
                     let amt = if has_v4 { Some(leg.amount_in) } else { None };
                     let call = if exec.balancer_v3.is_some() {
@@ -529,6 +535,10 @@ impl ExecContext {
                         let fee = alloy::primitives::Uint::<24, 1>::from(fee_bps);
                         let data: Vec<u8> = (exec.router.unwrap_or(self.v3_router), token_in, token_out, fee, leg.amount_in, U256::from(block_deadline)).abi_encode_params();
                         calls.push(IArbitrageRouter::Call3 { target: swap_v3_fixed_sentinel(), data: data.into() });
+                    }
+                    DexType::LiquidityBook => {
+                        let data: Vec<u8> = (leg.pool_id, token_in, token_out, leg.amount_in).abi_encode_params();
+                        calls.push(IArbitrageRouter::Call3 { target: swap_liquidity_book_sentinel(), data: data.into() });
                     }
                     DexType::Balancer => {
                         let call = if exec.balancer_v3.is_some() {

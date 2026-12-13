@@ -28,6 +28,7 @@ use crate::discovery::onchain_solidly::SolidlySwapFactoryDiscovery;
 use crate::discovery::syncswap::SyncSwapDiscovery;
 use crate::discovery::izumi::IzumiDiscovery;
 use crate::discovery::maverick::MaverickDiscovery;
+use crate::discovery::liquidity_book::LiquidityBookDiscovery;
 use crate::discovery::sky::SkyDiscovery;
 use crate::discovery::balancer::BalancerDiscovery;
 use crate::discovery::messari_v3::MessariV3Discovery;
@@ -71,6 +72,8 @@ pub enum DexFamily {
     /// Maverick V2 — a bin AMM on ZKsync. On-chain factory enumeration (`factory`);
     /// quoted via MaverickV2Quoter (`quoter`), CP approximation for cycle-finding.
     Maverick,
+    /// Liquidity Book bin AMM (Trader Joe / Merchant Moe); exact quote via pair.
+    LiquidityBook,
     /// Sky Protocol + Spark fixed-rate legs (PSM 1:1, ERC-4626 savings vaults).
     /// Synthetic — discovered from the chain config's token addresses, no
     /// subgraph or factory.
@@ -209,6 +212,14 @@ impl DexEntry {
     pub const fn maverick(name: &'static str, factory: Address, quoter: Address) -> Self {
         Self {
             name, family: DexFamily::Maverick, subgraph_id: "", quoter: Some(quoter),
+            router: None, env_override: None, factory: Some(factory), from_block: 0,
+        }
+    }
+
+    /// Liquidity Book factory enumeration for the configured WETH/USDC pair.
+    pub const fn liquidity_book(name: &'static str, factory: Address) -> Self {
+        Self {
+            name, family: DexFamily::LiquidityBook, subgraph_id: "", quoter: None,
             router: None, env_override: None, factory: Some(factory), from_block: 0,
         }
     }
@@ -373,6 +384,11 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                         }
                     }
                 }
+                DexFamily::LiquidityBook => {
+                    Some(AnyDiscovery::LiquidityBook(
+                        LiquidityBookDiscovery::with_factory(factory),
+                    ))
+                }
                 DexFamily::Balancer => {
                     Some(AnyDiscovery::Balancer(BalancerDiscovery::new(factory)))
                 }
@@ -453,6 +469,10 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                 continue;
             }
             DexFamily::Sky => unreachable!("Sky handled before the factory/subgraph split"),
+            DexFamily::LiquidityBook => {
+                tracing::warn!("registry: {} (Liquidity Book) needs a factory, not a subgraph — skipped", dex.name);
+                continue;
+            }
         };
         tracing::info!("registry: {} ({:?}) discovery enabled", dex.name, dex.family);
         out.push(disc);
@@ -493,6 +513,24 @@ mod tests {
     #[test]
     fn empty_registry_yields_no_discoveries() {
         assert!(build_discoveries(&[], "k", Chain::Ethereum).is_empty());
+    }
+
+    #[test]
+    fn liquidity_book_chain_configs_build_one_factory_discovery() {
+        for chain in [Chain::Avalanche, Chain::Mantle] {
+            let config = crate::constants::get_config(chain);
+            assert_eq!(config.dexes.len(), 1);
+            assert_eq!(config.dexes[0].family, DexFamily::LiquidityBook);
+            assert!(config.dexes[0].factory.is_some());
+            assert!(matches!(
+                build_discoveries(config.dexes, "k", chain).as_slice(),
+                [AnyDiscovery::LiquidityBook(_)]
+            ));
+        }
+        assert_ne!(
+            crate::constants::AVALANCHE_CONFIG.dexes[0].name,
+            crate::constants::MANTLE_CONFIG.dexes[0].name,
+        );
     }
 
     // Parity guards: the real chain configs must produce the same discovery set

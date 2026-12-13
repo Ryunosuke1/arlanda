@@ -20,6 +20,7 @@ pub mod balancer;
 pub mod liquidation;
 pub mod iziswap;
 pub mod maverick;
+pub mod liquidity_book;
 
 pub use curve::CurvePool;
 pub use identity::IdentityPool;
@@ -38,3 +39,4 @@ pub use balancer::BalancerPool;
 pub use liquidation::{LiquidationPool, LiquidationProtocol};
 pub use iziswap::IziSwapPool;
 pub use maverick::MaverickPool;
+pub use liquidity_book::LiquidityBookPool;

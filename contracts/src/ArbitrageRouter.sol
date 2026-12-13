@@ -71,6 +71,12 @@ interface ICurveCryptoExchange {
     function exchange(uint256 i, uint256 j, uint256 dx, uint256 min_dy) external returns (uint256);
 }
 
+interface ILiquidityBookPair {
+    function getTokenX() external view returns (address);
+    function getTokenY() external view returns (address);
+    function swap(bool swapForY, address to) external returns (bytes32 amountsOut);
+}
+
 /// ERC-4626 tokenized vault (savings tokens: sfrxETH, scrvUSD, sUSDe, …).
 interface IERC4626Vault {
     function deposit(uint256 assets, address receiver) external returns (uint256 shares);
@@ -249,6 +255,9 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
     /// balance; `_FIXED` adds an explicit `amountIn` before `deadline`.
     address constant SWAP_SLIPSTREAM = address(uint160(17));
     address constant SWAP_SLIPSTREAM_FIXED = address(uint160(18));
+    /// Sentinel: Liquidity Book pair swap. `data` = (pair, tokenIn, tokenOut,
+    /// amountIn); amountIn == 0 spends the full current tokenIn balance.
+    address constant SWAP_LIQUIDITY_BOOK = address(uint160(19));
     /// Canonical Permit2 (Balancer V3 pulls token-in through it).
     address constant PERMIT2 = 0x000000000022D473030F116dDEE9F6B43aC78BA3;
 
@@ -365,6 +374,8 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
                 _execSlipstreamSwap(calls[i].data, false);
             } else if (calls[i].target == SWAP_SLIPSTREAM_FIXED) {
                 _execSlipstreamSwap(calls[i].data, true);
+            } else if (calls[i].target == SWAP_LIQUIDITY_BOOK) {
+                _execLiquidityBookSwap(calls[i].data);
             } else {
                 _execExternal(calls[i], i);
             }
@@ -496,6 +507,24 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback {
     function _execExternal(Call3Data memory call, uint256 index) internal {
         (bool success, bytes memory ret) = call.target.call(call.data);
         if (!success) revert CallFailed(index, call.target, ret);
+    }
+
+    function _execLiquidityBookSwap(bytes memory data) internal {
+        (address pair, address tokenIn, address tokenOut, uint256 amountIn) =
+            abi.decode(data, (address, address, address, uint256));
+        if (amountIn == 0) amountIn = IERC20(tokenIn).balanceOf(address(this));
+        if (amountIn == 0) return;
+
+        ILiquidityBookPair lbPair = ILiquidityBookPair(pair);
+        bool swapForY;
+        if (tokenIn == lbPair.getTokenX() && tokenOut == lbPair.getTokenY()) {
+            swapForY = true;
+        } else if (tokenIn != lbPair.getTokenY() || tokenOut != lbPair.getTokenX()) {
+            revert("invalid Liquidity Book pair tokens");
+        }
+
+        IERC20(tokenIn).safeTransfer(pair, amountIn);
+        lbPair.swap(swapForY, address(this));
     }
 
     /// Execute a Uniswap V3 swap via SwapRouter02. `fixedAmount` selects whether

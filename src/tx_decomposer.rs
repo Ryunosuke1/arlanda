@@ -304,12 +304,11 @@ pub fn analytic_optimal_input(
             continue;
         }
         // Only constant-product / concentrated-liquidity legs are Möbius beyond this.
-        // iZiSwap (DL-AMM) and Maverick (bin AMM) both expose a `reserves()` in the
-        // right form — iZiSwap as V3-style virtual reserves (sqrtPrice·liquidity),
-        // Maverick as CP reserves (pool balances) — so the same CP Möbius local
-        // linearization applies; the exact eth_call Quoter remains the profit gate.
+        // iZiSwap (DL-AMM), Maverick (bin AMM), and Liquidity Book expose usable
+        // local reserve approximations for candidate sizing; exact eth_call quotes
+        // remain the profit gate for all three.
         let meta = pool.metadata();
-        if !matches!(meta.dex_type, DexType::UniswapV2 | DexType::UniswapV3 | DexType::UniswapV4 | DexType::IziSwap | DexType::Maverick) {
+        if !matches!(meta.dex_type, DexType::UniswapV2 | DexType::UniswapV3 | DexType::UniswapV4 | DexType::IziSwap | DexType::Maverick | DexType::LiquidityBook) {
             return None;
         }
         let (r0, r1) = pool.reserves();
@@ -510,7 +509,7 @@ fn cycle_out_exact(cycle: &[TradeInstruction], pools: &[AnyPool], x: f64) -> f64
                 amt = sp.quote_out(in_idx, amt.max(0.0) as u128) as f64;
             }
             _ => {
-                // CP / V3 / Maverick / iZiSwap local Möbius (matches the seed model).
+                // CP / V3 / Maverick / iZiSwap / Liquidity Book local Möbius model.
                 let meta = pool.metadata();
                 let (r0, r1) = pool.reserves();
                 let (r_in, r_out) = if leg.token_in == crate::token_id::TokenId::evm(meta.tokens[0]) {

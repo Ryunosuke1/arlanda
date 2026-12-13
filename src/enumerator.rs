@@ -46,6 +46,7 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
         let mut balancer = Vec::new();
         let mut iziswap = Vec::new();
         let mut maverick = Vec::new();
+        let mut liquidity_book = Vec::new();
 
         for pool in pools.iter_mut() {
             match pool {
@@ -68,6 +69,7 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
                 AnyPool::Liquidation(_) => {}
                 AnyPool::IziSwap(p) => iziswap.push(p),
                 AnyPool::Maverick(p) => maverick.push(p),
+                AnyPool::LiquidityBook(p) => liquidity_book.push(p),
                 // Cosmos pools are refreshed wholesale by LCD discovery, not via
                 // the on-chain batch-refresh path here.
                 AnyPool::Cosmos(_) => {}
@@ -205,6 +207,25 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
             && timeout(refresh_timeout(60), crate::pools::MaverickPool::refresh_many(&self.provider, maverick.as_mut_slice())).await.is_err() {
                 tracing::warn!("Maverick pool refresh timed out — keeping last state");
             }
+        if !liquidity_book.is_empty() {
+            use futures::stream::{self, StreamExt};
+            let provider = self.provider.clone();
+            let refresh = stream::iter(liquidity_book.iter_mut())
+                .for_each_concurrent(16, |pool| {
+                    let provider = provider.clone();
+                    async move {
+                        if pool.refresh(&provider).await.is_err() {
+                            pool.stale = true;
+                        }
+                    }
+                });
+            if timeout(refresh_timeout(30), refresh).await.is_err() {
+                tracing::warn!("Liquidity Book pool refresh timed out — keeping last state");
+                for pool in &mut liquidity_book {
+                    pool.stale = true;
+                }
+            }
+        }
 
         Ok(())
     }
