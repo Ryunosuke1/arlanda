@@ -37,6 +37,7 @@ pub(crate) fn parse_chain() -> Chain {
             "mantle" | "mnt" | "5000" => Chain::Mantle,
             "berachain" | "bera" | "80094" => Chain::Berachain,
             "linea" | "59144" => Chain::Linea,
+            "sonic" | "146" => Chain::Sonic,
             _ => Chain::Ethereum,
         })
         .unwrap_or(Chain::Ethereum)
