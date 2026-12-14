@@ -1325,6 +1325,44 @@ pub const LINEA_CONFIG: ChainConfig = ChainConfig {
     ],
 };
 
+// --- Sonic mainnet (chain id 146) ---
+// Native USDC and wrapped Sonic (wS). The Uniswap V3 factory, QuoterV2, and
+// first PoolCreated block were verified on-chain (QuoterV2.factory() matches,
+// wS/USDC fee-3000 pool created at SONIC_UNISWAP_V3_FROM_BLOCK). No canonical
+// Sonic Uniswap V3 subgraph or verified Shadow Exchange deployment was found,
+// so discovery is the on-chain PoolCreated scan and Shadow is omitted.
+// Default RPCs verified live 2026-12-14: publicnode + tenderly accept
+// 10k-block eth_getLogs (drpc free caps at 100, eth_call only);
+// rpc.soniclabs.com was unresponsive from this VM.
+pub const SONIC_UNISWAP_V3_FACTORY: Address = address!("cb2436774c3e191c85056d248ef4260ce5f27a9d");
+pub const SONIC_UNISWAP_V3_QUOTER_V2: Address = address!("5911cb3633e764939edc2d92b7e1ad375bb57649");
+pub const SONIC_UNISWAP_V3_FROM_BLOCK: u64 = 1_693_557;
+
+pub const SONIC_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Sonic,
+    weth: address!("039e2fb66102314ce7b64ce5ce3e5183bc94ad38"),
+    usdc: address!("29219dd400f2bf60e5a23d13be72b486d4038894"),
+    usds: None,
+    susds: None,
+    // drpc free caps eth_getLogs at 100 blocks — excluded so discovery
+    // windows are never routed to an endpoint that must fail them.
+    default_rpc_endpoints: &[
+        "https://sonic-rpc.publicnode.com",
+        "https://sonic.gateway.tenderly.co",
+    ],
+    dexes: &[
+        DexEntry::onchain_v3(
+            "uniswap_v3",
+            SONIC_UNISWAP_V3_FACTORY,
+            SONIC_UNISWAP_V3_QUOTER_V2,
+            SONIC_UNISWAP_V3_FROM_BLOCK,
+        )
+        // 82M-block history: 50k pages (publicnode cap) = ~1,650 windows
+        // instead of ~8,230 at the 10k default.
+        .with_block_page(50_000),
+    ],
+};
+
 /// Get the configuration for a specific chain.
 pub fn get_config(chain: Chain) -> &'static ChainConfig {
     match chain {
@@ -1354,6 +1392,7 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Mantle => &MANTLE_CONFIG,
         Chain::Berachain => &BERACHAIN_CONFIG,
         Chain::Linea => &LINEA_CONFIG,
+        Chain::Sonic => &SONIC_CONFIG,
     }
 }
 
