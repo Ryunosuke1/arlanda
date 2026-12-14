@@ -617,6 +617,12 @@ pub const SEPOLIA_UNIV3_QUOTER_V2: Address = address!("Ed1f6473345F45b75F8179591
 
 /// Curve Twocrypto-NG factory on Sepolia (same deterministic address pattern;
 /// verified on-chain to expose `pool_count`/`pool_list`/`get_coins -> address[2]`).
+/// Uniswap V4 PoolManager on Ethereum Sepolia (official deployment;
+/// verified on-chain 2026-12-14: 24,009 bytes of code). The mainnet
+/// singleton `0x0000...4444` has NO code on Sepolia — PR #48's E2E harness
+/// hardcoded it, so its seed/deploy steps could never succeed.
+pub const SEPOLIA_V4_POOL_MANAGER: Address = address!("E03A1074c86CFeDd5C142C4F04F1a1536e203543");
+
 pub const CURVE_TWOCRYPTO_NG_FACTORY_SEPOLIA: Address = address!("98EE851a00abeE0d95D08cF4Ca2BdCE32aeaAF7F");
 
 // --- Kaia mainnet (formerly Klaytn; chain id 8217) ---
@@ -826,6 +832,21 @@ pub const ROBINHOOD_UNIV3_FACTORY: Address = address!("1f7d7550b1b028f7571e69a78
 pub const ROBINHOOD_UNIV3_QUOTER_V2: Address = address!("33e885ed0ec9bf04ecfb19341582aadcb4c8a9e7");
 pub const ROBINHOOD_UNIV3_SWAP_ROUTER: Address = address!("caf681a66d020601342297493863e78c959e5cb2");
 pub const ROBINHOOD_V4_POOL_MANAGER: Address = address!("8366a39cc670b4001a1121b8f6a443a643e40951");
+// Goo Exchange — permissionless Uniswap V3 fork for tokenized stocks, live
+// 2026-09-26 (factory deploy block 73,266,708). Addresses from the official
+// docs (goo.exchange/docs) and verified on-chain 2026-12-14: quoter/router
+// `factory()` both return the factory below, `getPool(WETH, GOO, 10000)`
+// returns the documented main pool 0x841f…d1e7, and QuoterV2 quotes both
+// directions (0.001 WETH -> 947.48 GOO; 1,000 GOO -> 0.001034 WETH, i.e.
+// round-trip loss within 2x the 1% fee). Pools are CREATE2 children of a
+// separate pool deployer, but PoolCreated log discovery is unaffected.
+// Non-standard fee tiers exist (0.25%/0.9%/10%/20%); discovery reads the
+// fee from each PoolCreated event, so no tier list is hard-coded here.
+// L3/L4 execution test not yet done — wiring + L1/L2 only.
+pub const ROBINHOOD_GOO_FACTORY: Address = address!("221A6239E40709792b0d4bdc140fA36158CD41C7");
+pub const ROBINHOOD_GOO_QUOTER_V2: Address = address!("c50FFD91B3876bB28557fCd419Bf7405f68a11Eb");
+pub const ROBINHOOD_GOO_SWAP_ROUTER: Address = address!("16E5Ec75431AccB65bFcC7aEfFC1d2aeB44069b0");
+pub const ROBINHOOD_GOO_FROM_BLOCK: u64 = 73_266_708;
 
 pub const ROBINHOOD_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Robinhood,
@@ -851,6 +872,10 @@ pub const ROBINHOOD_CONFIG: ChainConfig = ChainConfig {
         // V3_FROM_BLOCK for a fast partial scan; replace 0 with the real
         // deploy block once verified on an archive endpoint.
         DexEntry::onchain_v3("uniswap_v3", ROBINHOOD_UNIV3_FACTORY, ROBINHOOD_UNIV3_QUOTER_V2, 0),
+        // Goo Exchange — Uni V3 fork (see constants above); PoolCreated scan
+        // from its verified factory deploy block.
+        DexEntry::onchain_v3("goo_exchange", ROBINHOOD_GOO_FACTORY, ROBINHOOD_GOO_QUOTER_V2, ROBINHOOD_GOO_FROM_BLOCK)
+            .with_router(ROBINHOOD_GOO_SWAP_ROUTER),
     ],
 };
 
@@ -1727,7 +1752,7 @@ pub fn velodrome_cl_router(chain: Chain) -> Option<Address> {
 /// `target == poolManager` check fails and the leg falls through to a no-op.
 pub fn uniswap_v4_pool_manager(chain: Chain) -> Address {
     match chain {
-        Chain::Sepolia => address!("e03a1074c86cfedd5c142c4f04f1a1536e203543"),
+        Chain::Sepolia => SEPOLIA_V4_POOL_MANAGER,
         // Unichain V4 PoolManager is at the deterministic `...0004` slot rather
         // than the mainnet singleton.
         Chain::Unichain => UNICHAIN_V4_POOL_MANAGER,
