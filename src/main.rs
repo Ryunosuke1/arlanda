@@ -32,12 +32,26 @@ use bin_submit::{
 use arlanda::{Chain, Engine, constants};
 use arlanda::token_id::TokenId;
 use alloy::primitives::Address;
+use alloy::providers::Provider;
 
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
 
     let chain = parse_chain();
+    let e2e_testnet = std::env::var("E2E_TESTNET").as_deref() == Ok("1");
+    if e2e_testnet && chain != Chain::Sepolia {
+        eprintln!("E2E_TESTNET is restricted to CHAIN=sepolia");
+        std::process::exit(1);
+    }
+    if e2e_testnet && resolve_arbitrage_router().is_none() {
+        eprintln!("E2E_TESTNET requires ARBITRAGE_ROUTER");
+        std::process::exit(1);
+    }
+    if e2e_testnet && std::env::var("PRIVATE_KEY").map_or(true, |key| key.trim().is_empty()) {
+        eprintln!("E2E_TESTNET requires a funded Sepolia-only PRIVATE_KEY");
+        std::process::exit(1);
+    }
     // Resolve the chain-aware V3 SwapRouter02 + V4 PoolManager once, before any
     // calldata is built.
     let _ = V3_ROUTER.set(constants::uniswap_v3_router(chain));
@@ -55,6 +69,19 @@ async fn main() {
     };
     // Clone provider before moving it into Engine — needed for eth_call later.
     let provider_for_tx = provider.clone();
+    if e2e_testnet {
+        match provider_for_tx.get_chain_id().await {
+            Ok(11155111) => {}
+            Ok(chain_id) => {
+                eprintln!("E2E_TESTNET requires Sepolia (chain id 11155111), connected to {}", chain_id);
+                std::process::exit(1);
+            }
+            Err(e) => {
+                eprintln!("E2E_TESTNET could not verify RPC chain id: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
 
     // Profit (base) token identity. EVM chains key on an `Address` literal
     // (`PROFIT_TOKEN`, default `config.weth`); Cosmos chains key on a denom
@@ -235,7 +262,10 @@ async fn main() {
                         broadcast_cycles_flashbots(&report, router, pk.trim(), &rpc, r.trim()).await;
                     } else {
                         // Public-mempool broadcast.
-                        broadcast_cycles_parallel(&report, router, pk.trim(), &rpc).await;
+                        let ok = broadcast_cycles_parallel(&report, router, pk.trim(), &rpc).await;
+                        if e2e_testnet && !ok {
+                            std::process::exit(1);
+                        }
                     }
                 }
                 _ => {
@@ -250,6 +280,9 @@ async fn main() {
         }
         Err(e) => {
             eprintln!("Engine flow failed: {}", e);
+            if e2e_testnet {
+                std::process::exit(1);
+            }
         }
     }
 }

@@ -269,28 +269,85 @@ pub(crate) async fn broadcast_cycles_parallel(
     router: Address,
     private_key: &str,
     rpc_url: &str,
-) {
+) -> bool {
     use alloy::signers::local::PrivateKeySigner;
     use alloy::network::EthereumWallet;
     use alloy::providers::ProviderBuilder;
 
+    let e2e_testnet = std::env::var("E2E_TESTNET").as_deref() == Ok("1");
     let signer: PrivateKeySigner = match private_key.parse() {
         Ok(s) => s,
-        Err(e) => { eprintln!("PRIVATE_KEY parse failed: {}", e); return; }
+        Err(e) => { eprintln!("PRIVATE_KEY parse failed: {}", e); return false; }
     };
     let from = signer.address();
     let url = match Url::parse(rpc_url) {
         Ok(u) => u,
-        Err(e) => { eprintln!("invalid RPC_URL for broadcast: {}", e); return; }
+        Err(e) => { eprintln!("invalid RPC_URL for broadcast: {}", e); return false; }
     };
     let wprovider = ProviderBuilder::new()
         .wallet(EthereumWallet::from(signer))
         .connect_http(url);
 
+    let chain_id = match wprovider.get_chain_id().await {
+        Ok(id) => id,
+        Err(e) => { eprintln!("get_chain_id failed: {}", e); return false; }
+    };
+    if e2e_testnet && chain_id != 11155111 {
+        eprintln!("E2E_TESTNET requires Sepolia (chain id 11155111), connected to {}", chain_id);
+        return false;
+    }
+
+    let tolerance_bps: u32 = match std::env::var("E2E_TOLERANCE_BPS") {
+        Ok(value) => match value.parse() {
+            Ok(value) if value <= 10_000 => value,
+            _ => { eprintln!("E2E_TOLERANCE_BPS must be an integer from 0 to 10000"); return false; }
+        },
+        Err(_) => 1_000,
+    };
+    let selected_cycles: Vec<(usize, &Vec<TradeInstruction>)> = if e2e_testnet {
+        let Some((index, cycle)) = report.instructions.iter().enumerate()
+            .filter(|(_, cycle)| !cycle.is_empty())
+            .max_by_key(|(_, cycle)| estimate_cycle_profit(cycle))
+        else {
+            eprintln!("E2E_TESTNET found no executable solver cycle");
+            return false;
+        };
+        vec![(index, cycle)]
+    } else {
+        report.instructions.iter().enumerate().collect()
+    };
+    let estimated_profit = if e2e_testnet {
+        estimate_cycle_profit(selected_cycles[0].1)
+    } else {
+        report.estimated_net_profit
+    };
+    if e2e_testnet && estimated_profit.is_zero() {
+        eprintln!("E2E_TESTNET requires a positive estimated cycle profit");
+        return false;
+    }
+    let min_profit = if e2e_testnet {
+        estimated_profit.saturating_sub(tolerance_amount(estimated_profit, tolerance_bps))
+    } else {
+        U256::ZERO
+    };
+
+    let profit_token = match report.profit_token.as_evm() {
+        Ok(token) => token,
+        Err(e) => { eprintln!("broadcast requires an EVM profit token: {}", e); return false; }
+    };
+    let pre_balance = if e2e_testnet {
+        match read_erc20_balance(&wprovider, profit_token, from).await {
+            Ok(balance) => Some(balance),
+            Err(e) => { eprintln!("E2E_TESTNET could not read pre-submit balance: {}", e); return false; }
+        }
+    } else {
+        None
+    };
+
     // Sequential nonces so the concurrent sends don't collide on nonce.
     let base_nonce = match wprovider.get_transaction_count(from).await {
         Ok(n) => n,
-        Err(e) => { eprintln!("get_transaction_count failed: {}", e); return; }
+        Err(e) => { eprintln!("get_transaction_count failed: {}", e); return false; }
     };
     let latest = wprovider
         .get_block_by_number(alloy::eips::BlockNumberOrTag::Latest)
@@ -320,15 +377,13 @@ pub(crate) async fn broadcast_cycles_parallel(
 
     let pool_info = &report.pool_info;
     let v4_keys = build_v4_keys(&report.pools);
-    let min_profit = U256::ZERO; // router enforces profit; cycles are already validated
-
     println!(
         "\n--- Parallel broadcast: firing {} cycles from {:?} (base nonce {}) ---",
-        report.instructions.len(), from, base_nonce
+        selected_cycles.len(), from, base_nonce
     );
 
     let wprovider = &wprovider;
-    let futs = report.instructions.iter().enumerate().map(|(i, cycle)| {
+    let futs = selected_cycles.iter().map(|&(i, cycle)| {
         let data = encode_cycle_calldata(
             cycle, pool_info, &v4_keys, deadline, report.profit_token, min_profit,
         );
@@ -358,14 +413,73 @@ pub(crate) async fn broadcast_cycles_parallel(
     });
     let results = futures::future::join_all(futs).await;
     let mut ok = 0usize;
+    let mut successful_hash = None;
     for (i, nonce, r) in results {
         match r {
-            Ok((hash, true)) => { ok += 1; println!("  cycle {} (nonce {}): SUCCESS tx {:?}", i, nonce, hash); }
+            Ok((hash, true)) => {
+                ok += 1;
+                successful_hash = Some(hash);
+                println!("  cycle {} (nonce {}): SUCCESS tx {:?}", i, nonce, hash);
+            }
             Ok((hash, false)) => println!("  cycle {} (nonce {}): reverted tx {:?}", i, nonce, hash),
             Err(e) => println!("  cycle {} (nonce {}): {}", i, nonce, e),
         }
     }
-    println!("Parallel broadcast: {}/{} cycles landed on-chain", ok, report.instructions.len());
+    println!("Parallel broadcast: {}/{} cycles landed on-chain", ok, selected_cycles.len());
+    if e2e_testnet {
+        let Some(tx_hash) = successful_hash else {
+            eprintln!("E2E_TESTNET transaction did not land successfully");
+            return false;
+        };
+        let pre = pre_balance.expect("E2E pre-balance was read");
+        let post = match read_erc20_balance(&wprovider, profit_token, from).await {
+            Ok(balance) => balance,
+            Err(e) => { eprintln!("E2E_TESTNET could not read post-submit balance: {}", e); return false; }
+        };
+        let realized = post.saturating_sub(pre);
+        let within_tolerance = profit_within_tolerance(estimated_profit, realized, tolerance_bps);
+        let pools = selected_cycles[0].1.iter()
+            .map(|leg| format!("{:?}", leg.pool_id))
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            "E2E_RESULT chain_id={} router={:?} signer={:?} pools={} tx_hash={:?} estimated_profit_wei={} balance_delta_wei={} tolerance_bps={}",
+            chain_id, router, from, pools, tx_hash, estimated_profit, realized, tolerance_bps
+        );
+        if !within_tolerance {
+            eprintln!(
+                "E2E_TESTNET balance delta {} differs from estimate {} by more than {} bps",
+                realized, estimated_profit, tolerance_bps
+            );
+            return false;
+        }
+    }
+    true
+}
+
+fn estimate_cycle_profit(cycle: &[TradeInstruction]) -> U256 {
+    match (cycle.first(), cycle.last()) {
+        (Some(first), Some(last)) => last.amount_out.saturating_sub(first.amount_in),
+        _ => U256::ZERO,
+    }
+}
+
+fn tolerance_amount(estimate: U256, tolerance_bps: u32) -> U256 {
+    let bps = U256::from(tolerance_bps);
+    (estimate / U256::from(10_000u32)) * bps
+        + ((estimate % U256::from(10_000u32)) * bps / U256::from(10_000u32))
+}
+
+fn profit_within_tolerance(estimate: U256, realized: U256, tolerance_bps: u32) -> bool {
+    if estimate.is_zero() || tolerance_bps > 10_000 {
+        return false;
+    }
+    let difference = if realized >= estimate {
+        realized - estimate
+    } else {
+        estimate - realized
+    };
+    difference <= tolerance_amount(estimate, tolerance_bps)
 }
 
 /// Map a validated cycle to `DragonArbExecutor.Leg[]`. Each leg is tagged V2/V3
