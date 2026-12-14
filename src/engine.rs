@@ -182,6 +182,10 @@ pub enum Chain {
     /// factory enumeration (V3 `PoolCreated` scan). Monitor/detection
     /// only — no ArbitrageRouter exists on this chain yet.
     Linea,
+    /// Sonic mainnet (chain id 146, S gas). Uniswap V3 wired via on-chain
+    /// PoolCreated scan; Shadow Exchange omitted (no verified deployment).
+    /// Monitor/detection only — no ArbitrageRouter exists on this chain yet.
+    Sonic,
 }
 
 /// Ecosystem classification for a chain. Used as the single branch point for
