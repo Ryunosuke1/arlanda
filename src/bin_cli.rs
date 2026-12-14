@@ -38,6 +38,7 @@ pub(crate) fn parse_chain() -> Chain {
             "berachain" | "bera" | "80094" => Chain::Berachain,
             "linea" | "59144" => Chain::Linea,
             "sonic" | "146" => Chain::Sonic,
+            "scroll" | "534352" => Chain::Scroll,
             _ => Chain::Ethereum,
         })
         .unwrap_or(Chain::Ethereum)
