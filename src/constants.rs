@@ -617,12 +617,6 @@ pub const SEPOLIA_UNIV3_QUOTER_V2: Address = address!("Ed1f6473345F45b75F8179591
 
 /// Curve Twocrypto-NG factory on Sepolia (same deterministic address pattern;
 /// verified on-chain to expose `pool_count`/`pool_list`/`get_coins -> address[2]`).
-/// Uniswap V4 PoolManager on Ethereum Sepolia (official deployment;
-/// verified on-chain 2026-12-14: 24,009 bytes of code). The mainnet
-/// singleton `0x0000...4444` has NO code on Sepolia — PR #48's E2E harness
-/// hardcoded it, so its seed/deploy steps could never succeed.
-pub const SEPOLIA_V4_POOL_MANAGER: Address = address!("E03A1074c86CFeDd5C142C4F04F1a1536e203543");
-
 pub const CURVE_TWOCRYPTO_NG_FACTORY_SEPOLIA: Address = address!("98EE851a00abeE0d95D08cF4Ca2BdCE32aeaAF7F");
 
 // --- Kaia mainnet (formerly Klaytn; chain id 8217) ---
@@ -1791,7 +1785,7 @@ pub fn velodrome_cl_router(chain: Chain) -> Option<Address> {
 /// `target == poolManager` check fails and the leg falls through to a no-op.
 pub fn uniswap_v4_pool_manager(chain: Chain) -> Address {
     match chain {
-        Chain::Sepolia => SEPOLIA_V4_POOL_MANAGER,
+        Chain::Sepolia => address!("e03a1074c86cfedd5c142c4f04f1a1536e203543"),
         // Unichain V4 PoolManager is at the deterministic `...0004` slot rather
         // than the mainnet singleton.
         Chain::Unichain => UNICHAIN_V4_POOL_MANAGER,
