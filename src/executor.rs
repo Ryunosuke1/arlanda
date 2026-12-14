@@ -681,6 +681,13 @@ pub async fn optimize_cycle_via_router<P: alloy::providers::Provider>(
         let Ok(profit) = IArbitrageRouter::multicallCall::abi_decode_returns(&bytes) else { continue };
         if profit > U256::ZERO && (best.is_none() || profit > best_profit) {
             best_profit = profit;
+            // Record the validated cycle output on the last leg: downstream
+            // (E2E estimate/balance-delta assertion) reads
+            // last.amount_out - first.amount_in as the estimated profit.
+            // Without this every router-validated cycle looked zero-profit.
+            if let Some(last) = sized.last_mut() {
+                last.amount_out = seed.saturating_add(profit);
+            }
             best = Some((seed, seed.saturating_add(profit), sized));
         }
     }
