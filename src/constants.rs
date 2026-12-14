@@ -1388,6 +1388,44 @@ pub const SONIC_CONFIG: ChainConfig = ChainConfig {
     ],
 };
 
+// --- Scroll mainnet (chain id 534352) ---
+// Canonical Uniswap V3 deployment (Scroll Foundation; governance-recognised):
+// factory/QuoterV2/router verified on-chain 2026-12-14 (QuoterV2.factory()
+// matches, WETH/USDC.e pools exist at fee 100/500/3000, factory code and
+// factory code at block 1,367, first PoolCreated at 1,326,628). The usdc slot holds bridged
+// USDC.e — Circle issues no native USDC on Scroll (provisional choice from
+// the #44 review; object if a different anchor is wanted).
+pub const SCROLL_UNISWAP_V3_FACTORY: Address = address!("70C62C8b8e801124A4Aa81ce07b637A3e83cb919");
+pub const SCROLL_UNISWAP_V3_QUOTER_V2: Address = address!("2566e082Cb1656d22BCbe5644F5b997D194b5299");
+pub const SCROLL_UNISWAP_V3_ROUTER: Address = address!("fc30937f5cDe93Df8d48aCAF7e6f5D8D8A31F636");
+pub const SCROLL_UNISWAP_V3_FROM_BLOCK: u64 = 1_326_628;
+pub const SCROLL_USDC_E: Address = address!("06eFdBFf2a14a7c8E15944D1F4A48F9F95F663A4");
+
+pub const SCROLL_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Scroll,
+    weth: address!("5300000000000000000000000000000000000004"),
+    usdc: SCROLL_USDC_E,
+    usds: None,
+    susds: None,
+    // Both verified live 2026-12-14 accepting 50k-block eth_getLogs
+    // (publicnode cap is exactly 50,000).
+    default_rpc_endpoints: &[
+        "https://scroll-rpc.publicnode.com",
+        "https://rpc.scroll.io",
+    ],
+    dexes: &[
+        DexEntry::onchain_v3(
+            "uniswap_v3",
+            SCROLL_UNISWAP_V3_FACTORY,
+            SCROLL_UNISWAP_V3_QUOTER_V2,
+            SCROLL_UNISWAP_V3_FROM_BLOCK,
+        )
+        .with_router(SCROLL_UNISWAP_V3_ROUTER)
+        // 36.7M-block history: 50k pages = ~734 windows vs ~3,670 at 10k.
+        .with_block_page(50_000),
+    ],
+};
+
 /// Get the configuration for a specific chain.
 pub fn get_config(chain: Chain) -> &'static ChainConfig {
     match chain {
@@ -1418,6 +1456,7 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Berachain => &BERACHAIN_CONFIG,
         Chain::Linea => &LINEA_CONFIG,
         Chain::Sonic => &SONIC_CONFIG,
+        Chain::Scroll => &SCROLL_CONFIG,
     }
 }
 

@@ -186,6 +186,11 @@ pub enum Chain {
     /// PoolCreated scan; Shadow Exchange omitted (no verified deployment).
     /// Monitor/detection only — no ArbitrageRouter exists on this chain yet.
     Sonic,
+    /// Scroll mainnet (chain id 534352, ETH gas, zkEVM L2). Uniswap V3
+    /// wired via on-chain PoolCreated scan; bridged USDC.e in the usdc slot
+    /// (no native Circle USDC on Scroll). Monitor/detection only — no
+    /// ArbitrageRouter exists on this chain yet.
+    Scroll,
 }
 
 /// Ecosystem classification for a chain. Used as the single branch point for
