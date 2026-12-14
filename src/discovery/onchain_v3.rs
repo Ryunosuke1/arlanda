@@ -55,11 +55,20 @@ pub struct UniswapV3FactoryDiscovery {
     /// `quote_key = tickSpacing` + live-fee refresh. False = standard
     /// Uniswap/Pancake semantics (`quote_key = fee`, immutable fee).
     pub quote_by_tick_spacing: bool,
+    /// Optional inclusive upper bound for a bounded scan (e.g. validation/tests).
+    pub to_block: Option<u64>,
 }
 
 impl UniswapV3FactoryDiscovery {
     pub fn new(factory: Address, quoter: Address, from_block: u64) -> Self {
-        Self { factory, quoter, from_block, block_page: 10_000, quote_by_tick_spacing: false }
+        Self { factory, quoter, from_block, block_page: 10_000, quote_by_tick_spacing: false, to_block: None }
+    }
+
+    /// Restrict discovery to an inclusive block range, ignoring `V3_FROM_BLOCK`.
+    pub fn with_block_range(mut self, from_block: u64, to_block: u64) -> Self {
+        self.from_block = from_block;
+        self.to_block = Some(to_block);
+        self
     }
 
     /// Enable Ramses V3 quoter semantics (tickSpacing-keyed quotes + dynamic fee).
@@ -98,13 +107,24 @@ impl PoolDiscovery for UniswapV3FactoryDiscovery {
         // them with bounded concurrency. `V3_FROM_BLOCK` env overrides the start
         // (e.g. the factory deploy block, or `latest - N` for a fast partial scan
         // on a chain with a huge block height). Dedup defensively by pool addr.
-        let start = std::env::var("V3_FROM_BLOCK").ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(self.from_block);
+        let start = if self.to_block.is_some() {
+            self.from_block
+        } else {
+            std::env::var("V3_FROM_BLOCK").ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(self.from_block)
+        };
+        let end = self.to_block.unwrap_or(latest).min(latest);
+        if end < start {
+            return Err(ArlandaError::RpcError(format!(
+                "onchain_v3: scan end block {} is before start block {}",
+                end, start
+            )));
+        }
         let mut windows: Vec<(u64, u64)> = Vec::new();
         let mut from = start;
-        while from <= latest {
-            let to = (from + self.block_page - 1).min(latest);
+        while from <= end {
+            let to = (from + self.block_page - 1).min(end);
             windows.push((from, to));
             from = to + 1;
         }
