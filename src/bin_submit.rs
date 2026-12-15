@@ -507,7 +507,7 @@ fn profit_within_tolerance(estimate: U256, realized: U256, tolerance_bps: u32) -
 /// Map a validated cycle to `DragonArbExecutor.Leg[]`. Each leg is tagged by
 /// kind from `pool_info`, with the chain-appropriate router and (for V3) the
 /// pool fee. Returns `None` if a leg isn't a pool kind the executor handles
-/// (V2/V3/KLAYswap/Solidly/LiquidityBook). Liquidity Book legs (kind 4) are
+/// (V2/V3/KLAYswap/Solidly/LB/Fluid/Infinity/Aave/Rocket). Liquidity Book legs (kind 4) are
 /// the V4-independent path for LB chains without a Uniswap V4 PoolManager
 /// (Avalanche/BSC/Mantle); they require the proposed Kind.LiquidityBook
 /// branch (contracts/src/LiquidityBookLeg.sol) in the deployed executor.
@@ -520,6 +520,8 @@ pub(crate) fn cycle_to_legs(
     let v2_router = constants::uniswap_v2_router(chain);
     let v3_router = constants::uniswap_v3_router(chain);
     let by_id: HashMap<Address, &AnyPool> = pools.iter().map(|p| (p.metadata().id, p)).collect();
+    let pool_exec = arlanda::executor::build_pool_exec(pools);
+    let sky_exec = arlanda::executor::build_sky_exec(pools);
 
     let mut legs = Vec::with_capacity(cycle.len());
     for leg in cycle {
@@ -531,11 +533,11 @@ pub(crate) fn cycle_to_legs(
         let kaia_leg = match meta.dex_type {
             DexType::UniswapV2 => IDragonArbExecutor::Leg {
                 kind: 0, router: v2_router, tokenIn: token_in, tokenOut: token_out,
-                fee: alloy::primitives::Uint::<24, 1>::ZERO,
+                fee: alloy::primitives::Uint::<24, 1>::ZERO, data: Bytes::new(),
             },
             DexType::UniswapV3 => IDragonArbExecutor::Leg {
                 kind: 1, router: v3_router, tokenIn: token_in, tokenOut: token_out,
-                fee: alloy::primitives::Uint::<24, 1>::from(meta.fee_ppm),
+                fee: alloy::primitives::Uint::<24, 1>::from(meta.fee_ppm), data: Bytes::new(),
             },
             DexType::KlaySwap => {
                 // KLAYswap: router = the pool (exchange) itself; tokenIn/Out are
@@ -547,7 +549,7 @@ pub(crate) fn cycle_to_legs(
                     router: leg.pool_id,
                     tokenIn: ks.onchain_token(token_in)?,
                     tokenOut: ks.onchain_token(token_out)?,
-                    fee: alloy::primitives::Uint::<24, 1>::ZERO,
+                    fee: alloy::primitives::Uint::<24, 1>::ZERO, data: Bytes::new(),
                 }
             }
             // Solidly/Velodrome-fork (Equilibre): kind 3, router = the chain's
@@ -561,7 +563,7 @@ pub(crate) fn cycle_to_legs(
                     router,
                     tokenIn: token_in,
                     tokenOut: token_out,
-                    fee: alloy::primitives::Uint::<24, 1>::from(if stable { 1u32 } else { 0u32 }),
+                    fee: alloy::primitives::Uint::<24, 1>::from(if stable { 1u32 } else { 0u32 }), data: Bytes::new(),
                 }
             }
             // Liquidity Book (LFJ/Merchant Moe): kind 4, router = the pair's
@@ -579,9 +581,56 @@ pub(crate) fn cycle_to_legs(
                     fee: alloy::primitives::Uint::<24, 1>::from(
                         (lb.bin_step as u32) | ((version as u32) << 16),
                     ),
+                    data: Bytes::new(),
                 }
             }
-            _ => return None, // executor handles V2/V3/KLAYswap/Solidly/LiquidityBook
+            // Fluid DEX T1: kind 5, data = sentinel-20 payload (dynamic amt).
+            DexType::Fluid => {
+                let exec = pool_exec.get(&leg.pool_id).and_then(|e| e.fluid)?;
+                let call = arlanda::executor::enc_fluid(leg.pool_id, &exec, token_in, token_out, None);
+                IDragonArbExecutor::Leg {
+                    kind: 5, router: leg.pool_id, tokenIn: token_in, tokenOut: token_out,
+                    fee: alloy::primitives::Uint::<24, 1>::ZERO, data: call.data,
+                }
+            }
+            // PancakeSwap Infinity CLAMM: kind 6, data = sentinel-21 payload.
+            DexType::PancakeInfinity => {
+                let exec = pool_exec.get(&leg.pool_id).and_then(|e| e.infinity)?;
+                let call = arlanda::executor::enc_infinity(&exec, token_in, None);
+                IDragonArbExecutor::Leg {
+                    kind: 6, router: exec.vault, tokenIn: token_in, tokenOut: token_out,
+                    fee: alloy::primitives::Uint::<24, 1>::ZERO, data: call.data,
+                }
+            }
+            // Linear mint/redeem: only Aave (kind 7) / Rocket rETH (kind 8)
+            // have Dragon branches; other linear kinds fail closed here
+            // (they remain ArbitrageRouter-only). Atomic flags gate direction.
+            DexType::Linear => {
+                use arlanda::executor::SkyExec;
+                let key = if token_in <= token_out { (token_in, token_out) } else { (token_out, token_in) };
+                match sky_exec.get(&key) {
+                    Some(SkyExec::Aave { pool, atoken, underlying, atomic })
+                        if atomic[usize::from(token_in != *atoken)] =>
+                    {
+                        let call = arlanda::executor::enc_aave(*pool, *atoken, *underlying, token_in, None);
+                        IDragonArbExecutor::Leg {
+                            kind: 7, router: *pool, tokenIn: token_in, tokenOut: token_out,
+                            fee: alloy::primitives::Uint::<24, 1>::ZERO, data: call.data,
+                        }
+                    }
+                    Some(SkyExec::RocketReth { reth, weth, deposit_pool, atomic })
+                        if atomic[usize::from(token_in != *reth)] =>
+                    {
+                        let call = arlanda::executor::enc_rocket_reth(*reth, *weth, *deposit_pool, token_in, None);
+                        IDragonArbExecutor::Leg {
+                            kind: 8, router: *deposit_pool, tokenIn: token_in, tokenOut: token_out,
+                            fee: alloy::primitives::Uint::<24, 1>::ZERO, data: call.data,
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None, // executor handles V2/V3/KLAYswap/Solidly/LB/Fluid/Infinity/Aave/Rocket
         };
         legs.push(kaia_leg);
     }
