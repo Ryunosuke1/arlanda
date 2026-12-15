@@ -40,8 +40,8 @@ async fn main() {
 
     let chain = parse_chain();
     let e2e_testnet = std::env::var("E2E_TESTNET").as_deref() == Ok("1");
-    if e2e_testnet && chain != Chain::Sepolia {
-        eprintln!("E2E_TESTNET is restricted to CHAIN=sepolia");
+    if e2e_testnet && constants::testnet_chain_id(chain).is_none() {
+        eprintln!("E2E_TESTNET is restricted to testnet chains");
         std::process::exit(1);
     }
     if e2e_testnet && resolve_arbitrage_router().is_none() {
@@ -49,7 +49,7 @@ async fn main() {
         std::process::exit(1);
     }
     if e2e_testnet && std::env::var("PRIVATE_KEY").map_or(true, |key| key.trim().is_empty()) {
-        eprintln!("E2E_TESTNET requires a funded Sepolia-only PRIVATE_KEY");
+        eprintln!("E2E_TESTNET requires a funded testnet-only PRIVATE_KEY");
         std::process::exit(1);
     }
     // Resolve the chain-aware V3 SwapRouter02 + V4 PoolManager once, before any
@@ -71,9 +71,9 @@ async fn main() {
     let provider_for_tx = provider.clone();
     if e2e_testnet {
         match provider_for_tx.get_chain_id().await {
-            Ok(11155111) => {}
+            Ok(id) if Some(id) == constants::testnet_chain_id(chain) => {}
             Ok(chain_id) => {
-                eprintln!("E2E_TESTNET requires Sepolia (chain id 11155111), connected to {}", chain_id);
+                eprintln!("E2E_TESTNET requires testnet chain id {:?}, connected to {}", constants::testnet_chain_id(chain), chain_id);
                 std::process::exit(1);
             }
             Err(e) => {
