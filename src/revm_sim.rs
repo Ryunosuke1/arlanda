@@ -170,7 +170,7 @@ impl RevmValidator {
         use revm::primitives::U256;
         let urls = crate::resolve_rpc_urls(&[self.rpc_url.as_str()]);
         if urls.is_empty() {
-            return Err(format!("bad RPC url: {}", self.rpc_url));
+            return Err(format!("bad RPC url: {}", crate::redact_endpoint(&self.rpc_url)));
         }
         let client = crate::build_rpc_client(&urls).await;
         let provider = ProviderBuilder::new().connect_client(client);
@@ -299,7 +299,7 @@ impl RevmValidator {
         // endpoint carries the retry/backoff layer.
         let urls = crate::resolve_rpc_urls(&[self.rpc_url.as_str()]);
         if urls.is_empty() {
-            return Err(format!("bad RPC url: {}", self.rpc_url));
+            return Err(format!("bad RPC url: {}", crate::redact_endpoint(&self.rpc_url)));
         }
         let client = crate::build_rpc_client(&urls).await;
         let provider = ProviderBuilder::new().connect_client(client);

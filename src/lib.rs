@@ -83,6 +83,21 @@ pub mod registry;
 pub mod mempool;
 pub mod cosmos;
 
+/// Endpoint URL reduced to `scheme://host[:port]` for logging. RPC/subgraph
+/// URLs routinely embed the API key in the path (Alchemy), userinfo, or query
+/// (The Graph gateway), so the full URL must never reach a log or error
+/// string. Unparsable input yields a fixed placeholder, never the input.
+pub fn redact_endpoint(url: &str) -> String {
+    match url.parse::<reqwest::Url>() {
+        Ok(u) => match (u.host_str(), u.port()) {
+            (Some(host), Some(port)) => format!("{}://{}:{}", u.scheme(), host, port),
+            (Some(host), None) => format!("{}://{}", u.scheme(), host),
+            _ => "<endpoint without host>".to_string(),
+        },
+        Err(_) => "<unparsable endpoint>".to_string(),
+    }
+}
+
 /// A configured retry/backoff transport layer for HTTP RPC clients. Attach it to
 /// an `alloy` RPC client so transient `429`/timeout responses back off and retry
 /// instead of failing the call (important for the revm lazy-fork burst and for
@@ -144,7 +159,7 @@ pub async fn build_rpc_client(urls: &[reqwest::Url]) -> alloy::rpc::client::RpcC
         // the first URL — requests then error at call time, as before.
         let url = urls.first().cloned().expect("at least one RPC URL");
         tracing::warn!(
-            "rpc: no endpoint transport could be built; falling back to plain HTTP on {url}"
+            "rpc: no endpoint transport could be built; falling back to plain HTTP on {}", redact_endpoint(url.as_str())
         );
         return ClientBuilder::default().layer(rpc_retry_layer()).http(url);
     }
@@ -188,7 +203,7 @@ async fn build_endpoint_transport(
             Ok(frontend) => Some(BlockPinLayer.layer(retry.layer(frontend)).boxed()),
             Err(e) => {
                 tracing::warn!(
-                    "rpc: WS endpoint {url} unreachable ({e}) — excluded from the fallback set"
+                    "rpc: WS endpoint {} unreachable ({e}) — excluded from the fallback set", redact_endpoint(url.as_str())
                 );
                 None
             }
@@ -302,10 +317,10 @@ pub async fn common_head() -> Option<u64> {
     for (url, head) in endpoints.iter().zip(heads.iter()) {
         match head {
             Some(b) => {
-                tracing::debug!("common_head: {url} at block {b}");
+                tracing::debug!("common_head: {} at block {b}", redact_endpoint(url));
                 best = Some(best.map_or(*b, |m: u64| m.min(*b)));
             }
-            None => tracing::warn!("common_head: {url} did not answer eth_blockNumber"),
+            None => tracing::warn!("common_head: {} did not answer eth_blockNumber", redact_endpoint(url)),
         }
     }
     if let Some(m) = best {
@@ -481,7 +496,7 @@ fn pin_request(
 
 #[cfg(test)]
 mod block_pin_tests {
-    use super::pin_request;
+    use super::{pin_request, redact_endpoint};
     use alloy_json_rpc::{Id, Request};
 
     fn req(method: &str, params: serde_json::Value) -> alloy_json_rpc::SerializedRequest {
@@ -511,6 +526,20 @@ mod block_pin_tests {
         let s = out.serialized().get();
         assert!(s.contains("\"toBlock\":\"0x2a\""), "toBlock not pinned in {s}");
         assert!(s.contains("\"fromBlock\":\"0x1\""), "fromBlock changed in {s}");
+    }
+
+    #[test]
+    fn redact_endpoint_strips_key_path_userinfo_query() {
+        assert_eq!(
+            redact_endpoint("wss://eth-mainnet.g.alchemy.com/v2/SECRETKEY"),
+            "wss://eth-mainnet.g.alchemy.com"
+        );
+        assert_eq!(
+            redact_endpoint("https://user:pass@rpc.example.com:8545/path?api_key=SECRET"),
+            "https://rpc.example.com:8545"
+        );
+        assert_eq!(redact_endpoint("ws://localhost:8545"), "ws://localhost:8545");
+        assert_eq!(redact_endpoint("not a url SECRET"), "<unparsable endpoint>");
     }
 
     #[test]
