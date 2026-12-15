@@ -720,6 +720,107 @@ pub const SEPOLIA_V4_POOL_MANAGER: Address = address!("E03A1074c86CFeDd5C142C4F0
 
 pub const CURVE_TWOCRYPTO_NG_FACTORY_SEPOLIA: Address = address!("98EE851a00abeE0d95D08cF4Ca2BdCE32aeaAF7F");
 
+// --- L2 Sepolia testnets + BSC testnet (testnet E2E expansion, 2026-12-14) ---
+// Factory/QuoterV2 are the official Uniswap deployments (PancakeSwap V3 on
+// BSC testnet); verified on-chain 2026-12-14: quoter.factory() matches the
+// factory on every chain, and WETH/USDC pools exist at fee 100/500/3000
+// (Base/Arb also 10000). Discovery is on-chain PoolCreated scan; from_block
+// is a recent bound (heads are 50M-340M) — override with V3_FROM_BLOCK for a
+// deeper scan. V3-only: no V4 venue wired on these testnets yet.
+pub const ARBITRUM_SEPOLIA_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::ArbitrumSepolia,
+    weth: address!("980B62Da83eFf3D4576C647993b0c1D7faf17c73"),
+    usdc: address!("75faf114eafb1BDbe2F0316DF893fd58CE46AA4d"),
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://arbitrum-sepolia-rpc.publicnode.com"],
+    dexes: &[
+        DexEntry::onchain_v3("uniswap_v3", address!("248AB79Bbb9bC29bB72f7Cd42F17e054Fc40188e"), address!("2779a0CC1c3e0E44D2542EC3e79e3864Ae93Ef0B"), 330_000_000).with_block_page(50_000),
+    ],
+};
+pub const BASE_SEPOLIA_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::BaseSepolia,
+    weth: address!("4200000000000000000000000000000000000006"),
+    usdc: address!("036CbD53842c5426634e7929541eC2318f3dCF7e"),
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://base-sepolia-rpc.publicnode.com"],
+    dexes: &[
+        DexEntry::onchain_v3("uniswap_v3", address!("4752ba5DBc23f44D87826276BF6Fd6b1C372aD24"), address!("C5290058841028F1614F3A6F0F5816cAd0df5E27"), 65_000_000).with_block_page(50_000),
+    ],
+};
+pub const OPTIMISM_SEPOLIA_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::OptimismSepolia,
+    weth: address!("4200000000000000000000000000000000000006"),
+    usdc: address!("5fd84259d66Cd46123540766Be93DFE6D43130D7"),
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://optimism-sepolia-rpc.publicnode.com", "https://sepolia.optimism.io"],
+    dexes: &[
+        DexEntry::onchain_v3("uniswap_v3", address!("4752ba5DBc23f44D87826276BF6Fd6b1C372aD24"), address!("C5290058841028F1614F3A6F0F5816cAd0df5E27"), 45_000_000).with_block_page(50_000),
+    ],
+};
+pub const BSC_TESTNET_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::BscTestnet,
+    // WBNB / testnet USDT (PancakeSwap testnet deployments).
+    weth: address!("ae13d989daC2f0dEbFf460aC112a837C89BAa7cd"),
+    usdc: address!("eD24FC36d5Ee211Ea25A80239Fb8C4Cfd80f12Ee"),
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://bsc-testnet-rpc.publicnode.com"],
+    dexes: &[
+        DexEntry::onchain_v3("pancakeswap_v3", address!("0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865"), address!("bC203d7f83677c7ed3F7acEc959963E7F4ECC5C2"), 140_000_000).with_block_page(10_000),
+    ],
+};
+
+// --- Avalanche Fuji testnet (chain id 43113, testnet E2E expansion 2026-12-15) ---
+// No Uniswap V3/V4 on Fuji (mainnet factory/quoter/singleton addresses have
+// no code there, verified 2026-12-15). Live venues are V2 forks: LFJ
+// (Trader Joe) V1 factory allPairsLength=4,905, router factory() matches;
+// Pangolin V2 factory allPairsLength=4,488. WAVAX/USDC pairs exist on both
+// (LFJ test USDC 0xB607...; Pangolin pair is against Circle USDC 0x5425...).
+// Execution uses the V4-independent DragonArbExecutor (no V4 PoolManager on
+// Fuji), so only the LFJ router is wired as the chain V2 router — Pangolin
+// legs would encode the wrong router, hence Pangolin is discovery-only
+// until cycle_to_legs carries per-pool routers.
+pub const FUJI_WAVAX: Address = address!("d00ae08403B9bbb9124bB305C09058E32C39A48c");
+pub const FUJI_USDC: Address = address!("B6076C93701D6a07266c31066B298AeC6dd65c2d");
+pub const FUJI_LFJ_V1_FACTORY: Address = address!("F5c7d9733e5f53abCC1695820c4818C59B457C2C");
+pub const FUJI_LFJ_V1_ROUTER: Address = address!("d7f655E3376cE2D7A2b08fF01Eb3B1023191A901");
+pub const FUJI_PANGOLIN_V2_FACTORY: Address = address!("E4A575550C2b460d2307b82dCd7aFe84AD1484dd");
+pub const AVALANCHE_FUJI_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::AvalancheFuji,
+    weth: FUJI_WAVAX,
+    usdc: FUJI_USDC,
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &[
+        "https://api.avax-test.network/ext/bc/C/rpc",
+        "https://avalanche-fuji-c-chain-rpc.publicnode.com",
+    ],
+    dexes: &[
+        DexEntry::onchain_v2("traderjoe_v1", FUJI_LFJ_V1_FACTORY).with_router(FUJI_LFJ_V1_ROUTER),
+        DexEntry::onchain_v2("pangolin_v2", FUJI_PANGOLIN_V2_FACTORY),
+    ],
+};
+
+/// Testnet chain ids where E2E_TESTNET execution is allowed. Mainnet ids are
+/// deliberately absent: the harness must never broadcast on mainnet.
+pub fn is_testnet_chain(chain: Chain) -> bool {
+    matches!(chain, Chain::Sepolia | Chain::ArbitrumSepolia | Chain::BaseSepolia | Chain::OptimismSepolia | Chain::BscTestnet | Chain::AvalancheFuji | Chain::KaiaKairos | Chain::KavaTestnet | Chain::TempoTestnet | Chain::Arc)
+}
+pub fn testnet_chain_id(chain: Chain) -> Option<u64> {
+    match chain {
+        Chain::Sepolia => Some(11155111),
+        Chain::ArbitrumSepolia => Some(421614),
+        Chain::BaseSepolia => Some(84532),
+        Chain::OptimismSepolia => Some(11155420),
+        Chain::BscTestnet => Some(97),
+        Chain::AvalancheFuji => Some(43113),
+        _ => None,
+    }
+}
+
 // --- Kaia mainnet (formerly Klaytn; chain id 8217) ---
 // DragonSwap (PancakeSwap V2/V3 fork) is the dominant DEX. Its subgraph has no
 // indexer allocations on The Graph gateway, so its `dexes` use on-chain factory
@@ -1761,6 +1862,11 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Unichain => &UNICHAIN_CONFIG,
         Chain::Zksync => &ZKSYNC_CONFIG,
         Chain::Sepolia => &SEPOLIA_CONFIG,
+        Chain::ArbitrumSepolia => &ARBITRUM_SEPOLIA_CONFIG,
+        Chain::BaseSepolia => &BASE_SEPOLIA_CONFIG,
+        Chain::OptimismSepolia => &OPTIMISM_SEPOLIA_CONFIG,
+        Chain::BscTestnet => &BSC_TESTNET_CONFIG,
+        Chain::AvalancheFuji => &AVALANCHE_FUJI_CONFIG,
         Chain::Kaia => &KAIA_CONFIG,
         Chain::KaiaKairos => &KAIA_KAIROS_CONFIG,
         Chain::Kava => &KAVA_CONFIG,
@@ -1826,6 +1932,13 @@ pub const UNISWAP_V3_ROUTER: Address = address!("E592427A0AEce92De3Edee1F18E0157
 pub fn uniswap_v3_router(chain: Chain) -> Address {
     match chain {
         Chain::Sepolia => address!("3bfa4769fb09eefc5a80d6e87c3b9c650f7ae48e"),
+        // Base/OP Sepolia SwapRouter02 (official; router.factory()/WETH9()
+        // verified on-chain 2026-12-14).
+        Chain::BaseSepolia | Chain::OptimismSepolia => address!("94cC0AaC535CCDB3C01d6787D6413C739ae12bc4"),
+        // Arbitrum Sepolia SwapRouter02 (official; factory()/WETH9() verified).
+        Chain::ArbitrumSepolia => address!("101F443B4d1b059569D643917553c771E1b9663E"),
+        // PancakeSwap V3 SwapRouter on BSC testnet.
+        Chain::BscTestnet => address!("1b81D678ffb9C0263b24A97847620C99d213eB14"),
         // DragonSwap V3 SwapRouter (PancakeV3 fork) — same address on Kaia & Kairos.
         Chain::Kaia | Chain::KaiaKairos => address!("A324880f884036E3d21a09B90269E1aC57c7EC8a"),
         // Kinetix V3 SwapRouter02 on Kava.
@@ -1852,6 +1965,7 @@ pub fn uniswap_v3_router(chain: Chain) -> Address {
 pub fn uniswap_v2_router(chain: Chain) -> Address {
     match chain {
         Chain::Kaia | Chain::KaiaKairos => DRAGONSWAP_V2_ROUTER,
+        Chain::AvalancheFuji => FUJI_LFJ_V1_ROUTER,
         Chain::Kava | Chain::KavaTestnet => KINETIX_V2_ROUTER,
         // Tempo's SwapRouter02 handles V2 too (execution not yet supported).
         Chain::Tempo | Chain::TempoTestnet => TEMPO_SWAP_ROUTER02,
@@ -1914,6 +2028,12 @@ pub const DRAGONSWAP_V2_ROUTER: Address = address!("8203cBc504CE43c3Cad07Be0e057
 pub fn dragon_arb_executor(chain: Chain) -> Option<Address> {
     match chain {
         Chain::KaiaKairos => Some(address!("be255A932aD07119eE01eb71590b567E5CC186b7")),
+        // Deployed 2026-12-15 from the Kairos runtime bytecode (no
+        // immutables): BSC testnet tx 0xcfc67f64..., Fuji tx 0x20baa629....
+        // Neither chain has a Uniswap V4 PoolManager, so the V4
+        // flash-accounting ArbitrageRouter cannot run there.
+        Chain::BscTestnet => Some(address!("a07f1b10f2ef782d2d810f326a5a7a65fa11a3db")),
+        Chain::AvalancheFuji => Some(address!("52bff86a7104efc11ba57208ef7d3ea0baeb9121")),
         // Chain::Kaia => Some(...) once deployed on mainnet.
         _ => None,
     }
@@ -2210,6 +2330,8 @@ pub fn velodrome_cl_router(chain: Chain) -> Option<Address> {
 pub fn uniswap_v4_pool_manager(chain: Chain) -> Address {
     match chain {
         Chain::Sepolia => SEPOLIA_V4_POOL_MANAGER,
+        Chain::BaseSepolia => address!("05E73354cFDd6745C338b50BcFDfA3Aa6fA03408"),
+        Chain::ArbitrumSepolia => address!("FB3e0C6F74eB1a21CC1Da29aeC80D2Dfe6C9a317"),
         // Unichain V4 PoolManager is at the deterministic `...0004` slot rather
         // than the mainnet singleton.
         Chain::Unichain => UNICHAIN_V4_POOL_MANAGER,
