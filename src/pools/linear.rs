@@ -1,0 +1,694 @@
+//! Generalized linear-rate (mint/redeem) edge: ERC-4626 vaults, PSM 1:1
+//! converters, LST/LRT wrappers, Aave aTokens.
+//!
+//! A linear leg is the degenerate Möbius transform `out = rate · x` (q = 0 in
+//! `out = p·x/(q·x + r)`), bounded by a per-direction input cap and annotated
+//! with a per-direction atomicity flag (whether the leg settles inside one
+//! transaction — e.g. an ERC-4626 deposit does, an Ethena sUSDe redeem with
+//! its cooldown does not). The cycle optimizer composes it exactly like the
+//! capped [`LiquidationPool`](crate::pools::LiquidationPool) leg and evaluates
+//! cap-boundary candidates (see `tx_decomposer::analytic_optimal_input`):
+//! cycle profit is concave piecewise in the input, with kinks where a linear
+//! leg saturates, so the optimum is the interior stationary point or a cap
+//! boundary.
+//!
+//! This generalizes the older synthetic legs:
+//! - [`SkyPool`](crate::pools::SkyPool) modelled the same venues but with
+//!   `reserves = (MAX, MAX)` (so topology saw a 1:1 spot regardless of the
+//!   vault rate), a shared pool id of `0x0` for every leg (so pool-id lookups
+//!   resolved to the first Sky leg), no caps, and no atomicity. `LinearPool`
+//!   carries a unique id (the venue contract), rate-encoding virtual
+//!   reserves, caps, and atomic flags. `SkyPool` remains for compatibility
+//!   but discovery now emits `LinearPool`.
+//! - [`IdentityPool`](crate::pools::IdentityPool) is the rate = 1 special
+//!   case with balance caps; a PSM leg is that plus fees and venue caps.
+//! - [`LiquidationPool`](crate::pools::LiquidationPool) is the one-directional
+//!   capped special case (reverse rate 0).
+//!
+//! Rate convention: `rate01_e18` is token1 base units out per 1e18 token0
+//! base units in (so `out = in · rate01_e18 / 1e18` at any decimals), and
+//! symmetrically for `rate10_e18`. Rates are NET of venue fees (measured via
+//! `previewDeposit`/`previewRedeem` where available), so `fee_ppm` stays 0
+//! and topology must not apply a second fee.
+//!
+//! Cap convention: `cap_in[0]` is the max token0 input for the 0→1 direction
+//! in token0 base units (`U256::MAX` = uncapped/unknown). A quote above the
+//! cap ERRORS (`InsufficientLiquidity`) rather than clamping: real venues
+//! revert above `maxDeposit`/available liquidity, and a clamped quote would
+//! fabricate profit at sizes the venue cannot settle. The analytic optimizer
+//! sizes at or below the boundary instead.
+
+use alloy::primitives::{Address, TxKind, U256};
+use alloy::providers::Provider;
+use alloy::rpc::types::{TransactionInput, TransactionRequest};
+use alloy::sol;
+use futures::future::join_all;
+
+use crate::engine::Chain;
+use crate::errors::ArlandaError;
+use crate::pool::{DexType, Pool, PoolMetadata, PoolType, QuoteResponse};
+
+sol! {
+    #[sol(rpc)]
+    interface IERC4626 {
+        function convertToAssets(uint256 shares) external view returns (uint256);
+        function convertToShares(uint256 assets) external view returns (uint256);
+        function previewDeposit(uint256 assets) external view returns (uint256);
+        function previewRedeem(uint256 shares) external view returns (uint256);
+        function maxDeposit(address receiver) external view returns (uint256);
+        function totalAssets() external view returns (uint256);
+        function totalSupply() external view returns (uint256);
+    }
+    #[sol(rpc)]
+    interface IERC20 {
+        function balanceOf(address account) external view returns (uint256);
+        function totalSupply() external view returns (uint256);
+    }
+    #[sol(rpc)]
+    interface ILitePsm {
+        function tin() external view returns (uint256);
+        function tout() external view returns (uint256);
+        function buf() external view returns (uint256);
+        function pocket() external view returns (address);
+    }
+    /// Aave V3 Pool (current ReserveData layout: `id` precedes the token
+    /// addresses and three accounting fields trail — 15 words total).
+    #[sol(rpc)]
+    interface IAaveV3Pool {
+        struct ReserveConfigurationMap { uint256 data; }
+        struct ReserveData {
+            ReserveConfigurationMap configuration;
+            uint128 liquidityIndex;
+            uint128 currentLiquidityRate;
+            uint128 variableBorrowIndex;
+            uint128 currentVariableBorrowRate;
+            uint128 currentStableBorrowRate;
+            uint40 lastUpdateTimestamp;
+            uint16 id;
+            address aTokenAddress;
+            address stableDebtTokenAddress;
+            address variableDebtTokenAddress;
+            address interestRateStrategyAddress;
+            uint128 accruedToTreasury;
+            uint128 unbacked;
+            uint128 isolationModeTotalDebt;
+        }
+        function getReservesList() external view returns (address[] memory);
+        function getReserveData(address asset) external view returns (ReserveData memory);
+    }
+}
+
+pub const ONE_E18: u128 = 1_000_000_000_000_000_000;
+
+/// What venue a linear leg wraps — selects refresh reads and the execution
+/// encoding. `tokens[0]` is the share/wrapper/aToken side and `tokens[1]`
+/// the underlying/asset side, except PSM/converter legs where the order is
+/// documented per variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinearKind {
+    /// ERC-4626 vault: tokens = [share, asset], id = vault.
+    Erc4626,
+    /// Wrap/unwrap token with a custom rate view (wstETH, weETH):
+    /// tokens = [wrapper, underlying], id = wrapper. Executable via the
+    /// router's wrap sentinel.
+    Wrap,
+    /// LST/LRT rate known from a view but mint/redeem is NOT router-executable
+    /// (rETH deposit-pool, cbETH Coinbase mint): detection only.
+    /// tokens = [lst, underlying], id = lst.
+    RateOnly,
+    /// Maker/Sky LitePSM: tokens = [DAI, gem], id = PSM contract.
+    LitePsm,
+    /// Sky DaiUsds 1:1 converter: tokens = [USDS, DAI], id = converter.
+    DaiUsds,
+    /// Aave V3 aToken: tokens = [aToken, underlying], id = aToken.
+    /// Supply/withdraw are atomic on-chain but the router has no Aave
+    /// sentinel yet, so execution encoding skips these (detection + sizing).
+    AaveAToken { pool: Address },
+}
+
+/// How the share→asset rate is read on refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinearRateSource {
+    /// Rate is fixed by construction (PSM 1:1 modulo tin/tout, DaiUsds 1:1,
+    /// aToken 1:1 nominal). Refresh only updates caps (and PSM fees).
+    Fixed,
+    /// ERC-4626 `previewRedeem`/`previewDeposit` (fee-inclusive), falling
+    /// back to `convertToAssets`/`convertToShares` for the rate when a
+    /// preview returns 0 (paused vault — cap is then 0 in that direction).
+    Erc4626Preview,
+    /// 1-arg views `f(amount) -> amount` in each direction (wstETH
+    /// `getStETHByWstETH` / `getWstETHByStETH`). Exact per-amount quotes.
+    OneArg { fwd: [u8; 4], rev: Option<[u8; 4]> },
+    /// 0-arg view `f() -> rate` (1e18-scaled asset per 1e18 shares; weETH
+    /// `getRate`, rETH `getExchangeRate`, cbETH `exchangeRate`).
+    NoArg([u8; 4]),
+}
+
+#[derive(Debug, Clone)]
+pub struct LinearPool {
+    pub chain: Chain,
+    /// Unique venue id: vault / wrapper / PSM / converter / aToken address.
+    pub id: Address,
+    pub kind: LinearKind,
+    pub rate_source: LinearRateSource,
+    pub tokens: [Address; 2],
+    pub token0_decimals: u8,
+    pub token1_decimals: u8,
+    /// Token1 base out per 1e18 token0 base in (net of fees).
+    pub rate01_e18: U256,
+    /// Token0 base out per 1e18 token1 base in (net of fees).
+    pub rate10_e18: U256,
+    /// Max input per direction in that direction's input-token base units:
+    /// `cap_in[0]` bounds 0→1, `cap_in[1]` bounds 1→0. `U256::MAX` = uncapped.
+    pub cap_in: [U256; 2],
+    /// Whether each direction settles atomically in one tx:
+    /// `atomic[0]` for 0→1, `atomic[1]` for 1→0.
+    pub atomic: [bool; 2],
+    pub stale: bool,
+}
+
+/// `10^dec` as U256 (dec ≤ 36 in practice; saturates beyond).
+fn unit(dec: u8) -> U256 {
+    U256::from(10u128).pow(U256::from(dec.min(36)))
+}
+
+/// Scale a measured `out` for `unit_in` input into the per-1e18 rate:
+/// `rate_e18 = out · 1e18 / unit_in`, computed divide-first when the unit is
+/// large to avoid overflow (units here are ≤ 1e18, so the multiply is safe
+/// for any realistic `out`).
+fn rate_e18(out: U256, unit_in: U256) -> U256 {
+    if unit_in.is_zero() {
+        return U256::ZERO;
+    }
+    out.saturating_mul(U256::from(ONE_E18)) / unit_in
+}
+
+/// 1:1 human-unit rate between two decimal scales, as (rate01_e18, rate10_e18).
+fn par_rates(dec0: u8, dec1: u8) -> (U256, U256) {
+    // out1_base per 1e18 in0_base at par = 1e18 · 10^(dec1-dec0).
+    let r01 = rate_e18(unit(dec1), unit(dec0));
+    let r10 = rate_e18(unit(dec0), unit(dec1));
+    (r01, r10)
+}
+
+impl LinearPool {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        chain: Chain,
+        id: Address,
+        kind: LinearKind,
+        rate_source: LinearRateSource,
+        token0: Address,
+        token1: Address,
+        token0_decimals: u8,
+        token1_decimals: u8,
+        atomic: [bool; 2],
+    ) -> Self {
+        // Seed at par; the pool is stale until the first refresh measures the
+        // real rate/caps, so topology never prices off the seed.
+        let (rate01_e18, rate10_e18) = par_rates(token0_decimals, token1_decimals);
+        Self {
+            chain,
+            id,
+            kind,
+            rate_source,
+            tokens: [token0, token1],
+            token0_decimals,
+            token1_decimals,
+            rate01_e18,
+            rate10_e18,
+            cap_in: [U256::MAX, U256::MAX],
+            atomic,
+            stale: true,
+        }
+    }
+
+    /// Direction index for a token pair: 0 for token0→token1, 1 for reverse.
+    fn direction(&self, token_in: Address, token_out: Address) -> Option<usize> {
+        if token_in == self.tokens[0] && token_out == self.tokens[1] {
+            Some(0)
+        } else if token_in == self.tokens[1] && token_out == self.tokens[0] {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    /// (rate_e18, cap_in, atomic) for a direction index.
+    pub fn leg(&self, dir: usize) -> (U256, U256, bool) {
+        if dir == 0 {
+            (self.rate01_e18, self.cap_in[0], self.atomic[0])
+        } else {
+            (self.rate10_e18, self.cap_in[1], self.atomic[1])
+        }
+    }
+
+    /// Linear-leg parameters for `token_in → token_out` as f64
+    /// (out_base per in_base, cap in in_base units if finite).
+    pub fn leg_f64(&self, token_in: Address, token_out: Address) -> Option<(f64, Option<f64>)> {
+        let dir = self.direction(token_in, token_out)?;
+        let (rate, cap, _) = self.leg(dir);
+        let rate_f = crate::pool::u256_to_f64(rate) / 1e18;
+        if !(rate_f.is_finite() && rate_f > 0.0) {
+            return None;
+        }
+        let cap_f = if cap == U256::MAX {
+            None
+        } else {
+            Some(crate::pool::u256_to_f64(cap))
+        };
+        Some((rate_f, cap_f))
+    }
+
+    fn quote_dir(&self, dir: usize, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
+        let (rate, cap, _) = self.leg(dir);
+        if amount_in > cap {
+            return Err(ArlandaError::InsufficientLiquidity);
+        }
+        if rate.is_zero() {
+            return Err(ArlandaError::InsufficientLiquidity);
+        }
+        let amount_out = amount_in.saturating_mul(rate) / U256::from(ONE_E18);
+        Ok(QuoteResponse { amount_out, fee: U256::ZERO, price_impact_bps: 0 })
+    }
+
+    /// Raw eth_call of a rate view on `target`; returns the first word.
+    async fn raw_view<P: Provider>(
+        provider: &P,
+        target: Address,
+        selector: [u8; 4],
+        arg: Option<U256>,
+    ) -> Result<U256, ArlandaError> {
+        let mut data = selector.to_vec();
+        if let Some(a) = arg {
+            data.extend_from_slice(&a.to_be_bytes::<32>());
+        }
+        let tx = TransactionRequest {
+            to: Some(TxKind::Call(target)),
+            input: TransactionInput::new(data.into()),
+            ..Default::default()
+        };
+        let out = provider
+            .call(tx)
+            .await
+            .map_err(|e| ArlandaError::RpcError(format!("linear rate view {target:?}: {e}")))?;
+        if out.len() < 32 {
+            return Err(ArlandaError::RpcError("linear rate view returned < 32 bytes".into()));
+        }
+        Ok(U256::from_be_slice(&out[..32]))
+    }
+
+    /// Refresh rate + caps from chain state. On any RPC failure the pool is
+    /// marked stale (topology drops it) rather than pricing off old state.
+    pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
+        match self.refresh_inner(provider).await {
+            Ok(()) => {
+                self.stale = false;
+                Ok(())
+            }
+            Err(e) => {
+                self.stale = true;
+                Err(e)
+            }
+        }
+    }
+
+    async fn refresh_inner<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
+        let rpc = |e: &dyn std::fmt::Display| ArlandaError::RpcError(e.to_string());
+        match self.kind {
+            LinearKind::Erc4626 => {
+                let vault = IERC4626::new(self.id, provider);
+                let (u0, u1) = (unit(self.token0_decimals), unit(self.token1_decimals));
+                // Sentinel receiver for maxDeposit: some vaults (scrvUSD)
+                // return 0 for the zero address / themselves but MAX for a
+                // generic receiver; a fresh receiver also sees the full
+                // per-user cap headroom. maxRedeem/maxWithdraw are
+                // balance-based (≈0 for any non-holder), so the redeem cap
+                // uses totalSupply as the protocol-total bound instead —
+                // an upper bound, not a liquidity guarantee.
+                let sentinel = Address::repeat_byte(1);
+                let (prev_red, prev_dep, conv_assets, conv_shares, max_dep, total_supply) =
+                    provider
+                        .multicall()
+                        .add(vault.previewRedeem(u0))
+                        .add(vault.previewDeposit(u1))
+                        .add(vault.convertToAssets(u0))
+                        .add(vault.convertToShares(u1))
+                        .add(vault.maxDeposit(sentinel))
+                        .add(vault.totalSupply())
+                        .aggregate()
+                        .await
+                        .map_err(|e| rpc(&e))?;
+                // A zero preview means that direction is paused/disabled
+                // (measured: sfrxUSD previews 0 both ways while convert*
+                // still answers) — cap it to 0 but keep the convert rate so
+                // the leg revives automatically when unpaused.
+                self.rate01_e18 = rate_e18(if prev_red.is_zero() { conv_assets } else { prev_red }, u0);
+                self.rate10_e18 = rate_e18(if prev_dep.is_zero() { conv_shares } else { prev_dep }, u1);
+                self.cap_in[0] = if prev_red.is_zero() { U256::ZERO } else { total_supply };
+                self.cap_in[1] = if prev_dep.is_zero() { U256::ZERO } else { max_dep };
+                Ok(())
+            }
+            LinearKind::Wrap | LinearKind::RateOnly => {
+                match self.rate_source {
+                    LinearRateSource::OneArg { fwd, rev } => {
+                        let u0 = unit(self.token0_decimals);
+                        let out = Self::raw_view(provider, self.id, fwd, Some(u0)).await?;
+                        self.rate01_e18 = rate_e18(out, u0);
+                        if let Some(rev_sel) = rev {
+                            let u1 = unit(self.token1_decimals);
+                            let back = Self::raw_view(provider, self.id, rev_sel, Some(u1)).await?;
+                            self.rate10_e18 = rate_e18(back, u1);
+                        } else if !self.rate01_e18.is_zero() {
+                            // Reciprocal: rate10 = 1e36 / rate01.
+                            self.rate10_e18 =
+                                U256::from(ONE_E18).saturating_mul(U256::from(ONE_E18)) / self.rate01_e18;
+                        }
+                    }
+                    LinearRateSource::NoArg(sel) => {
+                        // Rate is asset base per 1e18 share base already
+                        // (both sides 18-dec for the wired LSTs; scale by
+                        // decimals for generality).
+                        let raw = Self::raw_view(provider, self.id, sel, None).await?;
+                        let (par01, _) = par_rates(self.token0_decimals, self.token1_decimals);
+                        self.rate01_e18 = raw.saturating_mul(par01) / U256::from(ONE_E18);
+                        if !self.rate01_e18.is_zero() {
+                            self.rate10_e18 =
+                                U256::from(ONE_E18).saturating_mul(U256::from(ONE_E18)) / self.rate01_e18;
+                        }
+                    }
+                    _ => {}
+                }
+                // Wrapper mint/redeem caps are protocol-internal (stETH
+                // pooled ether, ether.fi liquidity) and far above arb size;
+                // leave uncapped. RateOnly legs are detection-only anyway.
+                self.cap_in = [U256::MAX, U256::MAX];
+                Ok(())
+            }
+            LinearKind::LitePsm => {
+                let psm = ILitePsm::new(self.id, provider);
+                let (tin, tout, buf, pocket) = provider
+                    .multicall()
+                    .add(psm.tin())
+                    .add(psm.tout())
+                    .add(psm.buf())
+                    .add(psm.pocket())
+                    .aggregate()
+                    .await
+                    .map_err(|e| rpc(&e))?;
+                // tokens = [DAI(18), gem(6)]: sellGem (gem→DAI) pays
+                // 1/(1+tin)… Maker semantics: tin is the fee on selling gem
+                // (DAI out = gem·(1−tin) at wad scale), tout on buying gem
+                // (gem out = DAI/(1+tout)). Both measured 0 on mainnet.
+                let wad = U256::from(ONE_E18);
+                let (par01, par10) = par_rates(self.token0_decimals, self.token1_decimals);
+                self.rate01_e18 = par01.saturating_mul(wad) / (wad + tout);
+                self.rate10_e18 = par10.saturating_mul(wad.saturating_sub(tin.min(wad))) / wad;
+                // buyGem (DAI→gem) is bounded by the gem actually sitting in
+                // the pocket; sellGem (gem→DAI) mints DAI against the ilk
+                // ceiling — `buf` (the target DAI buffer) is the conservative
+                // observable bound for one-shot size.
+                let gem_bal = IERC20::new(self.tokens[1], provider)
+                    .balanceOf(pocket)
+                    .call()
+                    .await
+                    .map_err(|e| rpc(&e))?;
+                // cap_in[0]: DAI in such that gem out ≤ pocket balance.
+                self.cap_in[0] = if self.rate01_e18.is_zero() {
+                    U256::ZERO
+                } else {
+                    gem_bal.saturating_mul(U256::from(ONE_E18)) / self.rate01_e18
+                };
+                // cap_in[1]: gem in such that DAI out ≤ buf.
+                self.cap_in[1] = if self.rate10_e18.is_zero() {
+                    U256::ZERO
+                } else {
+                    buf.saturating_mul(U256::from(ONE_E18)) / self.rate10_e18
+                };
+                Ok(())
+            }
+            LinearKind::DaiUsds => {
+                // 1:1 mint/burn converter; balances sit ≈0 by design (it
+                // mints/burns through the Vat), so no observable balance cap.
+                let (r01, r10) = par_rates(self.token0_decimals, self.token1_decimals);
+                self.rate01_e18 = r01;
+                self.rate10_e18 = r10;
+                self.cap_in = [U256::MAX, U256::MAX];
+                Ok(())
+            }
+            LinearKind::AaveAToken { pool } => {
+                let aave = IAaveV3Pool::new(pool, provider);
+                let reserve = aave.getReserveData(self.tokens[1]).call().await.map_err(|e| rpc(&e))?;
+                let cfg = reserve.configuration.data;
+                let active = (cfg >> 56usize) & U256::from(1u8) == U256::from(1u8);
+                let frozen = (cfg >> 57usize) & U256::from(1u8) == U256::from(1u8);
+                let paused = (cfg >> 60usize) & U256::from(1u8) == U256::from(1u8);
+                // supplyCap: bits 116..152, in whole underlying tokens; 0 = no cap.
+                let supply_cap_tokens = (cfg >> 116usize) & ((U256::from(1u8) << 36usize) - U256::from(1u8));
+                let (a_supply, underlying_bal) = provider
+                    .multicall()
+                    .add(IERC20::new(self.tokens[0], provider).totalSupply())
+                    .add(IERC20::new(self.tokens[1], provider).balanceOf(self.tokens[0]))
+                    .aggregate()
+                    .await
+                    .map_err(|e| rpc(&e))?;
+                // aToken ↔ underlying is 1:1 nominal (rebasing balance).
+                let (r01, r10) = par_rates(self.token0_decimals, self.token1_decimals);
+                self.rate01_e18 = r01;
+                self.rate10_e18 = r10;
+                // Redeem (aToken→underlying) bounded by pool liquidity.
+                self.cap_in[0] = if active && !paused { underlying_bal } else { U256::ZERO };
+                // Supply (underlying→aToken) bounded by supply-cap headroom;
+                // frozen reserves reject new supply but allow withdraw.
+                self.cap_in[1] = if !active || frozen || paused {
+                    U256::ZERO
+                } else if supply_cap_tokens.is_zero() {
+                    U256::MAX
+                } else {
+                    let cap_base = supply_cap_tokens.saturating_mul(unit(self.token1_decimals));
+                    cap_base.saturating_sub(a_supply)
+                };
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn refresh_many<P: Provider + Clone>(
+        provider: &P,
+        pools: &mut [&mut Self],
+    ) -> Result<(), ArlandaError> {
+        if pools.is_empty() {
+            return Ok(());
+        }
+        // Per-pool refreshes are independent eth_call batches; run them
+        // concurrently and tolerate individual failures (stale flag), like
+        // SkyPool::refresh_many.
+        let mut owned: Vec<LinearPool> = pools.iter().map(|p| (**p).clone()).collect();
+        let results = join_all(owned.iter_mut().map(|p| {
+            let provider = provider.clone();
+            async move { p.refresh(&provider).await }
+        }))
+        .await;
+        for (dst, src) in pools.iter_mut().zip(owned) {
+            **dst = src;
+        }
+        let _ = results;
+        Ok(())
+    }
+
+    pub async fn balance_of<P: Provider>(&self, _provider: &P, token: Address) -> Result<U256, ArlandaError> {
+        // Venue-side available output per direction, in output-token units.
+        if token == self.tokens[0] {
+            Ok(self.cap_in[1].saturating_mul(self.rate10_e18) / U256::from(ONE_E18))
+        } else if token == self.tokens[1] {
+            Ok(self.cap_in[0].saturating_mul(self.rate01_e18) / U256::from(ONE_E18))
+        } else {
+            Err(ArlandaError::UnsupportedPair(token, Address::ZERO))
+        }
+    }
+
+    /// Exact on-chain quote where the venue exposes one (ERC-4626 previews,
+    /// 1-arg rate views); otherwise the refreshed linear model. Cap is
+    /// enforced before the call so over-cap probes fail like the venue would.
+    pub async fn eth_call_quote<P: Provider>(
+        &self,
+        provider: &P,
+        token_in: Address,
+        token_out: Address,
+        amount_in: U256,
+    ) -> Result<QuoteResponse, ArlandaError> {
+        let dir = self
+            .direction(token_in, token_out)
+            .ok_or(ArlandaError::UnsupportedPair(token_in, token_out))?;
+        let (_, cap, _) = self.leg(dir);
+        if amount_in > cap {
+            return Err(ArlandaError::InsufficientLiquidity);
+        }
+        let rpc = |e: &dyn std::fmt::Display| ArlandaError::RpcError(e.to_string());
+        let amount_out = match (self.kind, self.rate_source) {
+            (LinearKind::Erc4626, _) => {
+                let vault = IERC4626::new(self.id, provider);
+                if dir == 0 {
+                    vault.previewRedeem(amount_in).call().await.map_err(|e| rpc(&e))?
+                } else {
+                    vault.previewDeposit(amount_in).call().await.map_err(|e| rpc(&e))?
+                }
+            }
+            (_, LinearRateSource::OneArg { fwd, rev }) => {
+                let sel = if dir == 0 { Some(fwd) } else { rev };
+                match sel {
+                    Some(s) => Self::raw_view(provider, self.id, s, Some(amount_in)).await?,
+                    None => return self.quote_dir(dir, amount_in),
+                }
+            }
+            _ => return self.quote_dir(dir, amount_in),
+        };
+        if amount_out.is_zero() && !amount_in.is_zero() {
+            return Err(ArlandaError::InsufficientLiquidity);
+        }
+        Ok(QuoteResponse { amount_out, fee: U256::ZERO, price_impact_bps: 0 })
+    }
+}
+
+impl Pool for LinearPool {
+    fn tokens(&self) -> Vec<crate::token_id::TokenId> {
+        self.tokens.iter().map(|t| crate::token_id::TokenId::evm(*t)).collect()
+    }
+
+    fn quote_swap(&self, token_in: Address, token_out: Address, amount_in: U256) -> Result<QuoteResponse, ArlandaError> {
+        let dir = self
+            .direction(token_in, token_out)
+            .ok_or(ArlandaError::UnsupportedPair(token_in, token_out))?;
+        self.quote_dir(dir, amount_in)
+    }
+
+    fn supports_pair(&self, token_in: Address, token_out: Address) -> bool {
+        self.direction(token_in, token_out).is_some()
+    }
+
+    fn metadata(&self) -> PoolMetadata {
+        PoolMetadata {
+            id: self.id,
+            dex_type: DexType::Linear,
+            tokens: self.tokens,
+            token0_decimals: self.token0_decimals,
+            token1_decimals: self.token1_decimals,
+            // Rates are measured net of venue fees; no second fee in topology.
+            fee_ppm: 0,
+        }
+    }
+
+    fn pool_type(&self) -> PoolType {
+        PoolType::Identity
+    }
+
+    fn is_stale(&self) -> bool {
+        self.stale
+    }
+
+    /// Virtual reserves encoding the 0→1 spot rate for topology:
+    /// `r1/r0 · 10^(dec0−dec1)` must equal the human-unit rate, i.e.
+    /// `r1 = r0 · rate01_e18 / 1e18`. `r0` is scaled to the direction cap
+    /// (clamped to a sane magnitude) so reserve-based dust/liquidity screens
+    /// see roughly the settleable size. A zero cap in one direction still
+    /// yields nonzero reserves — topology suppresses that direction via
+    /// `AnyPool::edge_caps`, keeping the reverse edge alive.
+    fn reserves(&self) -> (U256, U256) {
+        let human = unit(self.token0_decimals);
+        let mut r0 = human.saturating_mul(U256::from(1_000_000u64)); // 1M human units
+        if self.cap_in[0] != U256::MAX && !self.cap_in[0].is_zero() {
+            r0 = r0.min(self.cap_in[0]);
+        }
+        if r0.is_zero() {
+            r0 = human;
+        }
+        let r1 = r0.saturating_mul(self.rate01_e18) / U256::from(ONE_E18);
+        (r0, if r1.is_zero() { U256::from(1u8) } else { r1 })
+    }
+
+    fn compute_delta(&self, _p0: f64, _p1: f64) -> (f64, f64) {
+        // Sized by the loop solver / analytic cap-boundary evaluation, not by
+        // an AMM price-target delta.
+        (0.0, 0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool(dec0: u8, dec1: u8) -> LinearPool {
+        let mut p = LinearPool::new(
+            Chain::Ethereum,
+            Address::repeat_byte(9),
+            LinearKind::Erc4626,
+            LinearRateSource::Erc4626Preview,
+            Address::repeat_byte(1),
+            Address::repeat_byte(2),
+            dec0,
+            dec1,
+            [true, true],
+        );
+        p.stale = false;
+        p
+    }
+
+    #[test]
+    fn par_rates_across_decimals() {
+        // USDS(18) → USDC(6) at par: 1e18 in → 1e6 out; reverse 1e6 in → 1e18 out
+        // per 1e18 in-base the rate10 is 1e30.
+        let (r01, r10) = par_rates(18, 6);
+        assert_eq!(r01, U256::from(1_000_000u64));
+        assert_eq!(r10, U256::from(10u128).pow(U256::from(30u8)));
+        let (r01, r10) = par_rates(18, 18);
+        assert_eq!(r01, U256::from(ONE_E18));
+        assert_eq!(r10, U256::from(ONE_E18));
+    }
+
+    #[test]
+    fn quote_linear_and_cap_reverts() {
+        let mut p = pool(18, 18);
+        // 1 share = 1.12 asset; 1 asset = 0.893 share (sUSDS-like).
+        p.rate01_e18 = U256::from(112u128) * U256::from(ONE_E18) / U256::from(100u128);
+        p.rate10_e18 = U256::from(893u128) * U256::from(ONE_E18) / U256::from(1000u128);
+        p.cap_in = [U256::from(10u128).pow(U256::from(21u8)), U256::MAX];
+        let (t0, t1) = (p.tokens[0], p.tokens[1]);
+        let one = U256::from(ONE_E18);
+        assert_eq!(p.quote_swap(t0, t1, one).unwrap().amount_out, one * U256::from(112u128) / U256::from(100u128));
+        assert_eq!(p.quote_swap(t1, t0, one).unwrap().amount_out, one * U256::from(893u128) / U256::from(1000u128));
+        // Exactly at cap settles; above cap errors (venue-revert semantics).
+        let cap = p.cap_in[0];
+        assert!(p.quote_swap(t0, t1, cap).is_ok());
+        assert!(matches!(
+            p.quote_swap(t0, t1, cap + U256::from(1u8)),
+            Err(ArlandaError::InsufficientLiquidity)
+        ));
+        // Zero cap kills only that direction.
+        p.cap_in[0] = U256::ZERO;
+        assert!(p.quote_swap(t0, t1, one).is_err());
+        assert!(p.quote_swap(t1, t0, one).is_ok());
+    }
+
+    #[test]
+    fn reserves_encode_spot_rate() {
+        let mut p = pool(18, 6);
+        // steakUSDC-like: 1 share(18) = 1.15142 USDC(6) → rate01_e18 = 1_151_420.
+        p.rate01_e18 = U256::from(1_151_420u64);
+        let (r0, r1) = p.reserves();
+        // Topology spot: (r1/r0)·10^(dec0−dec1) = 1.15142 human USDC per share.
+        let spot = crate::pool::u256_to_f64(r1) / crate::pool::u256_to_f64(r0) * 1e12;
+        assert!((spot - 1.15142).abs() < 1e-9, "spot={spot}");
+    }
+
+    #[test]
+    fn leg_f64_rate_and_cap() {
+        let mut p = pool(18, 18);
+        p.rate01_e18 = U256::from(125u128) * U256::from(ONE_E18) / U256::from(100u128);
+        p.cap_in[0] = U256::from(5u128) * U256::from(ONE_E18);
+        let (rate, cap) = p.leg_f64(p.tokens[0], p.tokens[1]).unwrap();
+        assert!((rate - 1.25).abs() < 1e-12);
+        assert_eq!(cap, Some(5e18));
+        let (_, cap_rev) = p.leg_f64(p.tokens[1], p.tokens[0]).unwrap();
+        assert_eq!(cap_rev, None, "MAX cap = uncapped");
+    }
+}

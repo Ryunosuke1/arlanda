@@ -46,6 +46,10 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
         let mut balancer = Vec::new();
         let mut iziswap = Vec::new();
         let mut maverick = Vec::new();
+        let mut liquidity_book = Vec::new();
+        let mut fluid = Vec::new();
+        let mut infinity = Vec::new();
+        let mut linear = Vec::new();
 
         for pool in pools.iter_mut() {
             match pool {
@@ -68,6 +72,10 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
                 AnyPool::Liquidation(_) => {}
                 AnyPool::IziSwap(p) => iziswap.push(p),
                 AnyPool::Maverick(p) => maverick.push(p),
+                AnyPool::LiquidityBook(p) => liquidity_book.push(p),
+                AnyPool::Fluid(p) => fluid.push(p),
+                AnyPool::PancakeInfinity(p) => infinity.push(p),
+                AnyPool::Linear(p) => linear.push(p),
                 // Cosmos pools are refreshed wholesale by LCD discovery, not via
                 // the on-chain batch-refresh path here.
                 AnyPool::Cosmos(_) => {}
@@ -204,6 +212,30 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
         if !maverick.is_empty()
             && timeout(refresh_timeout(60), crate::pools::MaverickPool::refresh_many(&self.provider, maverick.as_mut_slice())).await.is_err() {
                 tracing::warn!("Maverick pool refresh timed out — keeping last state");
+            }
+        // Liquidity Book bin-window refresh (multicall batches, tolerant
+        // per-pool). Non-fatal on timeout like iZiSwap/Maverick.
+        if !liquidity_book.is_empty()
+            && timeout(refresh_timeout(60), crate::pools::LiquidityBookPool::refresh_many(&self.provider, liquidity_book.as_mut_slice())).await.is_err() {
+                tracing::warn!("LiquidityBook pool refresh timed out — keeping last state");
+            }
+        // Fluid (one resolver call refreshes the venue) + Pancake Infinity
+        // (slot0/liquidity multicalls) — tolerant, non-fatal like Maverick.
+        if !fluid.is_empty()
+            && timeout(refresh_timeout(60), crate::pools::FluidPool::refresh_many(&self.provider, fluid.as_mut_slice())).await.is_err() {
+                tracing::warn!("Fluid pool refresh timed out — keeping last state");
+            }
+        if !infinity.is_empty()
+            && timeout(refresh_timeout(60), crate::pools::PancakeInfinityPool::refresh_many(&self.provider, infinity.as_mut_slice())).await.is_err() {
+                tracing::warn!("Pancake Infinity pool refresh timed out — keeping last state");
+            }
+        // Linear mint/redeem legs: rate + cap refresh (4626 previews,
+        // wrapper rate views, PSM pocket/buf, aToken liquidity/supply cap).
+        // Per-pool failures mark stale inside refresh_many; a batch timeout
+        // is non-fatal (legs keep last state / stay stale if never refreshed).
+        if !linear.is_empty()
+            && timeout(refresh_timeout(30), crate::pools::LinearPool::refresh_many(&self.provider, linear.as_mut_slice())).await.is_err() {
+                tracing::warn!("Linear pool refresh timed out — keeping last state");
             }
 
         Ok(())

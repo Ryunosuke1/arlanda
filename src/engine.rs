@@ -138,15 +138,15 @@ pub enum Chain {
     /// HyperEVM; chain id 99901, HYPE gas, ~100ms blocks). Uniswap v2/v3/v4
     /// deployed 2026-11-11, plus Ramses V3 and Aero Slipstream. The Graph has
     /// no subgraphs for this chain, so discovery is on-chain factory
-    /// enumeration (V2 `allPairs`, V3 `PoolCreated` scan); V4 is subgraph-only
-    /// in this codebase and NOT wired. Monitor/detection only — no
-    /// ArbitrageRouter exists on this chain yet.
+    /// enumeration (V2 `allPairs`, V3 `PoolCreated` scan, V4 `Initialize`
+    /// scan since 2026-12-15). Monitor/detection only — no ArbitrageRouter
+    /// exists on this chain yet.
     Elysium,
     /// Circle Arc mainnet (EVM L1; chain id 5042, native USDC gas at 18
     /// decimals). Uniswap v2/v3/v4 live from the 2026-09-16 launch. Discovery
-    /// is on-chain factory enumeration (V2 `allPairs`, V3 `PoolCreated` scan);
-    /// V4 is subgraph-only in this codebase and NOT wired. Monitor/detection
-    /// only — no ArbitrageRouter exists on this chain yet.
+    /// is on-chain factory enumeration (V2 `allPairs`, V3 `PoolCreated` scan,
+    /// V4 `Initialize` scan since 2026-12-15). Monitor/detection only — no
+    /// ArbitrageRouter exists on this chain yet.
     ArcMainnet,
     /// BNB Smart Chain mainnet (chain id 56, BNB gas, sub-second blocks).
     /// PancakeSwap is the dominant venue (V2 factory holds ~3.84M pairs);
@@ -191,6 +191,24 @@ pub enum Chain {
     /// (no native Circle USDC on Scroll). Monitor/detection only — no
     /// ArbitrageRouter exists on this chain yet.
     Scroll,
+    /// Ink mainnet (chain id 57073, ETH gas, Kraken OP-Stack L2). Velodrome
+    /// V2 + Slipstream CL, Uniswap V4 and InkySwap V2 wired via on-chain
+    /// factory enumeration / event scans. Monitor/detection only — no
+    /// ArbitrageRouter exists on this chain yet.
+    Ink,
+    /// X Layer mainnet (chain id 196, OKB gas, OKX zkEVM L2). Uniswap V3/V4
+    /// and PotatoSwap V2 wired via on-chain factory enumeration / event
+    /// scans; the weth slot holds WOKB. Public RPCs cap `eth_getLogs` at
+    /// 100 blocks, so full-history scans are impractical without a keyed
+    /// RPC (bounded scans via `V3_FROM_BLOCK`/`V4_FROM_BLOCK`).
+    /// Monitor/detection only — no ArbitrageRouter exists on this chain yet.
+    XLayer,
+    /// Soneium mainnet (chain id 1868, ETH gas, Sony OP-Stack L2).
+    /// Velodrome V2 + Slipstream CL and Uniswap V4 wired via on-chain
+    /// factory enumeration / event scans; bridged USDC.e in the usdc slot.
+    /// Official RPC caps `eth_getLogs` at 1,000 blocks. Monitor/detection
+    /// only — no ArbitrageRouter exists on this chain yet.
+    Soneium,
 }
 
 /// Ecosystem classification for a chain. Used as the single branch point for
@@ -225,8 +243,15 @@ impl Chain {
 /// invents a giant phantom edge — observed a ~$38.7k phantom from an unfiltered
 /// iZiSwap pool that the on-chain Quoter rejected but that crowded real cycles out
 /// of the candidate budget (validated 8→5). iZiSwap reuses the V3 floor.
-/// Non-CL pools (V2, Curve, Balancer, Maverick, …) carry no comparable L and
-/// always pass — their own discovery TVL gate handles them.
+/// Constant-product / Solidly V2 pools carry no stored L, but sqrt(r0·r1) over
+/// the raw reserves is exactly the same quantity (for V3, L = sqrt(x·y) over
+/// virtual reserves), so the same floor applies to them: a dust V2 pool's spot
+/// rate is just as degenerate and its phantom cycles crowd the candidate cap
+/// the same way (the CL-only floor left that hole open). Remaining non-CL
+/// pools (Curve, Balancer, Maverick, …) carry no comparable L and always
+/// pass — their own discovery TVL gate handles them. Note the raw-unit floor
+/// is supply/decimals-sensitive (a huge-supply meme side inflates sqrt(r0·r1));
+/// it is a dust screen, not a USD TVL gate.
 /// Human (decimals-normalized) marginal price of `base` denominated in
 /// `quote` — how many human `quote` one human `base` buys at the margin —
 /// from the deepest discovered pool pairing the two tokens (depth = the
@@ -351,12 +376,58 @@ fn scale_wei_by_factor(v: U256, factor: f64) -> U256 {
 }
 
 fn passes_cl_liquidity_floor(pool: &AnyPool, min_v3: u128, min_v4: u128) -> bool {
+    passes_liquidity_floor(pool, min_v3, min_v4, 0)
+}
+
+/// Liquidity-floor predicate for the topology graph: CL pools by active L,
+/// constant-product / Solidly V2 pools by sqrt(r0·r1) over raw reserves (same
+/// units as CL L), everything else passes. A 0 floor disables that leg.
+fn passes_liquidity_floor(pool: &AnyPool, min_v3: u128, min_v4: u128, min_v2: u128) -> bool {
     match pool {
         AnyPool::UniswapV3(v3) => v3.liquidity >= min_v3,
         AnyPool::UniswapV4(v4) => v4.liquidity >= min_v4,
+        AnyPool::PancakeInfinity(p) => p.liquidity >= min_v4,
         AnyPool::IziSwap(p) => p.liquidity >= min_v3,
+        // Liquidity Book: the active-bin spot is exact, but a dust pool's
+        // active id can sit far from market (stale one-sided bins), which
+        // would surface phantom cycles. Require real depth in the fetched
+        // bin window, valued in whole tokenY units (tokenY is a factory
+        // quote asset). `LB_MIN_WINDOW_VALUE_Y` overrides (default 1.0).
+        AnyPool::LiquidityBook(p) => {
+            let min = std::env::var("LB_MIN_WINDOW_VALUE_Y")
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| *v >= 0.0)
+                .unwrap_or(1.0);
+            p.window_value_y >= min
+        }
+        AnyPool::UniswapV2(_)
+        | AnyPool::VelodromeV1Volatile(_)
+        | AnyPool::VelodromeV1Stable(_)
+        | AnyPool::VelodromeV2Volatile(_)
+        | AnyPool::VelodromeV2Stable(_) => {
+            if min_v2 == 0 {
+                return true;
+            }
+            let (r0, r1) = pool.reserves();
+            // Compare sqrt(r0·r1) >= min_v2 as r0·r1 >= min_v2^2 in f64:
+            // reserves can exceed u128 product range, and f64 precision is
+            // ample for a dust screen.
+            crate::pool::u256_to_f64(r0) * crate::pool::u256_to_f64(r1)
+                >= (min_v2 as f64) * (min_v2 as f64)
+        }
         _ => true,
     }
+}
+
+/// (min_v3, min_v4, min_v2) liquidity floors from env. Defaults: V3 = 1e12,
+/// V4 and V2 inherit the V3 value. Set any to 0 to disable that leg.
+fn liquidity_floors_from_env() -> (u128, u128, u128) {
+    let get = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u128>().ok());
+    let min_v3 = get("MIN_V3_LIQUIDITY").unwrap_or(1_000_000_000_000u128);
+    let min_v4 = get("MIN_V4_LIQUIDITY").unwrap_or(min_v3);
+    let min_v2 = get("MIN_V2_LIQUIDITY").unwrap_or(min_v3);
+    (min_v3, min_v4, min_v2)
 }
 
 /// Results of a successful route optimization.
@@ -690,13 +761,10 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             state.topology.clone().unwrap_or_default()
         };
 
-        // Same CL liquidity floor as route_from_topology (drops dust CL pools whose
-        // degenerate virtual reserves would invent phantom analytic edges).
-        let min_v3: u128 = std::env::var("MIN_V3_LIQUIDITY").ok()
-            .and_then(|s| s.parse().ok()).unwrap_or(1_000_000_000_000u128);
-        let min_v4: u128 = std::env::var("MIN_V4_LIQUIDITY").ok()
-            .and_then(|s| s.parse().ok()).unwrap_or(min_v3);
-        pools.retain(|p| passes_cl_liquidity_floor(p, min_v3, min_v4));
+        // Same liquidity floors as route_from_topology (drops dust CL/V2 pools
+        // whose degenerate reserves would invent phantom analytic edges).
+        let (min_v3, min_v4, min_v2) = liquidity_floors_from_env();
+        pools.retain(|p| passes_liquidity_floor(p, min_v3, min_v4, min_v2));
 
         let sol = crate::loop_solver::LoopSolver::new(
             &pools, profit_token, crate::loop_solver::LoopSolverConfig::from_env(),
@@ -868,18 +936,35 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 }
                 tracing::info!("discovered pools: {}", pools.len());
 
-                // Deduplicate: if same pool_id appears as both V2 and V3, keep V3.
-                let mut seen: HashSet<Address> = HashSet::new();
-                pools.retain(|p| {
-                    let id = p.metadata().id;
-                    let is_v2 = matches!(p, AnyPool::UniswapV2(_));
-                    if is_v2 && seen.contains(&id) {
-                        false
-                    } else {
-                        seen.insert(id);
-                        true
+                // Deduplicate identical pool ids: same venue discovered
+                // twice (e.g. Slipstream via subgraph AND on-chain CLFactory
+                // enumeration) or a V2 factory also hosting V3-style pools.
+                // Preference: non-V2 copy over V2; otherwise first wins
+                // (discovery order = config order).
+                let mut slot_of: HashMap<Address, usize> = HashMap::new();
+                let mut deduped: Vec<AnyPool> = Vec::with_capacity(pools.len());
+                let mut dropped = 0usize;
+                for pool in pools.drain(..) {
+                    let id = pool.metadata().id;
+                    match slot_of.get(&id) {
+                        None => {
+                            slot_of.insert(id, deduped.len());
+                            deduped.push(pool);
+                        }
+                        Some(&slot) => {
+                            dropped += 1;
+                            if matches!(deduped[slot], AnyPool::UniswapV2(_))
+                                && !matches!(pool, AnyPool::UniswapV2(_))
+                            {
+                                deduped[slot] = pool;
+                            }
+                        }
                     }
-                });
+                }
+                if dropped > 0 {
+                    tracing::warn!("discover_topology: dropped {} duplicate pool id(s)", dropped);
+                }
+                pools = deduped;
             }
         }
         if pools.is_empty() {
@@ -1155,17 +1240,20 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         // pools (real on-chain L ~3e9, observed on Unichain) through; their swap
         // reverts `NotEnoughLiquidity` at quote time (~19% of validation calls)
         // and their phantom negative-weight cycles crowd out the candidate budget.
-        // `MIN_V3_LIQUIDITY` tunes the V3 floor; `MIN_V4_LIQUIDITY` the V4 floor
-        // (defaults to the V3 value). Set 0 to disable either.
-        let min_v3_liquidity: u128 = std::env::var("MIN_V3_LIQUIDITY").ok()
-            .and_then(|s| s.parse().ok()).unwrap_or(1_000_000_000_000u128);
-        let min_v4_liquidity: u128 = std::env::var("MIN_V4_LIQUIDITY").ok()
-            .and_then(|s| s.parse().ok()).unwrap_or(min_v3_liquidity);
+        // `MIN_V3_LIQUIDITY` tunes the V3 floor; `MIN_V4_LIQUIDITY` /
+        // `MIN_V2_LIQUIDITY` the V4 / V2 floors (both default to the V3 value;
+        // the V2 leg screens sqrt(r0·r1), same units as CL L). Set 0 to
+        // disable a leg.
+        let (min_v3_liquidity, min_v4_liquidity, min_v2_liquidity) =
+            liquidity_floors_from_env();
         let before = pools.len();
-        pools.retain(|p| passes_cl_liquidity_floor(p, min_v3_liquidity, min_v4_liquidity));
+        pools.retain(|p| {
+            passes_liquidity_floor(p, min_v3_liquidity, min_v4_liquidity, min_v2_liquidity)
+        });
         tracing::info!(
-            "pools after liquidity filter: {} (dropped {} below CL floors v3={} v4={})",
-            pools.len(), before - pools.len(), min_v3_liquidity, min_v4_liquidity
+            "pools after liquidity filter: {} (dropped {} below floors v3={} v4={} v2={})",
+            pools.len(), before - pools.len(),
+            min_v3_liquidity, min_v4_liquidity, min_v2_liquidity
         );
 
         // Exact spot for HOOKED V4 pools via local revm — the reserves/sqrtPrice
@@ -1748,6 +1836,32 @@ mod tests {
     fn test_cl_liquidity_floor_v3_unchanged() {
         assert!(passes_cl_liquidity_floor(&v3(2_000_000_000_000), 1_000_000_000_000, 1_000_000_000_000));
         assert!(!passes_cl_liquidity_floor(&v3(500), 1_000_000_000_000, 1_000_000_000_000));
+    }
+
+    #[test]
+    fn test_v2_liquidity_floor_drops_dust() {
+        use crate::pools::UniswapV2Pool;
+        let v2 = |r0: u128, r1: u128| {
+            AnyPool::UniswapV2(UniswapV2Pool::new(
+                Chain::Ethereum,
+                Address::repeat_byte(9),
+                Address::repeat_byte(1),
+                Address::repeat_byte(2),
+                18, 6,
+                U256::from(r0), U256::from(r1),
+            ))
+        };
+        let floor = 1_000_000_000_000u128; // 1e12, same as CL default
+        // Dust: 0.001 WETH (1e15) / 3 USDC (3e6) -> sqrt(r0*r1) ~= 5.5e10.
+        assert!(!passes_liquidity_floor(&v2(1_000_000_000_000_000, 3_000_000), floor, floor, floor));
+        // Deep: 1,000 WETH (1e21) / 3M USDC (3e12) -> sqrt ~= 5.5e16.
+        assert!(passes_liquidity_floor(
+            &v2(1_000_000_000_000_000_000_000, 3_000_000_000_000), floor, floor, floor));
+        // Empty pool never passes a nonzero floor; 0 disables the V2 leg.
+        assert!(!passes_liquidity_floor(&v2(0, 3_000_000), floor, floor, floor));
+        assert!(passes_liquidity_floor(&v2(1, 1), floor, floor, 0));
+        // Legacy CL-only predicate leaves V2 untouched.
+        assert!(passes_cl_liquidity_floor(&v2(1, 1), floor, floor));
     }
 
     fn v4_with_id(pool_id: B256, liquidity: u128) -> AnyPool {

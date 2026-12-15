@@ -37,6 +37,23 @@ sol! {
     }
 }
 
+/// Slipstream CLFactory event shape. Declared in its own module because
+/// the on-chain event is also named `PoolCreated` (alloy derives the
+/// signature hash from the declared name — a `CLPoolCreated` declaration
+/// would hash the wrong signature and match nothing). No fee field: the
+/// fee is per-pool dynamic state, read via `fee()` at refresh.
+mod cl_event {
+    use alloy::sol;
+    sol! {
+        event PoolCreated(
+            address indexed token0,
+            address indexed token1,
+            int24 indexed tickSpacing,
+            address pool
+        );
+    }
+}
+
 /// Multicall batch size for decimals() calls (mirrors onchain_v2).
 const BATCH: usize = 200;
 
@@ -55,13 +72,19 @@ pub struct UniswapV3FactoryDiscovery {
     /// `quote_key = tickSpacing` + live-fee refresh. False = standard
     /// Uniswap/Pancake semantics (`quote_key = fee`, immutable fee).
     pub quote_by_tick_spacing: bool,
+    /// Slipstream CLFactory semantics: scan the CL `PoolCreated` (no fee field)
+    /// instead of the Uniswap `PoolCreated`. Implies tickSpacing-keyed
+    /// quotes + dynamic fee (set both via [`Self::with_cl_event`]).
+    pub cl_event: bool,
+    /// SwapRouter attached to every discovered pool (execution leg target).
+    pub router: Option<Address>,
     /// Optional inclusive upper bound for a bounded scan (e.g. validation/tests).
     pub to_block: Option<u64>,
 }
 
 impl UniswapV3FactoryDiscovery {
     pub fn new(factory: Address, quoter: Address, from_block: u64) -> Self {
-        Self { factory, quoter, from_block, block_page: 10_000, quote_by_tick_spacing: false, to_block: None }
+        Self { factory, quoter, from_block, block_page: 10_000, quote_by_tick_spacing: false, cl_event: false, router: None, to_block: None }
     }
 
     /// Restrict discovery to an inclusive block range, ignoring `V3_FROM_BLOCK`.
@@ -74,6 +97,21 @@ impl UniswapV3FactoryDiscovery {
     /// Enable Ramses V3 quoter semantics (tickSpacing-keyed quotes + dynamic fee).
     pub fn with_quote_by_tick_spacing(mut self) -> Self {
         self.quote_by_tick_spacing = true;
+        self
+    }
+
+    /// Enable Slipstream CLFactory semantics (CL `PoolCreated` scan +
+    /// tickSpacing-keyed int24 quotes + dynamic fee). Bounded scans use
+    /// `CL_FROM_BLOCK` instead of `V3_FROM_BLOCK`.
+    pub fn with_cl_event(mut self) -> Self {
+        self.cl_event = true;
+        self.quote_by_tick_spacing = true;
+        self
+    }
+
+    /// Attach the fork's SwapRouter to every discovered pool.
+    pub fn with_router(mut self, router: Address) -> Self {
+        self.router = Some(router);
         self
     }
 }
@@ -110,11 +148,16 @@ impl PoolDiscovery for UniswapV3FactoryDiscovery {
         let start = if self.to_block.is_some() {
             self.from_block
         } else {
-            std::env::var("V3_FROM_BLOCK").ok()
+            std::env::var(if self.cl_event { "CL_FROM_BLOCK" } else { "V3_FROM_BLOCK" }).ok()
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(self.from_block)
         };
-        let end = self.to_block.unwrap_or(latest).min(latest);
+        // `V3_TO_BLOCK`/`CL_TO_BLOCK` env bounds the scan end (paired with
+        // the FROM env for a narrow historical window).
+        let end = self.to_block
+            .or_else(|| std::env::var(if self.cl_event { "CL_TO_BLOCK" } else { "V3_TO_BLOCK" }).ok()
+                .and_then(|s| s.parse::<u64>().ok()))
+            .unwrap_or(latest).min(latest);
         if end < start {
             return Err(ArlandaError::RpcError(format!(
                 "onchain_v3: scan end block {} is before start block {}",
@@ -138,10 +181,11 @@ impl PoolDiscovery for UniswapV3FactoryDiscovery {
             let results = join_all(batch.iter().map(|&(f, t)| {
                 let provider = provider.clone();
                 let factory = self.factory;
+                let sig = if self.cl_event { cl_event::PoolCreated::SIGNATURE_HASH } else { PoolCreated::SIGNATURE_HASH };
                 async move {
                     let filter = Filter::new()
                         .address(factory)
-                        .event_signature(PoolCreated::SIGNATURE_HASH)
+                        .event_signature(sig)
                         .from_block(f)
                         .to_block(t);
                     let mut last = None;
@@ -162,7 +206,13 @@ impl PoolDiscovery for UniswapV3FactoryDiscovery {
                 match r {
                     Ok(logs) => {
                         for log in &logs {
-                            if let Ok(ev) = PoolCreated::decode_log_data(log.data()) {
+                            if self.cl_event {
+                                if let Ok(ev) = cl_event::PoolCreated::decode_log_data(log.data()) {
+                                    // No creation fee in the CL event; 0 until
+                                    // the dynamic-fee refresh reads fee().
+                                    seen.insert(ev.pool, (ev.token0, ev.token1, 0, ev.tickSpacing.as_i32()));
+                                }
+                            } else if let Ok(ev) = PoolCreated::decode_log_data(log.data()) {
                                 let fee: u32 = ev.fee.try_into().unwrap_or(0);
                                 let tick_spacing: i32 = ev.tickSpacing.as_i32();
                                 seen.insert(ev.pool, (ev.token0, ev.token1, fee, tick_spacing));
@@ -267,7 +317,16 @@ impl PoolDiscovery for UniswapV3FactoryDiscovery {
             let mut p = UniswapV3Pool::new(chain, pool, t0, t1, d0, d1, U256::ZERO, 0, 0, fee)
                 .with_quoter(self.quoter);
             if self.quote_by_tick_spacing {
-                p = p.with_quote_key(tick_spacing as u32).with_dynamic_fee();
+                p = p.with_quote_key(tick_spacing as u32)
+                    .with_quote_by_tick_spacing()
+                    .with_dynamic_fee();
+            }
+            if self.cl_event {
+                // Slipstream CLPool: 6-word slot0 (no feeProtocol).
+                p = p.with_slipstream_slot0();
+            }
+            if let Some(router) = self.router {
+                p = p.with_router(router);
             }
             pools.push(AnyPool::UniswapV3(p));
         }
@@ -275,5 +334,26 @@ impl PoolDiscovery for UniswapV3FactoryDiscovery {
             tracing::warn!("onchain_v3: dropped {} pool(s) whose token decimals() failed", dropped);
         }
         Ok(pools)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy::sol_types::SolEvent;
+
+    #[test]
+    fn pool_created_signature_hashes_match_onchain_topics() {
+        // keccak256("PoolCreated(address,address,uint24,int24,address)")
+        assert_eq!(
+            format!("{:?}", PoolCreated::SIGNATURE_HASH),
+            "0x783cca1c0412dd0d695e784568c96da2e9c22ff989357a2e8b1d9b2b4e6b7118"
+        );
+        // keccak256("PoolCreated(address,address,int24,address)") — the
+        // Slipstream CLFactory topic (verified live on Ink 2026-12-15).
+        assert_eq!(
+            format!("{:?}", cl_event::PoolCreated::SIGNATURE_HASH),
+            "0xab0d57f0df537bb25e80245ef7748fa62353808c54d6e528a9dd20887aed9ac2"
+        );
     }
 }
