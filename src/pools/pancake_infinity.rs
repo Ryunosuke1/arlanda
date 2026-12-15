@@ -22,9 +22,15 @@
 //!
 //! `tokens` maps native `address(0)` to the chain's wrapped native so the
 //! pool joins the WETH/WBNB graph component; `currencies` keeps the raw
-//! PoolKey currencies for quoter calldata. Execution (Vault unlock +
-//! CLPoolManager.swap via an Infinity router) is NOT wired —
-//! detection/validation only.
+//! PoolKey currencies for quoter calldata. Execution is wired WITHOUT the
+//! UniversalRouter/Permit2 path: ArbitrageRouter sentinel 21 locks the
+//! Vault directly (`vault.lock(data)` → router `lockAcquired` callback,
+//! official `IVault`/`ILockCallback`), calls
+//! `CLPoolManager.swap(key, {zeroForOne, -amountIn, sqrtLimit}, "")`
+//! (selector `0xcd0cc1ce`), then settles the negative delta
+//! (`sync`+transfer+`settle()`, native via `settle{value}` after
+//! unwrapping) and `take()`s the positive delta (wrapping native out).
+//! The Vault — not the CLPoolManager — custodies tokens and tracks deltas.
 //!
 //! Addresses (official PancakeSwap Infinity deployment, same on BSC + Base;
 //! verified on-chain 2026-12-15): CLPoolManager

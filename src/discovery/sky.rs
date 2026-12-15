@@ -7,7 +7,8 @@
 //! - Ethereum static venues, each on-chain verified 2026-12-15 (symbol /
 //!   `asset()` / rate measured via Alchemy eth_call; see constants): sUSDS,
 //!   sDAI, LitePSM DAI↔USDC, DaiUsds, nine ERC-4626 savings vaults,
-//!   wstETH↔stETH, weETH↔eETH, rETH/cbETH rate-only, sUSDe (redeem cooldown
+//!   wstETH↔stETH, weETH↔eETH, rETH deposit-pool/burn (sentinel 23),
+//!   cbETH rate-only (no on-chain mint/redeem), sUSDe (redeem cooldown
 //!   ⇒ non-atomic in that direction).
 //! - Aave V3 aToken legs on every chain with a verified Pool address
 //!   (`constants::aave_v3_pool`): reserves enumerated on-chain via
@@ -137,8 +138,8 @@ async fn discover_aave_atokens<P: Provider + Clone>(provider: &P, chain: Chain) 
             underlying,
             decimals,
             decimals,
-            // Supply/withdraw settle atomically on-chain; the router has no
-            // Aave sentinel yet, so encoding skips these legs for now.
+            // Supply/withdraw settle atomically on-chain and execute via
+            // router sentinel 22 (SWAP_AAVE).
             [true, true],
         )));
     }
@@ -220,14 +221,25 @@ impl PoolDiscovery for SkyDiscovery {
                 LinearRateSource::NoArg([0x67, 0x9a, 0xef, 0xce]),
                 WEETH_ADDRESS, EETH_ADDRESS, 18, 18, [true, true],
             )));
-            // rETH/cbETH: rate views exact, but mint/redeem is not a router
-            // wrap call (Rocket Pool deposit pool / Coinbase) — detection
-            // only, both directions non-atomic for cycle purposes.
+            // rETH: mint/redeem ARE atomic on-chain (deposit-pool mint,
+            // burn redeem) but need native-ETH value legs, so they execute
+            // via sentinel 23, not the wrap sentinel. Refresh nets the
+            // 0.05% deposit fee into rate10 and caps burn by liquid
+            // collateral (≈0 on 2026-12-15) / mint by getMaximumDepositAmount.
+            // Freshly minted rETH transferred in the same block in eth_call
+            // simulation (deposit-delay setting reads 0 and no
+            // user.deposit.block is set by the current deposit pool).
             pools.push(AnyPool::Linear(LinearPool::new(
-                chain, RETH_ADDRESS, LinearKind::RateOnly,
+                chain, RETH_ADDRESS,
+                LinearKind::RocketReth {
+                    deposit_pool: constants::ROCKET_DEPOSIT_POOL,
+                    settings: constants::ROCKET_SETTINGS_DEPOSIT,
+                },
                 LinearRateSource::NoArg([0xe6, 0xaa, 0x21, 0x6c]),
-                RETH_ADDRESS, WETH_ADDRESS, 18, 18, [false, false],
+                RETH_ADDRESS, WETH_ADDRESS, 18, 18, [true, true],
             )));
+            // cbETH: no on-chain mint/redeem exists (Coinbase-minter-only
+            // mint/burn, verified by revert) — detection only.
             pools.push(AnyPool::Linear(LinearPool::new(
                 chain, CBETH_ADDRESS, LinearKind::RateOnly,
                 LinearRateSource::NoArg([0x3b, 0xa0, 0xb9, 0xa9]),

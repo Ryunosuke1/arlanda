@@ -327,7 +327,10 @@ pub fn analytic_optimal_input(
         // price scaled by bin-window depth — so the same CP Möbius local
         // linearization applies; the exact eth_call quote remains the profit gate.
         let meta = pool.metadata();
-        if !matches!(meta.dex_type, DexType::UniswapV2 | DexType::UniswapV3 | DexType::UniswapV4 | DexType::IziSwap | DexType::Maverick | DexType::LiquidityBook) {
+        // Slipstream CL pools expose the same V3-style virtual reserves
+        // (sqrtPrice·liquidity) + dynamic fee_ppm, so the CP Möbius
+        // linearization applies exactly as for UniswapV3.
+        if !matches!(meta.dex_type, DexType::UniswapV2 | DexType::UniswapV3 | DexType::UniswapV4 | DexType::VelodromeSlipstream | DexType::IziSwap | DexType::Maverick | DexType::LiquidityBook) {
             return None;
         }
         let (r0, r1) = pool.reserves();
@@ -587,13 +590,25 @@ pub fn estimate_cycle_gas(
     let g_v3 = env_u64("GAS_V3", 120_000);
     let g_v4 = env_u64("GAS_V4", 140_000);
     let g_other = env_u64("GAS_OTHER", 150_000); // Curve/Balancer/Sky etc. — heavier
+    // Liquidity Book: LBRouter Path swap + pair getSwapOut clamp; bin
+    // crossings add per-bin cost, so this sits above g_other.
+    let g_lb = env_u64("GAS_LB", 250_000);
+    // Measured 2026-12-15 via eth_estimateGas + state-override router code
+    // on mainnet: single-leg multicall totals were Fluid 318,513 (ETH,
+    // USDC->USDT, real V4 unlock) and Infinity 287,402 (BSC BNB->CAKE,
+    // mock V4 host), i.e. leg costs well above g_other after the 60k base.
+    let g_fluid = env_u64("GAS_FLUID", 260_000);
+    let g_infinity = env_u64("GAS_INFINITY", 240_000);
     let mut gas = base;
     for leg in legs {
         let dex = pool_info.get(&leg.pool_id).map(|&(d, _)| d).unwrap_or(DexType::UniswapV2);
         gas += match dex {
             DexType::UniswapV2 => g_v2,
-            DexType::UniswapV3 => g_v3,
+            DexType::UniswapV3 | DexType::VelodromeSlipstream => g_v3,
             DexType::UniswapV4 => g_v4,
+            DexType::LiquidityBook => g_lb,
+            DexType::Fluid => g_fluid,
+            DexType::PancakeInfinity => g_infinity,
             _ => g_other,
         };
     }

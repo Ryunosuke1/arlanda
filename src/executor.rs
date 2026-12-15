@@ -71,6 +71,17 @@ sol! {
         int256 amountSpecified;
         uint160 sqrtPriceLimitX96;
     }
+    /// ABI-identical to PancakeSwap Infinity `PoolKey` (infinity-core
+    /// src/types/PoolKey.sol): hooks third, poolManager fourth, tickSpacing
+    /// packed inside `parameters`.
+    struct InfinityPoolKey {
+        address currency0;
+        address currency1;
+        address hooks;
+        address poolManager;
+        uint24 fee;
+        bytes32 parameters;
+    }
 }
 
 // --- Leg sentinels (target address == low integer selects the router branch) ---
@@ -93,6 +104,24 @@ fn swap_velo_v2_sentinel() -> Address { sentinel(15) }
 fn swap_velo_v2_fixed_sentinel() -> Address { sentinel(16) }
 fn swap_slipstream_sentinel() -> Address { sentinel(17) }
 fn swap_slipstream_fixed_sentinel() -> Address { sentinel(18) }
+/// Liquidity Book (LFJ V2.1/V2.2, Merchant Moe) — one sentinel, amountIn
+/// 0 = dynamic (mirrors Balancer/Curve). Contract side:
+/// `contracts/src/LiquidityBookLeg.sol` (proposal; deployed routers have no
+/// LB branch yet). NOTE: sentinel 19 is the final assignment (Fluid 20,
+/// Infinity 21, Aave 22, Rocket 23 follow) — keep in sync with the contract.
+fn swap_liquidity_book_sentinel() -> Address { sentinel(19) }
+/// Fluid DEX T1 leg (pool `swapIn`). One sentinel: amountIn == 0 → dynamic.
+pub fn swap_fluid_sentinel() -> Address { sentinel(20) }
+/// PancakeSwap Infinity CL leg (Vault lock + CLPoolManager.swap).
+/// One sentinel: amountIn == 0 → dynamic.
+pub fn swap_infinity_sentinel() -> Address { sentinel(21) }
+/// Aave V3 supply/withdraw. Requires the updated ArbitrageRouter
+/// (contracts/src/ArbitrageRouter.sol proposal); older deployments fall
+/// through to `_execExternal` on address(22) and revert — whole-cycle
+/// eth_call validation filters such cycles, never a silent mis-execution.
+fn swap_aave_sentinel() -> Address { sentinel(22) }
+/// Rocket Pool rETH mint (WETH→ETH→deposit pool) / burn (rETH→ETH→WETH).
+fn swap_rocket_reth_sentinel() -> Address { sentinel(23) }
 
 /// V4 PoolKey components needed to encode a swap, keyed by the pool's synthetic id.
 #[derive(Clone)]
@@ -112,7 +141,65 @@ pub enum SkyExec {
     Wrap { wrapper: Address, underlying: Address, atomic: [bool; 2] },
     LitePsm { psm: Address, dai: Address, gem: Address },
     DaiUsds { converter: Address, dai: Address, usds: Address },
+    /// Aave V3: token_in == underlying → supply, token_in == aToken → withdraw.
+    Aave { pool: Address, atoken: Address, underlying: Address, atomic: [bool; 2] },
+    /// Rocket Pool rETH: token_in == weth → mint, token_in == reth → burn.
+    RocketReth { reth: Address, weth: Address, deposit_pool: Address, atomic: [bool; 2] },
+    /// Detection-only (cbETH RateOnly / unhandled PSM): never encoded.
     Psm,
+}
+
+/// Liquidity Book execution metadata: the LBRouter for the pair's factory
+/// version, the pair's bin step, and the LBRouter `Version` enum value the
+/// swap path must carry (V2_1 = 2, V2_2 = 3; Merchant Moe's router is the
+/// V2.2 codebase with the V2.1 factory unset, so Moe legs pass 3 —
+/// verified on-chain 2026-12-15: version=3 resolves the pair and reaches
+/// transferFrom, version=2 reverts in the zero-address factory lookup).
+#[derive(Clone, Copy)]
+pub struct LbExec {
+    pub router: Address,
+    pub bin_step: u16,
+    pub version: u8,
+}
+
+/// LBRouter `Version` enum value for a pair created by `factory`, or `None`
+/// for an unknown factory (fail closed: the leg is not encoded rather than
+/// guessing a version the router would reject or misroute).
+pub fn lb_router_version(factory: Address) -> Option<u8> {
+    if factory == constants::LFJ_LB_V22_FACTORY
+        || factory == constants::MERCHANT_MOE_LB_FACTORY
+    {
+        Some(3) // Version.V2_2 (incl. Merchant Moe's V2.2-codebase router)
+    } else if factory == constants::LFJ_LB_V21_FACTORY {
+        Some(2) // Version.V2_1
+    } else {
+        None
+    }
+}
+
+/// Fluid DEX execution metadata: graph pair + raw pair (native side is the
+/// `0xEeee…EEeE` sentinel) + wrapped native for wrap/unwrap of native legs.
+#[derive(Clone, Copy)]
+pub struct FluidExec {
+    pub tokens: [Address; 2],
+    pub raw_tokens: [Address; 2],
+    pub wrapped_native: Address,
+}
+
+/// PancakeSwap Infinity CL execution metadata: everything the Vault-lock
+/// leg needs. `currencies` are the raw PoolKey currencies (native =
+/// `address(0)`); `tokens` are the graph pair (native mapped to wrapped).
+#[derive(Clone, Copy)]
+pub struct InfinityExec {
+    pub vault: Address,
+    pub wrapped_native: Address,
+    pub tokens: [Address; 2],
+    pub currencies: [Address; 2],
+    pub hooks: Address,
+    pub pool_manager: Address,
+    /// Actual PoolKey fee (may be the `0x800000` dynamic sentinel).
+    pub pool_key_fee: u32,
+    pub parameters: alloy::primitives::B256,
 }
 
 /// Per-pool execution metadata not captured by `pool_info`/`v4_keys`.
@@ -122,6 +209,9 @@ pub struct PoolExec {
     pub balancer: Option<(Address, alloy::primitives::B256)>,
     pub balancer_v3: Option<(Address, Address)>,
     pub curve: Option<(Address, [u8; 2], bool)>,
+    pub liquidity_book: Option<LbExec>,
+    pub fluid: Option<FluidExec>,
+    pub infinity: Option<InfinityExec>,
 }
 
 fn sky_pair_key(a: Address, b: Address) -> (Address, Address) { if a <= b { (a, b) } else { (b, a) } }
@@ -157,6 +247,44 @@ pub fn build_pool_exec(pools: &[AnyPool]) -> HashMap<Address, PoolExec> {
                 m.insert(b.id, pe);
             }
             AnyPool::Curve(c) => { m.insert(c.id, PoolExec { curve: Some((c.tokens[0], c.coin_index, c.is_crypto)), ..Default::default() }); }
+            AnyPool::LiquidityBook(lb) => {
+                // Unknown factory → no exec entry: encode fails closed.
+                if let Some(version) = lb_router_version(lb.factory) {
+                    m.insert(lb.id, PoolExec {
+                        liquidity_book: Some(LbExec { router: lb.router, bin_step: lb.bin_step, version }),
+                        ..Default::default()
+                    });
+                }
+            }
+            AnyPool::Fluid(f) => {
+                m.insert(f.id, PoolExec {
+                    fluid: Some(FluidExec {
+                        tokens: f.tokens,
+                        raw_tokens: f.raw_tokens,
+                        wrapped_native: constants::get_config(f.chain).weth,
+                    }),
+                    ..Default::default()
+                });
+            }
+            AnyPool::PancakeInfinity(p) => {
+                // No Vault wired for the chain → leave unset; the encoder
+                // skips the leg instead of encoding a phantom target.
+                if let Some(vault) = constants::pancake_infinity_vault(p.chain) {
+                    m.insert(p.id, PoolExec {
+                        infinity: Some(InfinityExec {
+                            vault,
+                            wrapped_native: constants::get_config(p.chain).weth,
+                            tokens: p.tokens,
+                            currencies: p.currencies,
+                            hooks: p.hooks,
+                            pool_manager: p.pool_manager,
+                            pool_key_fee: p.pool_key_fee,
+                            parameters: p.parameters,
+                        }),
+                        ..Default::default()
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -183,10 +311,9 @@ pub fn build_sky_exec(pools: &[AnyPool]) -> HashMap<(Address, Address), SkyExec>
             };
             m.insert(pair, ex);
         }
-        // Linear mint/redeem legs: kind selects the router sentinel;
-        // RateOnly (rETH/cbETH) and AaveAToken have no sentinel yet and stay
-        // detection-only. Atomic flags gate direction encoding (e.g. sUSDe
-        // redeem cooldown).
+        // Linear mint/redeem legs: kind selects the router sentinel.
+        // RateOnly (cbETH — no on-chain mint/redeem) stays detection-only.
+        // Atomic flags gate direction encoding (e.g. sUSDe redeem cooldown).
         if let AnyPool::Linear(l) = p {
             use crate::pools::linear::LinearKind;
             let pair = sky_pair_key(l.tokens[0], l.tokens[1]);
@@ -195,7 +322,13 @@ pub fn build_sky_exec(pools: &[AnyPool]) -> HashMap<(Address, Address), SkyExec>
                 LinearKind::Wrap => SkyExec::Wrap { wrapper: l.tokens[0], underlying: l.tokens[1], atomic: l.atomic },
                 LinearKind::LitePsm => SkyExec::LitePsm { psm: l.id, dai: l.tokens[0], gem: l.tokens[1] },
                 LinearKind::DaiUsds => SkyExec::DaiUsds { converter: l.id, dai: l.tokens[1], usds: l.tokens[0] },
-                LinearKind::RateOnly | LinearKind::AaveAToken { .. } => SkyExec::Psm,
+                LinearKind::AaveAToken { pool } => SkyExec::Aave {
+                    pool, atoken: l.tokens[0], underlying: l.tokens[1], atomic: l.atomic,
+                },
+                LinearKind::RocketReth { deposit_pool, .. } => SkyExec::RocketReth {
+                    reth: l.tokens[0], weth: l.tokens[1], deposit_pool, atomic: l.atomic,
+                },
+                LinearKind::RateOnly => SkyExec::Psm,
             };
             m.insert(pair, ex);
         }
@@ -235,6 +368,20 @@ fn enc_erc4626(vault: Address, asset: Address, token_in: Address, amount_in: Opt
 fn enc_wrap(wrapper: Address, underlying: Address, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
     let data: Vec<u8> = (wrapper, underlying, token_in, amount_in.unwrap_or(U256::ZERO)).abi_encode_params();
     IArbitrageRouter::Call3 { target: swap_wrap_sentinel(), data: data.into() }
+}
+/// Aave V3 supply/withdraw leg. data = (pool, aToken, underlying, tokenIn,
+/// amountIn); amountIn == 0 → dynamic (full balance; withdraw uses
+/// type(uint256).max on-chain). Fixed withdraw is capped to the aToken
+/// balance on-chain (scaled-rounding dust).
+fn enc_aave(pool: Address, atoken: Address, underlying: Address, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
+    let data: Vec<u8> = (pool, atoken, underlying, token_in, amount_in.unwrap_or(U256::ZERO)).abi_encode_params();
+    IArbitrageRouter::Call3 { target: swap_aave_sentinel(), data: data.into() }
+}
+/// Rocket Pool rETH mint/burn leg. data = (rETH, WETH, depositPool, tokenIn,
+/// amountIn); amountIn == 0 → dynamic (full balance of tokenIn).
+fn enc_rocket_reth(reth: Address, weth: Address, deposit_pool: Address, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
+    let data: Vec<u8> = (reth, weth, deposit_pool, token_in, amount_in.unwrap_or(U256::ZERO)).abi_encode_params();
+    IArbitrageRouter::Call3 { target: swap_rocket_reth_sentinel(), data: data.into() }
 }
 /// Velodrome/Aerodrome V2 (Solidly) leg. `amount_in = Some` → fixed-amount
 /// variant (cycles with a V4 leg need explicit per-leg amounts); `None` →
@@ -288,6 +435,101 @@ fn enc_slipstream(
     IArbitrageRouter::Call3 { target, data: data.into() }
 }
 
+/// Liquidity Book leg (LFJ V2.1/V2.2, Merchant Moe). The router branch
+/// (`_execLiquidityBookSwap`, contracts/src/LiquidityBookLeg.sol) clamps
+/// the input via the pair's `getSwapOut` — an LB swap that exceeds bin
+/// liquidity partially fills and strands the remainder in the pair instead
+/// of reverting — then calls LBRouter `swapExactTokensForTokens` with a
+/// single-hop Path { pairBinSteps: [binStep], versions: [version],
+/// tokenPath: [tokenIn, tokenOut] } (factory pair lookup is
+/// order-insensitive, so both directions encode identically).
+/// `amount_in = None` → dynamic (full current balance, clamped on-chain);
+/// `Some` → fixed. Calldata layout mirrors the contract decode:
+/// (lbRouter, pair, tokenIn, tokenOut, binStep, version, amountIn, deadline).
+pub fn enc_liquidity_book(
+    lb: Option<LbExec>,
+    pair: Address,
+    token_in: Address,
+    token_out: Address,
+    amount_in: Option<U256>,
+    deadline: u64,
+) -> Option<IArbitrageRouter::Call3> {
+    let lb = lb?;
+    let data: Vec<u8> = (
+        lb.router,
+        pair,
+        token_in,
+        token_out,
+        U256::from(lb.bin_step),
+        U256::from(lb.version),
+        amount_in.unwrap_or(U256::ZERO),
+        U256::from(deadline),
+    ).abi_encode_params();
+    Some(IArbitrageRouter::Call3 { target: swap_liquidity_book_sentinel(), data: data.into() })
+}
+
+/// Fluid DEX T1 leg. Calldata mirrors the router's `_execFluidSwap` decode:
+/// `(pool, tokenIn, tokenOut, wrappedNative, swap0to1, inNative, outNative,
+/// amountIn)`; `amount_in = None` → 0 = dynamic (full balance of tokenIn).
+/// `tokenIn`/`tokenOut` are graph tokens (native side = wrapped native);
+/// the native flags come from the raw pair, so a genuine wrapped-native
+/// ERC20 leg is never mistaken for a native leg.
+pub fn enc_fluid(
+    pool: Address,
+    exec: &FluidExec,
+    token_in: Address,
+    token_out: Address,
+    amount_in: Option<U256>,
+) -> IArbitrageRouter::Call3 {
+    let swap0to1 = token_in == exec.tokens[0];
+    let (raw_in, raw_out) = if swap0to1 {
+        (exec.raw_tokens[0], exec.raw_tokens[1])
+    } else {
+        (exec.raw_tokens[1], exec.raw_tokens[0])
+    };
+    let native = crate::pools::fluid::FLUID_NATIVE_TOKEN;
+    let data: Vec<u8> = (
+        pool,
+        token_in,
+        token_out,
+        exec.wrapped_native,
+        swap0to1,
+        raw_in == native,
+        raw_out == native,
+        amount_in.unwrap_or(U256::ZERO),
+    ).abi_encode_params();
+    IArbitrageRouter::Call3 { target: swap_fluid_sentinel(), data: data.into() }
+}
+
+/// PancakeSwap Infinity CL leg. Calldata mirrors the router's
+/// `_execInfinitySwap` decode: `(vault, wrappedNative, PoolKey, zeroForOne,
+/// amountIn)`; `amount_in = None` → 0 = dynamic (full balance of the graph
+/// token-in). Direction keys off the graph pair; the PoolKey carries the
+/// raw currencies (native = `address(0)`) and the real key fee (dynamic
+/// sentinel preserved).
+pub fn enc_infinity(
+    exec: &InfinityExec,
+    token_in: Address,
+    amount_in: Option<U256>,
+) -> IArbitrageRouter::Call3 {
+    let key = InfinityPoolKey {
+        currency0: exec.currencies[0],
+        currency1: exec.currencies[1],
+        hooks: exec.hooks,
+        poolManager: exec.pool_manager,
+        fee: alloy::primitives::Uint::<24, 1>::from(exec.pool_key_fee),
+        parameters: exec.parameters,
+    };
+    let data: Vec<u8> = (
+        exec.vault,
+        exec.wrapped_native,
+        key,
+        token_in == exec.tokens[0],
+        amount_in.unwrap_or(U256::ZERO),
+    ).abi_encode_params();
+    IArbitrageRouter::Call3 { target: swap_infinity_sentinel(), data: data.into() }
+}
+
 fn enc_v4(key: &V4Key, token_in: Address, amount_in: U256, v4_pm: Address) -> IArbitrageRouter::Call3 {
     use alloy::primitives::aliases::{I24, U24, U160};
     use alloy::primitives::I256;
@@ -327,10 +569,13 @@ pub struct ExecContext {
     pub v4_pm: Address,
     /// Velodrome/Aerodrome V2 (Solidly) Router + PoolFactory (zero if unconfigured).
     pub velo_v2: Option<(Address, Address)>,
-    /// Velodrome Slipstream (CL) SwapRouter (None if unconfigured).
-    pub velo_cl: Option<Address>,
-    /// Per-pool CL tickSpacing for Velodrome Slipstream legs (keyed by pool id).
-    pub cl_tick_spacing: HashMap<Address, i32>,
+    /// Per-pool Slipstream execution info keyed by pool id:
+    /// (tickSpacing, SwapRouter for that pool's CLFactory). Router is
+    /// per-pool because a chain can run several Slipstream factory
+    /// generations (Base legacy x3 + Aero, OP legacy x2), each with its
+    /// own single-factory SwapRouter; `None` router = unverified factory,
+    /// leg skipped (fail closed, no chain-level fallback).
+    pub cl_exec: HashMap<Address, (i32, Option<Address>)>,
 }
 
 impl ExecContext {
@@ -349,9 +594,17 @@ impl ExecContext {
             v3_router: constants::uniswap_v3_router(chain),
             v4_pm: constants::uniswap_v4_pool_manager(chain),
             velo_v2: constants::velodrome_v2_router(chain),
-            velo_cl: constants::velodrome_cl_router(chain),
-            cl_tick_spacing: pools.iter().filter_map(|p| match p {
-                AnyPool::VelodromeSlipstream(s) => Some((s.id, s.tick_spacing)),
+            cl_exec: pools.iter().filter_map(|p| match p {
+                AnyPool::VelodromeSlipstream(s) => Some((s.id, (s.tick_spacing, s.router))),
+                // Ink/Soneium Slipstream CL pools are UniswapV3-typed
+                // (on-chain CLPoolCreated scan): quote_key holds the
+                // tickSpacing and `router` the CL SwapRouter. They must
+                // encode via the Slipstream sentinel, not the V3 one —
+                // the CL router's exactInputSingle keys by int24
+                // tickSpacing (different selector than uint24-fee V3).
+                AnyPool::UniswapV3(v) if v.slipstream_slot0 => {
+                    Some((v.id, (v.quote_key as i32, v.router)))
+                }
                 _ => None,
             }).collect(),
         }
@@ -419,6 +672,16 @@ impl ExecContext {
                     let data: Vec<u8> = (v2_router, token_in, token_out, U256::from(block_deadline)).abi_encode_params();
                     calls.push(IArbitrageRouter::Call3 { target: swap_v2_sentinel(), data: data.into() });
                 }
+                DexType::UniswapV3 if self.cl_exec.contains_key(&leg.pool_id) => {
+                    // Slipstream CL pool in UniswapV3 clothing (Ink/Soneium).
+                    match self.cl_exec.get(&leg.pool_id) {
+                        Some(&(ts, Some(router))) => {
+                            let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                            calls.push(enc_slipstream(router, token_in, token_out, ts, amt, block_deadline));
+                        }
+                        _ => tracing::debug!("encode_cycle: Slipstream (V3-typed) router missing for {:?}", leg.pool_id),
+                    }
+                }
                 DexType::UniswapV3 => {
                     let fee = alloy::primitives::Uint::<24, 1>::from(fee_bps);
                     if exec.router.is_some_and(constants::is_deadline_v3_router) {
@@ -456,6 +719,8 @@ impl ExecContext {
                         Some(SkyExec::Wrap { wrapper, underlying, atomic }) if atomic[usize::from(token_in != wrapper)] => calls.push(enc_wrap(wrapper, underlying, token_in, amt)),
                         Some(SkyExec::LitePsm { psm, dai, gem }) => calls.push(enc_litepsm(psm, dai, gem, token_in, amt)),
                         Some(SkyExec::DaiUsds { converter, dai, usds }) => calls.push(enc_daiusds(converter, dai, usds, token_in, amt)),
+                        Some(SkyExec::Aave { pool, atoken, underlying, atomic }) if atomic[usize::from(token_in != atoken)] => calls.push(enc_aave(pool, atoken, underlying, token_in, amt)),
+                        Some(SkyExec::RocketReth { reth, weth, deposit_pool, atomic }) if atomic[usize::from(token_in != reth)] => calls.push(enc_rocket_reth(reth, weth, deposit_pool, token_in, amt)),
                         _ => tracing::debug!("encode_cycle: Sky/Linear leg not executable (non-atomic or no sentinel)"),
                     }
                 }
@@ -473,15 +738,47 @@ impl ExecContext {
                         None => tracing::debug!("encode_cycle: Velodrome V2 router not configured for chain"),
                     }
                 }
-                // Velodrome Slipstream (CL) — keyed by tickSpacing (looked up per
-                // pool), routed via the CL SwapRouter.
+                // Velodrome/Aerodrome/Aero Slipstream (CL) — keyed by
+                // tickSpacing, routed via the SwapRouter of THIS pool's
+                // CLFactory (per-pool; see `cl_exec`). Unknown factory =>
+                // router None => leg skipped, never a sibling router.
                 DexType::VelodromeSlipstream => {
-                    match (self.velo_cl, self.cl_tick_spacing.get(&leg.pool_id)) {
-                        (Some(router), Some(&ts)) => {
+                    match self.cl_exec.get(&leg.pool_id) {
+                        Some(&(ts, Some(router))) => {
                             let amt = if has_v4 { Some(leg.amount_in) } else { None };
                             calls.push(enc_slipstream(router, token_in, token_out, ts, amt, block_deadline));
                         }
                         _ => tracing::debug!("encode_cycle: Slipstream router/tickSpacing missing for {:?}", leg.pool_id),
+                    }
+                }
+                // Liquidity Book (LFJ/Merchant Moe) — LBRouter single-hop
+                // Path keyed by (binStep, version); pair carried for the
+                // on-chain partial-fill clamp. Fixed amount when the cycle
+                // has a V4 leg, else dynamic (full balance, clamped).
+                DexType::LiquidityBook => {
+                    let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                    match enc_liquidity_book(exec.liquidity_book, leg.pool_id, token_in, token_out, amt, block_deadline) {
+                        Some(c) => calls.push(c),
+                        None => tracing::debug!("encode_cycle: LiquidityBook pool {:?} missing exec (unknown factory?)", leg.pool_id),
+                    }
+                }
+                // Fluid DEX T1 — pool swapIn (sentinel 20). Fixed amount when
+                // the cycle has a V4 leg (preserve the V4 settle reserve),
+                // else dynamic full-balance.
+                DexType::Fluid => {
+                    let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                    match exec.fluid {
+                        Some(f) => calls.push(enc_fluid(leg.pool_id, &f, token_in, token_out, amt)),
+                        None => tracing::debug!("encode_cycle: Fluid pool {:?} missing exec", leg.pool_id),
+                    }
+                }
+                // PancakeSwap Infinity CL — Vault lock + CLPoolManager.swap
+                // (sentinel 21), same fixed/dynamic rule as Fluid.
+                DexType::PancakeInfinity => {
+                    let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                    match exec.infinity {
+                        Some(p) => calls.push(enc_infinity(&p, token_in, amt)),
+                        None => tracing::debug!("encode_cycle: Infinity pool {:?} missing exec (no Vault for chain?)", leg.pool_id),
                     }
                 }
                 _ => {
@@ -541,6 +838,14 @@ impl ExecContext {
                         let data: Vec<u8> = (exec.router.unwrap_or(constants::UNISWAP_V2_ROUTER), token_in, token_out, leg.amount_in, U256::from(block_deadline)).abi_encode_params();
                         calls.push(IArbitrageRouter::Call3 { target: swap_v2_fixed_sentinel(), data: data.into() });
                     }
+                    DexType::UniswapV3 if self.cl_exec.contains_key(&leg.pool_id) => {
+                        match self.cl_exec.get(&leg.pool_id) {
+                            Some(&(ts, Some(router))) => {
+                                calls.push(enc_slipstream(router, token_in, token_out, ts, Some(leg.amount_in), block_deadline));
+                            }
+                            _ => tracing::debug!("encode_merged: Slipstream (V3-typed) router missing for {:?}", leg.pool_id),
+                        }
+                    }
                     DexType::UniswapV3 => {
                         let fee = alloy::primitives::Uint::<24, 1>::from(fee_bps);
                         let data: Vec<u8> = (exec.router.unwrap_or(self.v3_router), token_in, token_out, fee, leg.amount_in, U256::from(block_deadline)).abi_encode_params();
@@ -562,7 +867,31 @@ impl ExecContext {
                         Some(SkyExec::Wrap { wrapper, underlying, atomic }) if atomic[usize::from(token_in != wrapper)] => calls.push(enc_wrap(wrapper, underlying, token_in, Some(leg.amount_in))),
                         Some(SkyExec::LitePsm { psm, dai, gem }) => calls.push(enc_litepsm(psm, dai, gem, token_in, Some(leg.amount_in))),
                         Some(SkyExec::DaiUsds { converter, dai, usds }) => calls.push(enc_daiusds(converter, dai, usds, token_in, Some(leg.amount_in))),
+                        Some(SkyExec::Aave { pool, atoken, underlying, atomic }) if atomic[usize::from(token_in != atoken)] => calls.push(enc_aave(pool, atoken, underlying, token_in, Some(leg.amount_in))),
+                        Some(SkyExec::RocketReth { reth, weth, deposit_pool, atomic }) if atomic[usize::from(token_in != reth)] => calls.push(enc_rocket_reth(reth, weth, deposit_pool, token_in, Some(leg.amount_in))),
                         _ => tracing::debug!("encode_merged: Sky leg not executable"),
+                    },
+                    DexType::VelodromeSlipstream => {
+                        match self.cl_exec.get(&leg.pool_id) {
+                            Some(&(ts, Some(router))) => {
+                                calls.push(enc_slipstream(router, token_in, token_out, ts, Some(leg.amount_in), block_deadline));
+                            }
+                            _ => tracing::debug!("encode_merged: Slipstream router missing for {:?}", leg.pool_id),
+                        }
+                    }
+                    DexType::LiquidityBook => {
+                        match enc_liquidity_book(exec.liquidity_book, leg.pool_id, token_in, token_out, Some(leg.amount_in), block_deadline) {
+                            Some(c) => calls.push(c),
+                            None => tracing::debug!("encode_merged: LiquidityBook missing exec"),
+                        }
+                    }
+                    DexType::Fluid => match exec.fluid {
+                        Some(f) => calls.push(enc_fluid(leg.pool_id, &f, token_in, token_out, Some(leg.amount_in))),
+                        None => tracing::debug!("encode_merged: Fluid missing exec"),
+                    },
+                    DexType::PancakeInfinity => match exec.infinity {
+                        Some(p) => calls.push(enc_infinity(&p, token_in, Some(leg.amount_in))),
+                        None => tracing::debug!("encode_merged: Infinity missing exec"),
                     },
                     _ => tracing::debug!("encode_merged: unsupported dex for {:?}", leg.pool_id),
                 }
@@ -869,4 +1198,275 @@ pub async fn submit_flashbots(
         tracing::info!("cycle {}: sent bundle (nonce {}, blocks {}..{}) -> {}", i, base_nonce, target_block, target_block + fb_blocks - 1, last);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod slipstream_encode_tests {
+    use super::*;
+    use crate::pools::VelodromeSlipstreamPool;
+    use crate::token_id::TokenId;
+
+    fn slip_pool(id: u8, ts: i32, router: Option<Address>) -> AnyPool {
+        AnyPool::VelodromeSlipstream(
+            VelodromeSlipstreamPool::new(
+                Chain::Base,
+                Address::repeat_byte(id),
+                Address::repeat_byte(0xaa),
+                Address::repeat_byte(0xbb),
+                18, 18,
+                U256::from(1u64) << 96,
+                1_000_000_000_000_000_000,
+                0, 500, ts,
+            ).with_router(router),
+        )
+    }
+
+    fn leg(pool: u8, tin: u8, tout: u8) -> TradeInstruction {
+        TradeInstruction {
+            pool_id: Address::repeat_byte(pool),
+            token_in: TokenId::evm(Address::repeat_byte(tin)),
+            token_out: TokenId::evm(Address::repeat_byte(tout)),
+            amount_in: U256::from(1_000_000u64),
+            amount_out: U256::from(1_000_000u64),
+        }
+    }
+
+    #[test]
+    fn slipstream_leg_uses_per_pool_router() {
+        // Same pair, two factory generations => two different routers.
+        let r_legacy = constants::BASE_AERO_LEGACY_CL_ROUTER;
+        let r_aero = constants::AERO_CL_SWAP_ROUTER;
+        let pools = vec![
+            slip_pool(1, 100, Some(r_legacy)),
+            slip_pool(2, 50, Some(r_aero)),
+        ];
+        let ctx = ExecContext::from_pools(&pools, Chain::Base);
+        let pool_info: HashMap<Address, (DexType, u32)> = pools.iter()
+            .map(|p| (p.metadata().id, (DexType::VelodromeSlipstream, 500)))
+            .collect();
+        let cycle = vec![leg(1, 0xaa, 0xbb), leg(2, 0xbb, 0xaa)];
+        let data = ctx.encode_cycle_calldata(
+            &cycle, &pool_info, 4_000_000_000,
+            TokenId::evm(Address::repeat_byte(0xaa)), U256::ZERO);
+        let decoded = IArbitrageRouter::multicallCall::abi_decode(&data).unwrap();
+        // TAKE + 2 slipstream legs (credit-based sentinel 17, no V4 leg).
+        assert_eq!(decoded.calls.len(), 3);
+        assert_eq!(decoded.calls[1].target, swap_slipstream_sentinel());
+        assert_eq!(decoded.calls[2].target, swap_slipstream_sentinel());
+        // Each leg's calldata starts with ITS pool's router.
+        assert_eq!(&decoded.calls[1].data[12..32], r_legacy.as_slice());
+        assert_eq!(&decoded.calls[2].data[12..32], r_aero.as_slice());
+    }
+
+    #[test]
+    fn slipstream_leg_without_router_is_skipped() {
+        let pools = vec![slip_pool(1, 100, None)];
+        let ctx = ExecContext::from_pools(&pools, Chain::Base);
+        let pool_info: HashMap<Address, (DexType, u32)> = pools.iter()
+            .map(|p| (p.metadata().id, (DexType::VelodromeSlipstream, 500)))
+            .collect();
+        let cycle = vec![leg(1, 0xaa, 0xbb)];
+        let data = ctx.encode_cycle_calldata(
+            &cycle, &pool_info, 4_000_000_000,
+            TokenId::evm(Address::repeat_byte(0xaa)), U256::ZERO);
+        let decoded = IArbitrageRouter::multicallCall::abi_decode(&data).unwrap();
+        // Only the TAKE seed; the router-less leg fails closed.
+        assert_eq!(decoded.calls.len(), 1);
+        assert_eq!(decoded.calls[0].target, take_sentinel());
+    }
+}
+
+#[cfg(test)]
+mod liquidity_book_tests {
+    use super::*;
+    use alloy::primitives::address;
+
+    fn lb_exec() -> LbExec {
+        LbExec { router: constants::LFJ_LB_V22_ROUTER, bin_step: 25, version: 3 }
+    }
+
+    #[test]
+    fn lb_version_derivation_fails_closed_on_unknown_factory() {
+        assert_eq!(lb_router_version(constants::LFJ_LB_V22_FACTORY), Some(3));
+        assert_eq!(lb_router_version(constants::LFJ_LB_V21_FACTORY), Some(2));
+        // Merchant Moe's router is V2.2-codebase (V2.1 factory unset).
+        assert_eq!(lb_router_version(constants::MERCHANT_MOE_LB_FACTORY), Some(3));
+        assert_eq!(lb_router_version(Address::ZERO), None);
+        assert_eq!(lb_router_version(constants::LFJ_LB_V22_ROUTER), None);
+    }
+
+    #[test]
+    fn lb_leg_encoding_layout_both_directions() {
+        let pair = address!("00000000000000000000000000000000000000aa");
+        let tok_x = address!("0000000000000000000000000000000000000001");
+        let tok_y = address!("0000000000000000000000000000000000000002");
+        // X->Y dynamic, Y->X fixed: same layout, token order flips,
+        // amountIn 0 = dynamic sentinel value.
+        for (tin, tout, amt, want_amt) in [
+            (tok_x, tok_y, None, U256::ZERO),
+            (tok_y, tok_x, Some(U256::from(123u64)), U256::from(123u64)),
+        ] {
+            let call = enc_liquidity_book(Some(lb_exec()), pair, tin, tout, amt, 999).unwrap();
+            assert_eq!(call.target, swap_liquidity_book_sentinel());
+            assert_eq!(call.target, sentinel(19));
+            let (router, p, i, o, bin_step, version, amount_in, deadline) =
+                <(Address, Address, Address, Address, U256, U256, U256, U256)>::abi_decode_params(&call.data)
+                    .expect("LB leg data decodes as contract layout");
+            assert_eq!(router, constants::LFJ_LB_V22_ROUTER);
+            assert_eq!(p, pair);
+            assert_eq!((i, o), (tin, tout));
+            assert_eq!(bin_step, U256::from(25u64));
+            assert_eq!(version, U256::from(3u64));
+            assert_eq!(amount_in, want_amt);
+            assert_eq!(deadline, U256::from(999u64));
+        }
+        // No exec metadata (unknown factory) → leg not encoded.
+        assert!(enc_liquidity_book(None, pair, tok_x, tok_y, None, 999).is_none());
+    }
+}
+
+#[cfg(test)]
+mod fluid_infinity_tests {
+    use super::*;
+    use alloy::primitives::{address, b256};
+    use alloy::sol_types::SolValue;
+
+    const WETH: Address = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+    const USDC: Address = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+    const USDT: Address = address!("dac17f958d2ee523a2206206994597c13d831ec7");
+
+    fn fluid_exec_native0() -> FluidExec {
+        // Native/WETH graph token0, USDC token1; raw token0 is the sentinel.
+        FluidExec {
+            tokens: [WETH, USDC],
+            raw_tokens: [crate::pools::fluid::FLUID_NATIVE_TOKEN, USDC],
+            wrapped_native: WETH,
+        }
+    }
+
+    #[test]
+    fn fluid_encoding_both_directions_and_native_flags() {
+        let pool = address!("667701e51b4d1ca244f17c78f7ab8744b4c99f9b");
+        let ex = fluid_exec_native0();
+        // WETH(native) -> USDC, dynamic amount.
+        let call = enc_fluid(pool, &ex, WETH, USDC, None);
+        assert_eq!(call.target, sentinel(20));
+        let (p, tin, tout, w, s01, in_nat, out_nat, amt) =
+            <(Address, Address, Address, Address, bool, bool, bool, U256)>::abi_decode_params(&call.data).unwrap();
+        assert_eq!((p, tin, tout, w), (pool, WETH, USDC, WETH));
+        assert!(s01 && in_nat && !out_nat);
+        assert_eq!(amt, U256::ZERO);
+        // USDC -> WETH(native), fixed amount.
+        let call = enc_fluid(pool, &ex, USDC, WETH, Some(U256::from(123u64)));
+        let (_, _, _, _, s01, in_nat, out_nat, amt) =
+            <(Address, Address, Address, Address, bool, bool, bool, U256)>::abi_decode_params(&call.data).unwrap();
+        assert!(!s01 && !in_nat && out_nat);
+        assert_eq!(amt, U256::from(123u64));
+        // Genuine WETH ERC20 leg (raw == WETH) must NOT set native flags.
+        let erc20 = FluidExec { raw_tokens: [WETH, USDC], ..ex };
+        let call = enc_fluid(pool, &erc20, WETH, USDC, None);
+        let (_, _, _, _, _, in_nat, out_nat, _) =
+            <(Address, Address, Address, Address, bool, bool, bool, U256)>::abi_decode_params(&call.data).unwrap();
+        assert!(!in_nat && !out_nat);
+        let _ = USDT;
+    }
+
+    #[test]
+    fn infinity_encoding_both_directions_preserves_key() {
+        // Live BSC BNB/CAKE shape: currency0 native, dynamic-fee key.
+        let wbnb = address!("bb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c");
+        let cake = address!("0E09FaBB73Bd3Ade0a17ECC321fD13a19e81cE82");
+        let ex = InfinityExec {
+            vault: constants::PANCAKE_INFINITY_VAULT,
+            wrapped_native: wbnb,
+            tokens: [wbnb, cake],
+            currencies: [Address::ZERO, cake],
+            hooks: address!("32C59D556B16DB81DFc32525eFb3CB257f7e493d"),
+            pool_manager: constants::PANCAKE_INFINITY_CL_POOL_MANAGER,
+            pool_key_fee: crate::pools::uniswap_v4::DYNAMIC_FEE_FLAG,
+            parameters: b256!("00000000000000000000000000000000000000000000000000000000000a00c2"),
+        };
+        for (tin, zfo) in [(wbnb, true), (cake, false)] {
+            let call = enc_infinity(&ex, tin, Some(U256::from(7u64)));
+            assert_eq!(call.target, sentinel(21));
+            let (vault, wrapped, key, got_zfo, amt) =
+                <(Address, Address, InfinityPoolKey, bool, U256)>::abi_decode_params(&call.data).unwrap();
+            assert_eq!(vault, constants::PANCAKE_INFINITY_VAULT);
+            assert_eq!(wrapped, wbnb);
+            assert_eq!(key.currency0, Address::ZERO);
+            assert_eq!(key.currency1, cake);
+            assert_eq!(key.hooks, ex.hooks);
+            assert_eq!(key.poolManager, ex.pool_manager);
+            assert_eq!(key.fee, alloy::primitives::Uint::<24, 1>::from(crate::pools::uniswap_v4::DYNAMIC_FEE_FLAG));
+            assert_eq!(key.parameters, ex.parameters);
+            assert_eq!(got_zfo, zfo);
+            assert_eq!(amt, U256::from(7u64));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pools::linear::{LinearKind, LinearPool, LinearRateSource};
+
+    fn addr(b: u8) -> Address { Address::repeat_byte(b) }
+
+    /// Aave / Rocket legs encode sentinel 22/23 + the exact tuple the
+    /// proposed router decodes; None amount → dynamic 0.
+    #[test]
+    fn aave_and_rocket_legs_encode_sentinels_and_payloads() {
+        let (pool, atoken, underlying) = (addr(0xaa), addr(0xbb), addr(0xcc));
+        let c = enc_aave(pool, atoken, underlying, underlying, Some(U256::from(7u64)));
+        assert_eq!(c.target, sentinel(22));
+        let exp: Vec<u8> = (pool, atoken, underlying, underlying, U256::from(7u64)).abi_encode_params();
+        assert_eq!(c.data.as_ref(), exp.as_slice());
+        // Withdraw direction, dynamic.
+        let c2 = enc_aave(pool, atoken, underlying, atoken, None);
+        let exp2: Vec<u8> = (pool, atoken, underlying, atoken, U256::ZERO).abi_encode_params();
+        assert_eq!(c2.data.as_ref(), exp2.as_slice());
+
+        let (reth, weth, dp) = (addr(0xdd), addr(0xee), addr(0x11));
+        let r = enc_rocket_reth(reth, weth, dp, weth, Some(U256::from(9u64)));
+        assert_eq!(r.target, sentinel(23));
+        let expr: Vec<u8> = (reth, weth, dp, weth, U256::from(9u64)).abi_encode_params();
+        assert_eq!(r.data.as_ref(), expr.as_slice());
+        let r2 = enc_rocket_reth(reth, weth, dp, reth, None);
+        let expr2: Vec<u8> = (reth, weth, dp, reth, U256::ZERO).abi_encode_params();
+        assert_eq!(r2.data.as_ref(), expr2.as_slice());
+    }
+
+    /// build_sky_exec maps AaveAToken/RocketReth to executable variants and
+    /// keeps RateOnly (cbETH) detection-only.
+    #[test]
+    fn build_sky_exec_maps_aave_rocket_and_rateonly() {
+        let mk = |kind: LinearKind, t0: Address, t1: Address| {
+            AnyPool::Linear(LinearPool::new(
+                Chain::Ethereum, t0, kind, LinearRateSource::Fixed, t0, t1, 18, 18, [true, true],
+            ))
+        };
+        let pools = vec![
+            mk(LinearKind::AaveAToken { pool: addr(0xaa) }, addr(0xbb), addr(0xcc)),
+            mk(
+                LinearKind::RocketReth { deposit_pool: addr(0x11), settings: addr(0x22) },
+                addr(0xdd), addr(0xee),
+            ),
+            mk(LinearKind::RateOnly, addr(0x33), addr(0xee)),
+        ];
+        let m = build_sky_exec(&pools);
+        assert!(matches!(
+            m.get(&sky_pair_key(addr(0xbb), addr(0xcc))),
+            Some(SkyExec::Aave { pool, atoken, underlying, .. })
+                if *pool == addr(0xaa) && *atoken == addr(0xbb) && *underlying == addr(0xcc)
+        ));
+        assert!(matches!(
+            m.get(&sky_pair_key(addr(0xdd), addr(0xee))),
+            Some(SkyExec::RocketReth { reth, weth, deposit_pool, .. })
+                if *reth == addr(0xdd) && *weth == addr(0xee) && *deposit_pool == addr(0x11)
+        ));
+        assert!(matches!(
+            m.get(&sky_pair_key(addr(0x33), addr(0xee))),
+            Some(SkyExec::Psm)
+        ));
+    }
 }

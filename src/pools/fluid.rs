@@ -21,8 +21,14 @@
 //! native-token sentinel (`0xEeee…EEeE`) is mapped to the chain's wrapped
 //! native at discovery so native pools join the WETH graph component; the
 //! quote path only needs the pool address + direction, so the mapping does
-//! not affect quote correctness. Execution (`swapIn` on the pool, with
-//! native-value handling) is NOT wired — detection/validation only.
+//! not affect quote correctness. `raw_tokens` keeps the unmapped pair so
+//! execution can tell a native leg (sentinel `0xEeee…EEeE`, paid as
+//! `msg.value` / received as native and wrapped) from a genuine
+//! wrapped-native leg. Execution is wired: ArbitrageRouter sentinel 20
+//! approves the pool (its `liquidityCallback` pulls token-in from the
+//! router straight to the Liquidity layer) and calls
+//! `swapIn(swap0to1, amountIn, 0, router)` payable
+//! (selector `0x2668dfaa`, official `IFluidDexT1`).
 //!
 //! Addresses (official `Instadapp/fluid-contracts-public` deployments.md,
 //! verified on-chain 2026-12-15): DexReservesResolver
@@ -94,6 +100,11 @@ pub struct FluidPool {
     /// `tokens[0]` = pool token0, `tokens[1]` = pool token1 (native sentinel
     /// already mapped to the wrapped native by discovery).
     pub tokens: [Address; 2],
+    /// Unmapped pool pair: a native side stays `FLUID_NATIVE_TOKEN` here.
+    /// Defaults to `tokens` in `new`; discovery overwrites with the raw
+    /// resolver pair. Execution keys native handling off this, never off
+    /// `tokens` (a wrapped-native graph token may be a real ERC20 leg).
+    pub raw_tokens: [Address; 2],
     pub token0_decimals: u8,
     pub token1_decimals: u8,
     /// Combined imaginary reserves (collateral + debt) — the CP heuristic's
@@ -124,6 +135,7 @@ impl FluidPool {
         Self {
             chain, id,
             tokens: [token0, token1],
+            raw_tokens: [token0, token1],
             token0_decimals, token1_decimals,
             reserve0, reserve1, fee_ppm,
             stale: false, resolver,
