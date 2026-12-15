@@ -489,6 +489,89 @@ pub struct AnalyticTick {
     pub profit_token_decimals: u32,
 }
 
+
+/// Pool address → index (V2/V3, routed by emitting address) and V4 PoolId →
+/// index (routed by indexed topic1). Built once per topology; pool order is
+/// stable across refreshes, so callers must not rebuild this per log.
+fn build_pool_index(pools: &[AnyPool]) -> (HashMap<Address, usize>, HashMap<B256, usize>) {
+    let mut idx: HashMap<Address, usize> = HashMap::with_capacity(pools.len());
+    let mut v4_idx: HashMap<B256, usize> = HashMap::new();
+    for (i, p) in pools.iter().enumerate() {
+        idx.insert(p.metadata().id, i);
+        if let AnyPool::UniswapV4(v4) = p {
+            v4_idx.insert(v4.pool_id, i);
+        }
+    }
+    (idx, v4_idx)
+}
+
+/// Subscribe to Sync/Swap logs scoped to our pools, chunking the address /
+/// PoolId sets into multiple subscriptions and merging their streams.
+/// Providers cap addresses/topics per filter and kill address-less
+/// signature-only subscriptions on busy chains, so both the scoping and the
+/// chunking are required. `WS_ADDR_CHUNK` (default 500) tunes the chunk size.
+async fn subscribe_scoped_logs<W>(
+    ws_provider: &W,
+    addrs: &[Address],
+    pool_ids: &[B256],
+    pool_manager: Address,
+    chunk: usize,
+) -> Result<
+    std::pin::Pin<Box<dyn futures::Stream<Item = alloy::rpc::types::Log> + Send>>,
+    ArlandaError,
+>
+where
+    W: Provider + Clone + Send + core::marker::Sync + 'static,
+{
+    use futures::StreamExt;
+    // A half-dead WS connection can leave `subscribe_logs` pending forever
+    // (observed: connect stage hung ~10 min before reset). Bound each
+    // subscribe so the reconnect loop's backoff actually gets to run instead
+    // of the task parking inside one await with `ws_active` stale.
+    // `WS_SUBSCRIBE_TIMEOUT_SECS` (default 30) tunes the bound.
+    let timeout_secs: u64 = std::env::var("WS_SUBSCRIBE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(30);
+    let subscribe = |filter: Filter, label: &'static str| async move {
+        match tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            ws_provider.subscribe_logs(&filter),
+        )
+        .await
+        {
+            Ok(Ok(sub)) => Ok(sub),
+            Ok(Err(e)) => Err(ArlandaError::RpcError(format!("{label}: {e}"))),
+            Err(_) => Err(ArlandaError::RpcError(format!(
+                "{label}: timed out after {timeout_secs}s"
+            ))),
+        }
+    };
+    let mut streams = Vec::new();
+    for batch in addrs.chunks(chunk) {
+        let filter = Filter::new()
+            .address(batch.to_vec())
+            .event_signature(vec![Sync::SIGNATURE_HASH, Swap::SIGNATURE_HASH]);
+        let sub = subscribe(filter, "subscribe_logs").await?;
+        streams.push(sub.into_stream().boxed());
+    }
+    if !pool_ids.is_empty() && !pool_manager.is_zero() {
+        for batch in pool_ids.chunks(chunk) {
+            let filter = Filter::new()
+                .address(pool_manager)
+                .event_signature(v4_events::Swap::SIGNATURE_HASH)
+                .topic1(batch.to_vec());
+            let sub = subscribe(filter, "subscribe_logs(v4)").await?;
+            streams.push(sub.into_stream().boxed());
+        }
+    }
+    if streams.is_empty() {
+        return Ok(Box::pin(futures::stream::pending()));
+    }
+    Ok(futures::stream::select_all(streams).boxed())
+}
+
 /// Apply a single Sync/Swap log to the matching pool in `pools`. Returns the
 /// updated pool's `metadata().id` (the key used by the warm-cache eviction set),
 /// or `None` if no pool matched. Shared by the polling (`refresh_via_logs`) and
@@ -1064,14 +1147,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
 
         // pool address → index (V2/V3) and V4 PoolId → index (V4 swaps come from
         // the PoolManager, not the pool, so they're routed by the indexed PoolId).
-        let mut idx: HashMap<Address, usize> = HashMap::with_capacity(pools.len());
-        let mut v4_idx: HashMap<B256, usize> = HashMap::new();
-        for (i, p) in pools.iter().enumerate() {
-            idx.insert(p.metadata().id, i);
-            if let AnyPool::UniswapV4(v4) = p {
-                v4_idx.insert(v4.pool_id, i);
-            }
-        }
+        let (idx, v4_idx) = build_pool_index(pools);
 
         let sync_sig: B256 = Sync::SIGNATURE_HASH;
         let swap_sig: B256 = Swap::SIGNATURE_HASH;
@@ -1145,6 +1221,18 @@ impl<P: Provider + Clone + 'static> Engine<P> {
     /// While running, `find_best_route_async` skips its own log polling and reads
     /// the continuously-updated topology directly — the lowest-latency path.
     ///
+    /// The subscription filter is scoped to OUR pools only: V2 `Sync` / V3 `Swap`
+    /// by pool address (chunked into multiple subscriptions, merged), V4 `Swap`
+    /// by PoolManager address + indexed PoolId topic. An address-less
+    /// signature-only filter makes the provider stream every Sync/Swap on the
+    /// chain and then drop the connection (observed on BSC/Alchemy: stream
+    /// ended immediately), so the scoping is load-bearing, not an optimization.
+    ///
+    /// On disconnect the task clears `ws_active` (ticks fall back to polling
+    /// `refresh_via_logs`), then reconnects with exponential backoff; after
+    /// resubscribing it catches up via a diff `eth_getLogs` from `last_block`
+    /// before marking `ws_active` again, so no gap is silently skipped.
+    ///
     /// Discovers + does an initial full refresh first, then streams Sync/Swap
     /// events and applies each to the shared cache. The task aborts when the
     /// returned handle is dropped.
@@ -1178,53 +1266,212 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 state.topology = Some(topo);
                 state.last_block = Some(blk);
             }
-            self.incremental.lock().await.ws_active = true;
         }
 
-        // Subscribe to V2 `Sync`, V3 `Swap`, AND V4 `Swap` (PoolManager singleton).
+        // Build the pool index ONCE. The topology pool set/order is stable for
+        // the life of the subscription (polling fallback clones it in place),
+        // so per-log index rebuilds are pure waste.
+        let (idx, v4_idx) = {
+            let state = self.incremental.lock().await;
+            build_pool_index(state.topology.as_deref().unwrap_or_default())
+        };
+        // Only V2/V3 pools emit Sync/Swap logs we can apply; other venues in
+        // the topology would only add filter addresses that never match.
+        let addrs: Vec<Address> = {
+            let state = self.incremental.lock().await;
+            state
+                .topology
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter(|p| matches!(p, AnyPool::UniswapV2(_) | AnyPool::UniswapV3(_)))
+                .map(|p| p.metadata().id)
+                .filter(|a| !a.is_zero())
+                .collect()
+        };
+        let pool_ids: Vec<B256> = v4_idx.keys().copied().collect();
         let pool_manager = crate::constants::uniswap_v4_pool_manager(chain);
-        let filter = Filter::new().event_signature(vec![
-            Sync::SIGNATURE_HASH,
-            Swap::SIGNATURE_HASH,
-            v4_events::Swap::SIGNATURE_HASH,
-        ]);
+        let chunk: usize = std::env::var("WS_ADDR_CHUNK")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(500);
+        tracing::info!(
+            "WS subscription: {} pool addresses + {} v4 pool ids, chunk={} ({} subscriptions)",
+            addrs.len(),
+            pool_ids.len(),
+            chunk,
+            addrs.len().div_ceil(chunk) + pool_ids.len().div_ceil(chunk)
+        );
 
-        let sub = ws_provider
-            .subscribe_logs(&filter)
-            .await
-            .map_err(|e| ArlandaError::RpcError(format!("subscribe_logs: {}", e)))?;
+        // First subscribe is synchronous so a bad endpoint fails fast here,
+        // preserving the historical error surface for the caller.
+        let first_stream =
+            subscribe_scoped_logs(&ws_provider, &addrs, &pool_ids, pool_manager, chunk).await?;
 
         let engine = self.clone();
         let task = tokio::spawn(async move {
             use futures::StreamExt;
-            let mut stream = sub.into_stream();
-            tracing::info!("WS log subscription active (Sync/Swap/V4-Swap)");
-            while let Some(log) = stream.next().await {
-                let mut state = engine.incremental.lock().await;
-                if let Some(topo) = state.topology.as_mut() {
-                    // Rebuild idx + v4_idx lazily — pool set is stable, so cache
-                    // could be hoisted, but per-log cost is negligible vs latency.
-                    let mut idx: HashMap<Address, usize> = HashMap::with_capacity(topo.len());
-                    let mut v4_idx: HashMap<B256, usize> = HashMap::new();
-                    for (i, p) in topo.iter().enumerate() {
-                        idx.insert(p.metadata().id, i);
-                        if let AnyPool::UniswapV4(v4) = p {
-                            v4_idx.insert(v4.pool_id, i);
+            let mut stream = first_stream;
+            let mut backoff_secs: u64 = 1;
+            let mut received: u64 = 0;
+            let mut applied: u64 = 0;
+            let mut removed: u64 = 0;
+            let mut last_stats = Instant::now();
+            loop {
+                // Catch up on anything missed between the snapshot/reconnect
+                // point and now, THEN mark ws_active. Logs arriving during
+                // catch-up sit in the subscription buffer and are applied
+                // after; Sync/Swap carry absolute state, so duplicates are
+                // idempotent.
+                match engine.catch_up_via_logs(chain).await {
+                    Ok((from, to, n_changed)) => {
+                        tracing::info!(
+                            "WS catch-up: blocks ({}, {}], {} pools updated",
+                            from, to, n_changed
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!("WS catch-up failed ({e}); will retry after backoff");
+                        engine.incremental.lock().await.ws_active = false;
+                        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                        backoff_secs = (backoff_secs * 2).min(60);
+                        match subscribe_scoped_logs(
+                            &ws_provider, &addrs, &pool_ids, pool_manager, chunk,
+                        )
+                        .await
+                        {
+                            Ok(s) => stream = s,
+                            Err(e) => {
+                                tracing::warn!("WS resubscribe failed ({e})");
+                                continue;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                engine.incremental.lock().await.ws_active = true;
+                backoff_secs = 1;
+                tracing::info!(
+                    "WS log subscription active (scoped: {} addrs, {} v4 ids)",
+                    addrs.len(),
+                    pool_ids.len()
+                );
+
+                // Drain logs in batches under one lock acquisition.
+                while let Some(first) = stream.next().await {
+                    let mut batch = vec![first];
+                    while batch.len() < 512 {
+                        match futures::FutureExt::now_or_never(stream.next()) {
+                            Some(Some(log)) => batch.push(log),
+                            _ => break,
                         }
                     }
-                    if let Some(pool) = apply_log_to_pools(topo, &idx, &v4_idx, pool_manager, &log) {
-                        if let Some(bn) = log.block_number {
-                            state.last_block = Some(bn);
+                    received += batch.len() as u64;
+                    let mut batch_changed: Vec<Address> = Vec::new();
+                    let mut batch_max_block: Option<u64> = None;
+                    {
+                        let mut state = engine.incremental.lock().await;
+                        if let Some(topo) = state.topology.as_mut() {
+                            for log in &batch {
+                                if log.removed {
+                                    removed += 1;
+                                    continue;
+                                }
+                                if let Some(pool) =
+                                    apply_log_to_pools(topo, &idx, &v4_idx, pool_manager, log)
+                                {
+                                    applied += 1;
+                                    if let Some(bn) = log.block_number {
+                                        batch_max_block =
+                                            Some(batch_max_block.map_or(bn, |b| b.max(bn)));
+                                    }
+                                    batch_changed.push(pool);
+                                }
+                            }
                         }
-                        state.changed_pools.insert(pool); // feeds revm cache eviction
-                        tracing::debug!("WS: applied log for pool {:?}", pool);
+                        if let Some(bn) = batch_max_block {
+                            state.last_block =
+                                Some(state.last_block.map_or(bn, |b| b.max(bn)));
+                        }
+                        state.changed_pools.extend(batch_changed);
+                    }
+                    if last_stats.elapsed() >= Duration::from_secs(60) {
+                        tracing::info!(
+                            "WS stats: received={} applied={} removed={} last_block={:?}",
+                            received,
+                            applied,
+                            removed,
+                            engine.incremental.lock().await.last_block
+                        );
+                        last_stats = Instant::now();
+                    }
+                }
+
+                // Stream ended: stop claiming freshness so ticks fall back to
+                // polling refresh, then reconnect with backoff.
+                engine.incremental.lock().await.ws_active = false;
+                tracing::warn!(
+                    "WS log subscription stream ended (received={} applied={});                      polling fallback active, reconnecting in {}s",
+                    received, applied, backoff_secs
+                );
+                tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                backoff_secs = (backoff_secs * 2).min(60);
+                // Resubscribe, retrying with backoff until it succeeds.
+                // ws_active stays false throughout, so ticks keep polling.
+                loop {
+                    match subscribe_scoped_logs(
+                        &ws_provider, &addrs, &pool_ids, pool_manager, chunk,
+                    )
+                    .await
+                    {
+                        Ok(s) => {
+                            stream = s;
+                            tracing::info!("WS resubscribed; catching up");
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "WS resubscribe failed ({e}); retrying in {}s",
+                                backoff_secs
+                            );
+                            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                            backoff_secs = (backoff_secs * 2).min(60);
+                        }
                     }
                 }
             }
-            tracing::warn!("WS log subscription stream ended");
         });
 
         Ok(task)
+    }
+
+    /// Diff catch-up for the WS path: apply Sync/Swap logs in
+    /// `(last_block, latest]` to the cached topology via `refresh_via_logs`.
+    /// Returns `(from_block, to_block, n_changed)`. A no-op when there is no
+    /// topology/`last_block` yet (initial snapshot is already fresh).
+    async fn catch_up_via_logs(
+        &self,
+        chain: Chain,
+    ) -> Result<(u64, u64, usize), ArlandaError> {
+        let (mut topo, last_block) = {
+            let state = self.incremental.lock().await;
+            (state.topology.clone(), state.last_block)
+        };
+        let (Some(topo_ref), Some(from)) = (topo.as_mut(), last_block) else {
+            return Ok((last_block.unwrap_or(0), last_block.unwrap_or(0), 0));
+        };
+        let (to, changed) = self.refresh_via_logs(topo_ref, from, chain).await?;
+        let n_changed = changed.len();
+        let mut state = self.incremental.lock().await;
+        // Only store if no tick advanced the cache past our snapshot meanwhile
+        // (polling fallback runs while ws_active=false); never regress it.
+        if state.last_block.map_or(true, |b| b <= to) {
+            state.topology = topo;
+            state.last_block = Some(to);
+        }
+        state.changed_pools.extend(changed);
+        Ok((from, to, n_changed))
     }
 
     /// Refresh the pool set, run the loop solver, validate cycles on-chain, build
