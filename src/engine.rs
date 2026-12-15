@@ -1493,11 +1493,22 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 }
             }
             let calldatas: Vec<Vec<u8>> = if self.revm_dragon {
-                variants.iter()
+                let cds: Vec<Vec<u8>> = variants.iter()
                     .map(|v| crate::executor::encode_dragon_cycle_calldata(
                         v, &pools, chain, profit_token, 4_000_000_000)
                         .unwrap_or_default())
-                    .collect()
+                    .collect();
+                // Empty calldata = encode failed (unsupported leg kind etc.);
+                // it reverts instantly in revm and would silently inflate
+                // the not-executed count, so surface it.
+                let empty = cds.iter().filter(|c| c.is_empty()).count();
+                if empty > 0 {
+                    tracing::warn!(
+                        "dragon encode failed for {empty}/{} sized calls (empty calldata)",
+                        cds.len()
+                    );
+                }
+                cds
             } else {
                 variants.iter()
                     .map(|v| ctx.encode_cycle_calldata(v, &pool_info, 4_000_000_000, profit_token, U256::ZERO))
@@ -1513,12 +1524,23 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 match profit_token.as_evm() {
                     Ok(pt) => validator.lock().await
                         .validate_dragon(block, evict, &calldatas, pt, &amounts)
-                        .await.unwrap_or_default(),
+                        .await
+                        .unwrap_or_else(|e| {
+                            // Never swallow this silently: an Err here reads
+                            // as "0/N executed, gross/net 0", which looks
+                            // exactly like a real measured zero.
+                            tracing::warn!("revm dragon validation failed: {e}");
+                            Vec::new()
+                        }),
                     Err(_) => Vec::new(),
                 }
             } else {
                 validator.lock().await.validate(block, evict, &calldatas)
-                    .await.unwrap_or_default()
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::warn!("revm validation failed: {e}");
+                        Vec::new()
+                    })
             };
 
             // NET-of-gas gate (absolute wei) + per-cycle best-size selection.

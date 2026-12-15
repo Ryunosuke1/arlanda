@@ -1501,6 +1501,23 @@ pub fn dragon_init_code_from_artifact(artifact_path: &str, chain: Chain) -> Resu
         .map_err(|e| format!("read artifact {artifact_path}: {e}"))?;
     let v: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| format!("parse artifact json: {e}"))?;
+    // Guard against a stale artifact: the REVM Dragon validation path calls
+    // executeCyclePrefunded, which older Dragon builds (pre-Kind-expansion)
+    // do not have. Injecting one silently reverts every sized call
+    // (0/768 executed, gross/net 0 — indistinguishable from a real zero),
+    // so refuse it here and let the caller fall back loudly instead.
+    let has_prefunded = v["abi"].as_array().is_some_and(|abi| {
+        abi.iter().any(|e| {
+            e["type"].as_str() == Some("function")
+                && e["name"].as_str() == Some("executeCyclePrefunded")
+        })
+    });
+    if !has_prefunded {
+        return Err(format!(
+            "stale Dragon artifact {artifact_path}: ABI has no executeCyclePrefunded \
+             (rebuild contracts/out/DragonArbExecutor.sol/DragonArbExecutor.json)"
+        ));
+    }
     let hex = v["bytecode"]["object"].as_str().ok_or("artifact missing bytecode.object")?;
     let creation = alloy::hex::decode(hex.trim_start_matches("0x"))
         .map_err(|e| format!("decode bytecode hex: {e}"))?;
