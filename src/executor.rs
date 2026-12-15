@@ -108,8 +108,8 @@ pub struct V4Key {
 /// are resolved by token pair, not pool id).
 #[derive(Clone, Copy)]
 pub enum SkyExec {
-    Erc4626 { vault: Address, asset: Address },
-    Wrap { wrapper: Address, underlying: Address },
+    Erc4626 { vault: Address, asset: Address, atomic: [bool; 2] },
+    Wrap { wrapper: Address, underlying: Address, atomic: [bool; 2] },
     LitePsm { psm: Address, dai: Address, gem: Address },
     DaiUsds { converter: Address, dai: Address, usds: Address },
     Psm,
@@ -177,9 +177,25 @@ pub fn build_sky_exec(pools: &[AnyPool]) -> HashMap<(Address, Address), SkyExec>
                 } else { SkyExec::Psm }
             } else {
                 match s.rate_kind {
-                    RateKind::ConvertToAssets => SkyExec::Erc4626 { vault: s.tokens[0], asset: s.tokens[1] },
-                    RateKind::OneArg(_) | RateKind::NoArg(_) => SkyExec::Wrap { wrapper: s.tokens[0], underlying: s.tokens[1] },
+                    RateKind::ConvertToAssets => SkyExec::Erc4626 { vault: s.tokens[0], asset: s.tokens[1], atomic: [true, true] },
+                    RateKind::OneArg(_) | RateKind::NoArg(_) => SkyExec::Wrap { wrapper: s.tokens[0], underlying: s.tokens[1], atomic: [true, true] },
                 }
+            };
+            m.insert(pair, ex);
+        }
+        // Linear mint/redeem legs: kind selects the router sentinel;
+        // RateOnly (rETH/cbETH) and AaveAToken have no sentinel yet and stay
+        // detection-only. Atomic flags gate direction encoding (e.g. sUSDe
+        // redeem cooldown).
+        if let AnyPool::Linear(l) = p {
+            use crate::pools::linear::LinearKind;
+            let pair = sky_pair_key(l.tokens[0], l.tokens[1]);
+            let ex = match l.kind {
+                LinearKind::Erc4626 => SkyExec::Erc4626 { vault: l.tokens[0], asset: l.tokens[1], atomic: l.atomic },
+                LinearKind::Wrap => SkyExec::Wrap { wrapper: l.tokens[0], underlying: l.tokens[1], atomic: l.atomic },
+                LinearKind::LitePsm => SkyExec::LitePsm { psm: l.id, dai: l.tokens[0], gem: l.tokens[1] },
+                LinearKind::DaiUsds => SkyExec::DaiUsds { converter: l.id, dai: l.tokens[1], usds: l.tokens[0] },
+                LinearKind::RateOnly | LinearKind::AaveAToken { .. } => SkyExec::Psm,
             };
             m.insert(pair, ex);
         }
@@ -405,7 +421,7 @@ impl ExecContext {
                 }
                 DexType::UniswapV3 => {
                     let fee = alloy::primitives::Uint::<24, 1>::from(fee_bps);
-                    if exec.router == Some(constants::PANCAKESWAP_V3_ROUTER) {
+                    if exec.router.is_some_and(constants::is_deadline_v3_router) {
                         let amt = if has_v4 { leg.amount_in } else { U256::ZERO };
                         let data: Vec<u8> = (v3_swap_router, token_in, token_out, fee, amt, U256::from(block_deadline)).abi_encode_params();
                         calls.push(IArbitrageRouter::Call3 { target: swap_v3_deadline_sentinel(), data: data.into() });
@@ -433,14 +449,14 @@ impl ExecContext {
                         None => tracing::debug!("encode_cycle: Curve pool {:?} missing exec", leg.pool_id),
                     }
                 }
-                DexType::Sky => {
+                DexType::Sky | DexType::Linear => {
                     let amt = if has_v4 { Some(leg.amount_in) } else { None };
                     match self.sky_exec(token_in, token_out) {
-                        Some(SkyExec::Erc4626 { vault, asset }) => calls.push(enc_erc4626(vault, asset, token_in, amt)),
-                        Some(SkyExec::Wrap { wrapper, underlying }) => calls.push(enc_wrap(wrapper, underlying, token_in, amt)),
+                        Some(SkyExec::Erc4626 { vault, asset, atomic }) if atomic[usize::from(token_in != vault)] => calls.push(enc_erc4626(vault, asset, token_in, amt)),
+                        Some(SkyExec::Wrap { wrapper, underlying, atomic }) if atomic[usize::from(token_in != wrapper)] => calls.push(enc_wrap(wrapper, underlying, token_in, amt)),
                         Some(SkyExec::LitePsm { psm, dai, gem }) => calls.push(enc_litepsm(psm, dai, gem, token_in, amt)),
                         Some(SkyExec::DaiUsds { converter, dai, usds }) => calls.push(enc_daiusds(converter, dai, usds, token_in, amt)),
-                        Some(SkyExec::Psm) | None => tracing::debug!("encode_cycle: Sky leg not executable"),
+                        _ => tracing::debug!("encode_cycle: Sky/Linear leg not executable (non-atomic or no sentinel)"),
                     }
                 }
                 // Velodrome/Aerodrome V2 (Solidly) — separate stable/volatile pool
@@ -541,9 +557,9 @@ impl ExecContext {
                     DexType::Curve => if let Some((tok0, idx, crypto)) = exec.curve {
                         calls.push(enc_curve(leg.pool_id, tok0, idx, crypto, token_in, Some(leg.amount_in)));
                     },
-                    DexType::Sky => match self.sky_exec(token_in, token_out) {
-                        Some(SkyExec::Erc4626 { vault, asset }) => calls.push(enc_erc4626(vault, asset, token_in, Some(leg.amount_in))),
-                        Some(SkyExec::Wrap { wrapper, underlying }) => calls.push(enc_wrap(wrapper, underlying, token_in, Some(leg.amount_in))),
+                    DexType::Sky | DexType::Linear => match self.sky_exec(token_in, token_out) {
+                        Some(SkyExec::Erc4626 { vault, asset, atomic }) if atomic[usize::from(token_in != vault)] => calls.push(enc_erc4626(vault, asset, token_in, Some(leg.amount_in))),
+                        Some(SkyExec::Wrap { wrapper, underlying, atomic }) if atomic[usize::from(token_in != wrapper)] => calls.push(enc_wrap(wrapper, underlying, token_in, Some(leg.amount_in))),
                         Some(SkyExec::LitePsm { psm, dai, gem }) => calls.push(enc_litepsm(psm, dai, gem, token_in, Some(leg.amount_in))),
                         Some(SkyExec::DaiUsds { converter, dai, usds }) => calls.push(enc_daiusds(converter, dai, usds, token_in, Some(leg.amount_in))),
                         _ => tracing::debug!("encode_merged: Sky leg not executable"),

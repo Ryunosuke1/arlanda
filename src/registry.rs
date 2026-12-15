@@ -29,11 +29,15 @@ use crate::discovery::onchain_solidly::SolidlySwapFactoryDiscovery;
 use crate::discovery::syncswap::SyncSwapDiscovery;
 use crate::discovery::izumi::IzumiDiscovery;
 use crate::discovery::maverick::MaverickDiscovery;
+use crate::discovery::liquidity_book::LiquidityBookDiscovery;
 use crate::discovery::sky::SkyDiscovery;
 use crate::discovery::balancer::BalancerDiscovery;
 use crate::discovery::messari_v3::MessariV3Discovery;
 use crate::discovery::geckoterminal_v3::GeckoTerminalV3Discovery;
 use crate::discovery::curve_factory::{CurveStableNgFactoryDiscovery, CurveTricryptoNgFactoryDiscovery, CurveTwocryptoNgFactoryDiscovery};
+use crate::discovery::fluid::FluidDiscovery;
+use crate::discovery::pancake_infinity::PancakeInfinityDiscovery;
+use crate::discovery::onchain_slipstream::SlipstreamOnchainDiscovery;
 
 /// The swap-math family a DEX belongs to. This is the only thing that needs a
 /// Rust implementation; every fork of a family is expressed purely as a
@@ -54,6 +58,8 @@ pub enum DexFamily {
     SolidlyV2,
     /// Velodrome/Aerodrome Slipstream concentrated liquidity (V3-style schema).
     Slipstream,
+    /// Aero Slipstream CLFactory `allPools` enumeration (no quoter/event scan).
+    SlipstreamEnum,
     /// Curve StableSwap pools.
     Curve,
     /// Curve Tricrypto-NG (CryptoSwap) pools — on-chain factory enumeration.
@@ -75,8 +81,12 @@ pub enum DexFamily {
     Maverick,
     /// Sky Protocol + Spark fixed-rate legs (PSM 1:1, ERC-4626 savings vaults).
     /// Synthetic — discovered from the chain config's token addresses, no
-    /// subgraph or factory.
+    /// subgraph or factory. Superseded by `Linear` (same discovery, emitting
+    /// generalized linear legs); kept for config compatibility.
     Sky,
+    /// Linear mint/redeem legs (ERC-4626 / PSM / LST-LRT wrap / Aave aToken).
+    /// Synthetic + on-chain enumeration (Aave reserves), no subgraph.
+    Linear,
     /// Uniswap-V3-fork discovered by GeckoTerminal pool enumeration with
     /// on-chain `factory()` verification. `subgraph_id` carries the
     /// "network/dex" GeckoTerminal slugs, `factory` the expected factory.
@@ -86,6 +96,16 @@ pub enum DexFamily {
     /// Balancer V2 weighted pools, discovered via the Vault's `PoolRegistered`
     /// event scan; `factory` carries the Vault address, `from_block` its deploy.
     Balancer,
+    /// Liquidity Book bin AMM (Trader Joe V2.1/V2.2, Merchant Moe).
+    /// Factory index enumeration (`getLBPairAtIndex`) + reserves value
+    /// filter; exact quote via the pair's `getSwapOut`, LBQuoter in `quoter`.
+    LiquidityBook,
+    /// Fluid DEX T1 (smart collateral/debt); `factory` carries the
+    /// DexReservesResolver (pool list + reserves + estimateSwapIn quotes).
+    Fluid,
+    /// PancakeSwap Infinity CLAMM; `factory` carries the CLPoolManager
+    /// singleton (Initialize scan from `from_block`), `quoter` the CLQuoter.
+    PancakeInfinity,
 }
 
 /// One DEX deployment on a chain. `const`-constructible so it can live in a
@@ -216,6 +236,17 @@ impl DexEntry {
         }
     }
 
+    /// On-chain Slipstream CLFactory discovery via `CLPoolCreated` scan
+    /// (Velodrome/Aerodrome superchain deployments without a usable
+    /// subgraph). Pools quote through the fork's int24-tickSpacing Quoter
+    /// with dynamic-fee refresh; bounded scans use `CL_FROM_BLOCK`.
+    pub const fn onchain_slipstream(name: &'static str, factory: Address, quoter: Address, from_block: u64) -> Self {
+        Self {
+            name, family: DexFamily::Slipstream, subgraph_id: "", quoter: Some(quoter),
+            router: None, env_override: None, factory: Some(factory), from_block, quote_by_tick_spacing: true, block_page: 10_000,
+        }
+    }
+
     /// KLAYswap factory enumeration (custom AMM; on-chain `estimatePos` quotes).
     pub const fn klayswap(name: &'static str, factory: Address) -> Self {
         Self {
@@ -262,6 +293,16 @@ impl DexEntry {
         }
     }
 
+    /// Liquidity Book (Trader Joe / Merchant Moe) on-chain discovery.
+    /// `factory` is the LBFactory (index enumeration), `quoter` the
+    /// version's LBQuoter; attach the LBRouter via `with_router`.
+    pub const fn liquidity_book(name: &'static str, factory: Address, quoter: Address) -> Self {
+        Self {
+            name, family: DexFamily::LiquidityBook, subgraph_id: "", quoter: Some(quoter),
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000,
+        }
+    }
+
     /// Sky + Spark synthetic legs (PSM 1:1 + ERC-4626 savings vaults). Built from
     /// the chain config's token addresses; needs neither subgraph nor factory.
     pub const fn sky(name: &'static str) -> Self {
@@ -271,12 +312,25 @@ impl DexEntry {
         }
     }
 
+    /// Linear mint/redeem legs (ERC-4626 / PSM / LST-LRT / Aave aToken).
+    /// Static venues from constants + Aave reserves enumerated on-chain;
+    /// needs neither subgraph nor factory.
+    pub const fn linear(name: &'static str) -> Self {
+        Self {
+            name, family: DexFamily::Linear, subgraph_id: "", quoter: None,
+            router: None, env_override: None, factory: None, from_block: 0, quote_by_tick_spacing: false, block_page: 10_000,
+        }
+    }
+
     /// Balancer V2 — `vault` is the singleton Vault address (the swap/quote
-    /// target). Pools are listed via the Balancer GraphQL API, not a scan.
-    pub const fn balancer(name: &'static str, vault: Address) -> Self {
+    /// target and `PoolRegistered` emitter); `from_block` is the block of
+    /// its first `PoolRegistered`, where the on-chain scan starts. The
+    /// Balancer GraphQL API remains a runtime fallback (see
+    /// `discovery::balancer`), not the primary listing source.
+    pub const fn balancer(name: &'static str, vault: Address, from_block: u64) -> Self {
         Self {
             name, family: DexFamily::Balancer, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(vault), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000,
+            router: None, env_override: None, factory: Some(vault), from_block, quote_by_tick_spacing: false, block_page: 10_000,
         }
     }
 
@@ -301,6 +355,35 @@ impl DexEntry {
     pub const fn curve_twocrypto_onchain(name: &'static str, factory: Address) -> Self {
         Self {
             name, family: DexFamily::CurveTwocrypto, subgraph_id: "", quoter: None,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000,
+        }
+    }
+
+    /// Fluid DEX T1 — `resolver` is the DexReservesResolver (enumeration,
+    /// reserves, and exact estimateSwapIn quotes in one contract).
+    pub const fn fluid(name: &'static str, resolver: Address) -> Self {
+        Self {
+            name, family: DexFamily::Fluid, subgraph_id: "", quoter: None,
+            router: None, env_override: None, factory: Some(resolver), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000,
+        }
+    }
+
+    /// PancakeSwap Infinity CLAMM — Initialize scan of the CLPoolManager
+    /// singleton from `from_block` (its deploy block), quoting via CLQuoter.
+    pub const fn pancake_infinity(name: &'static str, pool_manager: Address, quoter: Address, from_block: u64) -> Self {
+        Self {
+            name, family: DexFamily::PancakeInfinity, subgraph_id: "", quoter: Some(quoter),
+            router: None, env_override: None, factory: Some(pool_manager), from_block, quote_by_tick_spacing: false, block_page: 10_000,
+        }
+    }
+
+    /// On-chain Slipstream CLFactory enumeration (`allPools`), for Aero /
+    /// Velodrome-Superchain deployments without a usable subgraph. The
+    /// subgraph Slipstream entries (Base/Optimism) keep using
+    /// `with_env(.., DexFamily::Slipstream, ..)`.
+    pub const fn aero_slipstream(name: &'static str, factory: Address) -> Self {
+        Self {
+            name, family: DexFamily::SlipstreamEnum, subgraph_id: "", quoter: None,
             router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000,
         }
     }
@@ -354,8 +437,8 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
     for dex in dexes {
         // Synthetic families need neither a subgraph nor a factory — they build
         // their pools from the chain config's token addresses.
-        if dex.family == DexFamily::Sky {
-            tracing::info!("registry: {} (Sky) synthetic discovery enabled", dex.name);
+        if dex.family == DexFamily::Sky || dex.family == DexFamily::Linear {
+            tracing::info!("registry: {} (linear mint/redeem) synthetic discovery enabled", dex.name);
             out.push(AnyDiscovery::Sky(SkyDiscovery::new(chain)));
             continue;
         }
@@ -412,6 +495,7 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                         Some(q) => {
                             let mut d = UniswapV3FactoryDiscovery::new(factory, q, dex.from_block);
                             if dex.quote_by_tick_spacing { d = d.with_quote_by_tick_spacing(); }
+                            if let Some(r) = dex.router { d = d.with_router(r); }
                             d.block_page = dex.block_page;
                             Some(AnyDiscovery::UniswapV3Factory(d))
                         }
@@ -425,7 +509,27 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                 DexFamily::UniswapV4 => {
                     // `factory` carries the V4 PoolManager singleton; scan its
                     // `Initialize` events from the first-Initialize block.
-                    Some(AnyDiscovery::UniswapV4Onchain(UniswapV4OnchainDiscovery::new(factory, dex.from_block)))
+                    let mut d = UniswapV4OnchainDiscovery::new(factory, dex.from_block);
+                    d.block_page = dex.block_page;
+                    Some(AnyDiscovery::UniswapV4Onchain(d))
+                }
+                DexFamily::Slipstream => {
+                    // On-chain CLFactory enumeration (no usable subgraph):
+                    // same PoolCreated-scan machinery as V3 forks, with the
+                    // CL event shape + int24-tickSpacing quoter semantics.
+                    match dex.quoter {
+                        Some(q) => {
+                            let mut d = UniswapV3FactoryDiscovery::new(factory, q, dex.from_block)
+                                .with_cl_event();
+                            if let Some(r) = dex.router { d = d.with_router(r); }
+                            d.block_page = dex.block_page;
+                            Some(AnyDiscovery::UniswapV3Factory(d))
+                        }
+                        None => {
+                            tracing::warn!("registry: {} (onchain Slipstream) skipped — no quoter set", dex.name);
+                            None
+                        }
+                    }
                 }
                 DexFamily::KlaySwap => {
                     Some(AnyDiscovery::KlaySwap(KlaySwapDiscovery::new(factory)))
@@ -460,7 +564,31 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                     }
                 }
                 DexFamily::Balancer => {
-                    Some(AnyDiscovery::Balancer(BalancerDiscovery::new(factory)))
+                    // `factory` carries the Vault; scan its PoolRegistered
+                    // logs from the first-registration block.
+                    let mut d = BalancerDiscovery::new(factory, dex.from_block);
+                    d.block_page = dex.block_page;
+                    Some(AnyDiscovery::Balancer(d))
+                }
+                DexFamily::LiquidityBook => {
+                    // Opt-out (LB=0): index enumeration + value filter is
+                    // the heaviest discovery on spam-heavy factories, but
+                    // pricing is exact (active-bin spot + bin traversal), so
+                    // unlike Maverick this defaults ON.
+                    let off = std::env::var("LB").map(|v| v == "0" || v == "false").unwrap_or(false);
+                    match (off, dex.quoter, dex.router) {
+                        (true, _, _) => {
+                            tracing::info!("registry: {} (LiquidityBook) gated off via LB=0", dex.name);
+                            None
+                        }
+                        (false, Some(q), Some(r)) => Some(AnyDiscovery::LiquidityBook(
+                            LiquidityBookDiscovery::new(factory, q, r),
+                        )),
+                        _ => {
+                            tracing::warn!("registry: {} (LiquidityBook) skipped — quoter/router not set", dex.name);
+                            None
+                        }
+                    }
                 }
                 DexFamily::Curve => {
                     Some(AnyDiscovery::CurveFactory(CurveStableNgFactoryDiscovery::new(factory)))
@@ -470,6 +598,31 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                 }
                 DexFamily::CurveTwocrypto => {
                     Some(AnyDiscovery::CurveTwocryptoFactory(CurveTwocryptoNgFactoryDiscovery::new(factory)))
+                }
+                DexFamily::Fluid => {
+                    // `factory` carries the DexReservesResolver; the wrapped
+                    // native maps Fluid's 0xEeee… sentinel into the graph.
+                    Some(AnyDiscovery::Fluid(FluidDiscovery::new(
+                        factory, crate::constants::get_config(chain).weth)))
+                }
+                DexFamily::PancakeInfinity => {
+                    // `factory` carries the CLPoolManager singleton.
+                    match dex.quoter {
+                        Some(q) => {
+                            let mut d = PancakeInfinityDiscovery::new(
+                                factory, q, crate::constants::get_config(chain).weth, dex.from_block);
+                            d.block_page = dex.block_page;
+                            Some(AnyDiscovery::PancakeInfinity(d))
+                        }
+                        None => {
+                            tracing::warn!("registry: {} (PancakeInfinity) skipped — no CLQuoter set", dex.name);
+                            None
+                        }
+                    }
+                }
+                DexFamily::SlipstreamEnum => {
+                    // On-chain CLFactory enumeration (Aero cross-chain).
+                    Some(AnyDiscovery::SlipstreamOnchain(SlipstreamOnchainDiscovery::new(factory)))
                 }
                 other => {
                     tracing::warn!("registry: {} skipped — on-chain enumeration not supported for {:?}", dex.name, other);
@@ -533,12 +686,28 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                 tracing::warn!("registry: {} (Balancer) needs a Vault address, not a subgraph — skipped", dex.name);
                 continue;
             }
+            DexFamily::LiquidityBook => {
+                tracing::warn!("registry: {} (LiquidityBook) needs a factory, not a subgraph — skipped", dex.name);
+                continue;
+            }
+            DexFamily::SlipstreamEnum => {
+                tracing::warn!("registry: {} (SlipstreamEnum) needs a factory, not a subgraph — skipped", dex.name);
+                continue;
+            }
             DexFamily::Izumi => unreachable!("Izumi handled before the factory/subgraph split"),
             DexFamily::Maverick => {
                 tracing::warn!("registry: {} (Maverick) needs a factory, not a subgraph — skipped", dex.name);
                 continue;
             }
-            DexFamily::Sky => unreachable!("Sky handled before the factory/subgraph split"),
+            DexFamily::Fluid => {
+                tracing::warn!("registry: {} (Fluid) needs a DexReservesResolver address, not a subgraph — skipped", dex.name);
+                continue;
+            }
+            DexFamily::PancakeInfinity => {
+                tracing::warn!("registry: {} (PancakeInfinity) needs a CLPoolManager address, not a subgraph — skipped", dex.name);
+                continue;
+            }
+            DexFamily::Sky | DexFamily::Linear => unreachable!("Sky/Linear handled before the factory/subgraph split"),
             DexFamily::UniswapV3GeckoTerminal => unreachable!("GeckoTerminal handled before the factory/subgraph split"),
         };
         tracing::info!("registry: {} ({:?}) discovery enabled", dex.name, dex.family);
@@ -577,6 +746,33 @@ mod tests {
         assert!(SAMPLE[1].quoter.is_none());
     }
 
+    // Liquidity Book entries on Avalanche/Arbitrum/BSC/Mantle must build
+    // LiquidityBook discoveries (factory+quoter+router all wired).
+    #[test]
+    fn liquidity_book_entries_build_discoveries() {
+        for (config, chain, expected) in [
+            (&crate::constants::AVALANCHE_CONFIG, Chain::Avalanche, 2),
+            (&crate::constants::ARBITRUM_CONFIG, Chain::Arbitrum, 2),
+            (&crate::constants::BSC_CONFIG, Chain::Bsc, 1),
+            (&crate::constants::MANTLE_CONFIG, Chain::Mantle, 1),
+        ] {
+            let lb_entries: Vec<_> = config.dexes.iter()
+                .filter(|d| d.family == DexFamily::LiquidityBook)
+                .collect();
+            assert_eq!(lb_entries.len(), expected, "{:?}", chain);
+            for d in &lb_entries {
+                assert!(d.factory.is_some_and(|f| !f.is_zero()));
+                assert!(d.quoter.is_some_and(|q| !q.is_zero()));
+                assert!(d.router.is_some_and(|r| !r.is_zero()));
+            }
+            let disc = build_discoveries(config.dexes, "k", chain);
+            let lb_disc = disc.iter()
+                .filter(|d| matches!(d, AnyDiscovery::LiquidityBook(_)))
+                .count();
+            assert_eq!(lb_disc, expected, "{:?}", chain);
+        }
+    }
+
     #[test]
     fn empty_registry_yields_no_discoveries() {
         assert!(build_discoveries(&[], "k", Chain::Ethereum).is_empty());
@@ -598,19 +794,21 @@ mod tests {
     #[test]
     fn ethereum_config_yields_full_venue_set() {
         let disc = build_discoveries(crate::constants::ETHEREUM_CONFIG.dexes, "k", Chain::Ethereum);
-        assert_eq!(disc.len(), 12);
+        assert_eq!(disc.len(), 14);
         assert!(matches!(disc[0], AnyDiscovery::UniswapV2(_)));
         assert!(matches!(disc[1], AnyDiscovery::UniswapV3(_)));
         assert!(matches!(disc[2], AnyDiscovery::UniswapV4Onchain(_)));
         assert!(matches!(disc[3], AnyDiscovery::UniswapV2Factory(_)));
         assert!(matches!(disc[4], AnyDiscovery::MessariV3(_)));
-        assert!(matches!(disc[5], AnyDiscovery::Sky(_)));
-        assert!(matches!(disc[6], AnyDiscovery::Balancer(_)));
+        assert!(matches!(disc[5], AnyDiscovery::Balancer(_)));
+        assert!(matches!(disc[6], AnyDiscovery::Sky(_))); // linear mint/redeem
         assert!(matches!(disc[7], AnyDiscovery::CurveFactory(_)));
         assert!(matches!(disc[8], AnyDiscovery::CurveTricryptoFactory(_)));
         assert!(matches!(disc[9], AnyDiscovery::UniswapV3Factory(_)));   // pancake v3
         assert!(matches!(disc[10], AnyDiscovery::UniswapV2Factory(_)));  // shibaswap
         assert!(matches!(disc[11], AnyDiscovery::UniswapV2Factory(_)));  // fraxswap
+        assert!(matches!(disc[12], AnyDiscovery::Fluid(_)));            // fluid dex
+        assert!(matches!(disc[13], AnyDiscovery::SlipstreamOnchain(_))); // aero slipstream
     }
 
     // Base's V3 family spans three discovery variants: its Uniswap V3 is
@@ -630,6 +828,33 @@ mod tests {
         let disc = build_discoveries(crate::constants::MONAD_CONFIG.dexes, "k", Chain::Monad);
         assert_eq!(disc.len(), 3);
         assert!(disc.iter().all(|d| matches!(d, AnyDiscovery::GeckoTerminalV3(_))));
+    }
+
+    // Ink: Velodrome V2 (Solidly factory) + Slipstream CL (on-chain
+    // CLPoolCreated scan, emitted as UniswapV3Factory) + Uniswap V4
+    // (on-chain Initialize scan) + InkySwap V2 (factory enumeration).
+    #[test]
+    fn ink_config_yields_velodrome_v4_and_inkyswap() {
+        let disc = build_discoveries(crate::constants::INK_CONFIG.dexes, "k", Chain::Ink);
+        assert_eq!(disc.len(), 4);
+        assert!(matches!(disc[0], AnyDiscovery::SolidlySwapFactory(_)));
+        assert!(matches!(disc[1], AnyDiscovery::UniswapV3Factory(_)));
+        assert!(matches!(disc[2], AnyDiscovery::UniswapV4Onchain(_)));
+        assert!(matches!(disc[3], AnyDiscovery::UniswapV2Factory(_)));
+    }
+
+    // X Layer: Uniswap V3 + V4 on-chain scans (100-block getLogs cap) +
+    // PotatoSwap V2 factory enumeration.
+    #[test]
+    fn xlayer_config_yields_uniswap_and_potatoswap() {
+        let disc = build_discoveries(crate::constants::XLAYER_CONFIG.dexes, "k", Chain::XLayer);
+        assert_eq!(disc.len(), 3);
+        assert!(matches!(disc[0], AnyDiscovery::UniswapV3Factory(_)));
+        assert!(matches!(disc[1], AnyDiscovery::UniswapV4Onchain(_)));
+        assert!(matches!(disc[2], AnyDiscovery::UniswapV2Factory(_)));
+        assert!(crate::constants::XLAYER_CONFIG.dexes.iter()
+            .filter(|d| d.factory.is_some() && d.from_block > 0)
+            .all(|d| d.block_page == 100));
     }
 
     #[test]

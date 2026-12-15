@@ -48,6 +48,13 @@ pub struct GraphEdge {
     pub raw_rate: f64,
     pub effective_rate: f64,
     pub fee_ppm: u32,
+    /// Whether this directed leg settles atomically in one tx. Non-atomic
+    /// legs (cooldown redeem, off-chain mint) still surface for detection
+    /// but cannot close a flash-funded cycle.
+    pub atomic: bool,
+    /// Max input for capped linear legs, in input-token base units.
+    /// `None` = uncapped (AMM curve or unbounded mint).
+    pub cap_in: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -63,6 +70,8 @@ pub struct CandidateCycle {
     pub total_weight: f64,
     pub estimated_multiplier: f64,
     pub hop_count: usize,
+    /// True iff every leg settles atomically (flash-executable as one cycle).
+    pub all_atomic: bool,
 }
 
 /// Effective (after-fee) rate for a directed edge, or `None` if the rate/fee is
@@ -123,6 +132,8 @@ struct ProtoEdge {
     raw_rate: f64,
     effective_rate: f64,
     fee_ppm: u32,
+    atomic: bool,
+    cap_in: Option<f64>,
 }
 
 pub fn build_graph(
@@ -193,6 +204,19 @@ pub fn build_graph(
             // re-applied — fee_ppm 0 in that case.
             let (rate_0_to_1, rate_1_to_0, fee_for_weight) = match spot_overrides.get(&meta.id) {
                 Some(&(r01, r10)) => (r01, r10, 0u32),
+                // Linear legs carry measured per-direction rates (net of
+                // fees); reserves only encode the 0→1 rate, so deriving the
+                // reverse as its reciprocal would erase fee asymmetry
+                // (PSM tin/tout, vault deposit/redeem fees).
+                None if matches!(pool, AnyPool::Linear(_)) => {
+                    let (t0a, t1a) = (meta.tokens[0], meta.tokens[1]);
+                    let r01 = pool.linear_leg(t0a, t1a).map(|(r, _)| r * 10.0f64.powi(dec0 - dec1));
+                    let r10 = pool.linear_leg(t1a, t0a).map(|(r, _)| r * 10.0f64.powi(dec1 - dec0));
+                    match (r01, r10) {
+                        (Some(r01), Some(r10)) => (r01, r10, 0u32),
+                        _ => return (tokens, Vec::new()),
+                    }
+                }
                 None => (
                     (r1f / r0f) * 10.0f64.powi(dec0 - dec1),
                     (r0f / r1f) * 10.0f64.powi(dec1 - dec0),
@@ -200,8 +224,23 @@ pub fn build_graph(
                 ),
             };
 
+            // Capped linear legs: a zero cap suppresses that direction
+            // (paused deposit / empty PSM pocket / frozen reserve) while the
+            // reverse edge stays alive; finite caps ride along for sizing.
+            let caps = pool.edge_caps();
+            let atomics = pool.edge_atomic();
+            let cap_f = |c: alloy::primitives::U256| -> Option<f64> {
+                if c == alloy::primitives::U256::MAX { None } else { Some(u256_to_f64(c)) }
+            };
+            let (cap01, cap10) = match caps {
+                Some((c0, c1)) => (cap_f(c0), cap_f(c1)),
+                None => (None, None),
+            };
+            let dead01 = caps.is_some_and(|(c0, _)| c0.is_zero());
+            let dead10 = caps.is_some_and(|(_, c1)| c1.is_zero());
+
             let mut protos = Vec::with_capacity(2);
-            if let Some(eff) = effective_rate(rate_0_to_1, fee_for_weight) {
+            if !dead01 && let Some(eff) = effective_rate(rate_0_to_1, fee_for_weight) {
                 protos.push(ProtoEdge {
                     from: tok0,
                     to: tok1,
@@ -209,9 +248,11 @@ pub fn build_graph(
                     raw_rate: rate_0_to_1,
                     effective_rate: eff,
                     fee_ppm: meta.fee_ppm,
+                    atomic: atomics.0,
+                    cap_in: cap01,
                 });
             }
-            if let Some(eff) = effective_rate(rate_1_to_0, fee_for_weight) {
+            if !dead10 && let Some(eff) = effective_rate(rate_1_to_0, fee_for_weight) {
                 protos.push(ProtoEdge {
                     from: tok1,
                     to: tok0,
@@ -219,6 +260,8 @@ pub fn build_graph(
                     raw_rate: rate_1_to_0,
                     effective_rate: eff,
                     fee_ppm: meta.fee_ppm,
+                    atomic: atomics.1,
+                    cap_in: cap10,
                 });
             }
             (tokens, protos)
@@ -255,6 +298,8 @@ pub fn build_graph(
             raw_rate: p.raw_rate,
             effective_rate: p.effective_rate,
             fee_ppm: p.fee_ppm,
+            atomic: p.atomic,
+            cap_in: p.cap_in,
         })
         .collect();
 
@@ -321,10 +366,12 @@ pub fn discover_candidates_from(
     // two 2-hop loops through the same hot pool). The engine's on-chain Quoter
     // validates each cycle independently anyway.
     let mut deduped = dedup_cycles(out);
+    let pre_truncation = deduped.len();
     tracing::info!(
-        "topology: {} candidate cycles before max_candidates truncation (cap {})",
-        deduped.len(),
-        config.max_candidates
+        "topology: {} candidate cycles before max_candidates truncation (cap {}, dropping {})",
+        pre_truncation,
+        config.max_candidates,
+        pre_truncation.saturating_sub(config.max_candidates)
     );
     deduped.sort_by(|a, b| {
         a.total_weight.partial_cmp(&b.total_weight).unwrap_or(std::cmp::Ordering::Equal)
@@ -374,12 +421,15 @@ fn dfs_cycles(
             token_path.push(start);
 
             if next_weight < 0.0 {
+                let all_atomic = e.atomic
+                    && path_edges.iter().all(|&pei| graph.edges[pei].atomic);
                 out.push(CandidateCycle {
                     token_path,
                     pool_path,
                     total_weight: next_weight,
                     estimated_multiplier: (-next_weight).exp(),
                     hop_count: path_edges.len() + 1,
+                    all_atomic,
                 });
             }
             continue;
@@ -514,4 +564,43 @@ mod tests {
         assert!(!cycles.is_empty(), "expected at least one negative cycle");
         assert!(cycles.iter().all(|c| c.total_weight < 0.0));
     }
+    /// Linear leg: spot rate comes from rate-encoding reserves (not 1:1),
+    /// a zero cap suppresses only that direction, atomic flags ride along.
+    #[test]
+    fn test_linear_edge_rate_cap_atomic() {
+        use crate::pools::linear::{LinearKind, LinearPool, LinearRateSource};
+        let mut lp = LinearPool::new(
+            Chain::Ethereum,
+            Address::repeat_byte(9),
+            LinearKind::Erc4626,
+            LinearRateSource::Erc4626Preview,
+            Address::repeat_byte(1),
+            Address::repeat_byte(2),
+            18, 18,
+            [false, true], // redeem non-atomic, deposit atomic
+        );
+        // 1 share = 1.25 asset; deposit capped, redeem uncapped.
+        lp.rate01_e18 = U256::from(125u128) * U256::from(10u128.pow(16));
+        lp.rate10_e18 = U256::from(80u128) * U256::from(10u128.pow(16));
+        lp.cap_in = [U256::MAX, U256::from(5u128) * U256::from(10u128.pow(18))];
+        lp.stale = false;
+        let cfg = TopologyConfig::unfiltered();
+        let graph = build_graph(&[AnyPool::Linear(lp.clone())], &cfg, &std::collections::HashMap::new());
+        assert_eq!(graph.edges.len(), 2);
+        let e01 = graph.edges.iter().find(|e| e.from == TokenId::evm(Address::repeat_byte(1))).unwrap();
+        assert!((e01.raw_rate - 1.25).abs() < 1e-9, "rate01={}", e01.raw_rate);
+        assert!(!e01.atomic);
+        assert_eq!(e01.cap_in, None);
+        let e10 = graph.edges.iter().find(|e| e.from == TokenId::evm(Address::repeat_byte(2))).unwrap();
+        assert!((e10.raw_rate - 0.8).abs() < 1e-9, "rate10={}", e10.raw_rate);
+        assert!(e10.atomic);
+        assert_eq!(e10.cap_in, Some(5e18));
+
+        // Zero deposit cap (paused): only the redeem (share→asset) edge survives.
+        lp.cap_in[1] = U256::ZERO;
+        let graph = build_graph(&[AnyPool::Linear(lp)], &cfg, &std::collections::HashMap::new());
+        assert_eq!(graph.edges.len(), 1);
+        assert_eq!(graph.edges[0].from, TokenId::evm(Address::repeat_byte(1)));
+    }
+
 }

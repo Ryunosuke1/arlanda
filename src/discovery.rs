@@ -22,6 +22,7 @@ pub mod onchain_solidly;
 pub mod syncswap;
 pub mod izumi;
 pub mod maverick;
+pub mod liquidity_book;
 pub mod klayswap;
 pub mod balancer;
 pub mod messari_v3;
@@ -31,6 +32,9 @@ pub mod aave_liquidation;
 pub mod morpho_liquidation;
 pub mod comet_liquidation;
 pub mod venus_liquidation;
+pub mod fluid;
+pub mod pancake_infinity;
+pub mod onchain_slipstream;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveryConfig {
@@ -82,6 +86,11 @@ pub enum AnyDiscovery {
     Izumi(izumi::IzumiDiscovery),
     /// Maverick V2 (bin AMM, ZKsync) — on-chain factory enumeration; emits Maverick legs.
     Maverick(maverick::MaverickDiscovery),
+    /// Balancer V2 weighted-pool discovery via the Vault `PoolRegistered`
+    /// event scan (GraphQL API as fallback).
+    /// Liquidity Book (Trader Joe / Merchant Moe bin AMM) — LBPairCreated
+    /// event scan + reserves value filter; emits LiquidityBook legs.
+    LiquidityBook(liquidity_book::LiquidityBookDiscovery),
     /// Balancer V2 weighted-pool discovery via the Balancer GraphQL API.
     Balancer(balancer::BalancerDiscovery),
     /// Uniswap-V3-fork discovery via a Messari-schema subgraph (e.g. SushiSwap V3).
@@ -104,6 +113,13 @@ pub enum AnyDiscovery {
     CometLiquidation(comet_liquidation::CometLiquidationDiscovery),
     /// Venus (Compound-V2 fork) liquidations — BNB Core + zkSync isolated pools.
     VenusLiquidation(venus_liquidation::VenusLiquidationDiscovery),
+    /// Fluid DEX T1 — DexReservesResolver.getAllPoolsReserves enumeration.
+    Fluid(fluid::FluidDiscovery),
+    /// PancakeSwap Infinity CL — CLPoolManager Initialize event scan.
+    PancakeInfinity(pancake_infinity::PancakeInfinityDiscovery),
+    /// Slipstream CLFactory allPools enumeration (Aero cross-chain /
+    /// Velodrome Superchain; chains without a usable subgraph).
+    SlipstreamOnchain(onchain_slipstream::SlipstreamOnchainDiscovery),
 }
 
 impl AnyDiscovery {
@@ -131,6 +147,7 @@ impl AnyDiscovery {
             Self::SyncSwap(d) => d.discover(provider, chain).await,
             Self::Izumi(d) => d.discover(provider, chain).await,
             Self::Maverick(d) => d.discover(provider, chain).await,
+            Self::LiquidityBook(d) => d.discover(provider, chain).await,
             Self::Balancer(d) => d.discover(provider, chain).await,
             Self::MessariV3(d) => d.discover(provider, chain).await,
             Self::GeckoTerminalV3(d) => d.discover(provider, chain).await,
@@ -141,6 +158,9 @@ impl AnyDiscovery {
             Self::MorphoLiquidation(d) => d.discover(provider, chain).await,
             Self::CometLiquidation(d) => d.discover(provider, chain).await,
             Self::VenusLiquidation(d) => d.discover(provider, chain).await,
+            Self::Fluid(d) => d.discover(provider, chain).await,
+            Self::PancakeInfinity(d) => d.discover(provider, chain).await,
+            Self::SlipstreamOnchain(d) => d.discover(provider, chain).await,
         }?;
 
         if let Some(allowed) = &config.allowed_tokens {
