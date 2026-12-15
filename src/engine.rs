@@ -588,6 +588,10 @@ pub struct Engine<P: Provider + Clone + 'static> {
     /// validator keeps its state cache warm across ticks (Mutex for `&self`).
     /// Takes precedence over `validation_router`.
     revm_validator: Option<tokio::sync::Mutex<crate::revm_sim::RevmValidator>>,
+    /// REVM_DRAGON: injected executor is DragonArbExecutor (PM-less chains);
+    /// validation calldatas are executeCyclePrefunded + dealt input, and
+    /// the return is input+profit (gross = return - input).
+    revm_dragon: bool,
 }
 
 impl<P: Provider + Clone + 'static> Engine<P> {
@@ -599,6 +603,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             incremental: tokio::sync::Mutex::new(IncrementalState::default()),
             validation_router: None,
             revm_validator: None,
+            revm_dragon: false,
         }
     }
 
@@ -612,6 +617,14 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         self.revm_validator = Some(tokio::sync::Mutex::new(
             crate::revm_sim::RevmValidator::new(rpc_url, router_init_code),
         ));
+    }
+
+    /// Dragon variant of revm validation for chains without a V4
+    /// PoolManager (BSC/Avalanche/Mantle/...): injects DragonArbExecutor
+    /// and validates via executeCyclePrefunded with dealt inputs.
+    pub fn set_revm_validation_dragon(&mut self, rpc_url: String, dragon_init_code: Vec<u8>) {
+        self.set_revm_validation(rpc_url, dragon_init_code);
+        self.revm_dragon = true;
     }
 
     /// Whether an in-process revm validator is configured (set by `REVM_SIM=1` on
@@ -1479,15 +1492,34 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                     variant_cycle.push(ci);
                 }
             }
-            let calldatas: Vec<Vec<u8>> = variants.iter()
-                .map(|v| ctx.encode_cycle_calldata(v, &pool_info, 4_000_000_000, profit_token, U256::ZERO))
-                .collect();
+            let calldatas: Vec<Vec<u8>> = if self.revm_dragon {
+                variants.iter()
+                    .map(|v| crate::executor::encode_dragon_cycle_calldata(
+                        v, &pools, chain, profit_token, 4_000_000_000)
+                        .unwrap_or_default())
+                    .collect()
+            } else {
+                variants.iter()
+                    .map(|v| ctx.encode_cycle_calldata(v, &pool_info, 4_000_000_000, profit_token, U256::ZERO))
+                    .collect()
+            };
             // `changed` (from the log poll/WS) is the exact set to evict; `None` ⇒
             // full re-warm. If the V4-spot pass above already evicted this tick,
             // pass an empty set so we don't drop freshly-warmed pools again.
             let evict: Option<&[Address]> = if evict_done { Some(&[]) } else { changed };
-            let results = validator.lock().await.validate(block, evict, &calldatas)
-                .await.unwrap_or_default();
+            let results = if self.revm_dragon {
+                let amounts: Vec<[u8; 32]> = variants.iter()
+                    .map(|v| v[0].amount_in.to_be_bytes::<32>()).collect();
+                match profit_token.as_evm() {
+                    Ok(pt) => validator.lock().await
+                        .validate_dragon(block, evict, &calldatas, pt, &amounts)
+                        .await.unwrap_or_default(),
+                    Err(_) => Vec::new(),
+                }
+            } else {
+                validator.lock().await.validate(block, evict, &calldatas)
+                    .await.unwrap_or_default()
+            };
 
             // NET-of-gas gate (absolute wei) + per-cycle best-size selection.
             // The native-wei gas cost is converted into profit-token wei via
@@ -1510,7 +1542,11 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             for (vi, res) in results.iter().enumerate() {
                 if let Some((bytes, gas)) = res {
                     executed += 1;
-                    let gross = U256::from_be_slice(&bytes[..]);
+                    let ret = U256::from_be_slice(&bytes[..]);
+                    // Dragon prefunded returns input+profit; Router returns profit.
+                    let gross = if self.revm_dragon {
+                        ret.saturating_sub(variants[vi][0].amount_in)
+                    } else { ret };
                     if gross > U256::ZERO { gross_positive += 1; }
                     let gas_adj = (*gas as u128).saturating_mul(100 + gas_buf_pct) / 100;
                     let gas_cost_native = U256::from(gas_adj).saturating_mul(U256::from(gas_price));

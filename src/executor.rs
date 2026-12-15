@@ -373,13 +373,13 @@ fn enc_wrap(wrapper: Address, underlying: Address, token_in: Address, amount_in:
 /// amountIn); amountIn == 0 → dynamic (full balance; withdraw uses
 /// type(uint256).max on-chain). Fixed withdraw is capped to the aToken
 /// balance on-chain (scaled-rounding dust).
-fn enc_aave(pool: Address, atoken: Address, underlying: Address, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
+pub fn enc_aave(pool: Address, atoken: Address, underlying: Address, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
     let data: Vec<u8> = (pool, atoken, underlying, token_in, amount_in.unwrap_or(U256::ZERO)).abi_encode_params();
     IArbitrageRouter::Call3 { target: swap_aave_sentinel(), data: data.into() }
 }
 /// Rocket Pool rETH mint/burn leg. data = (rETH, WETH, depositPool, tokenIn,
 /// amountIn); amountIn == 0 → dynamic (full balance of tokenIn).
-fn enc_rocket_reth(reth: Address, weth: Address, deposit_pool: Address, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
+pub fn enc_rocket_reth(reth: Address, weth: Address, deposit_pool: Address, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
     let data: Vec<u8> = (reth, weth, deposit_pool, token_in, amount_in.unwrap_or(U256::ZERO)).abi_encode_params();
     IArbitrageRouter::Call3 { target: swap_rocket_reth_sentinel(), data: data.into() }
 }
@@ -1469,4 +1469,154 @@ mod tests {
             Some(SkyExec::Psm)
         ));
     }
+}
+
+// ---------------------------------------------------------------------------
+// DragonArbExecutor encoding (PM-less chains: BSC/Avalanche/Mantle/Kaia...)
+// ---------------------------------------------------------------------------
+
+sol! {
+    interface IDragonArbExecutor {
+        struct DragonLeg {
+            uint8 kind;
+            address router;
+            address tokenIn;
+            address tokenOut;
+            uint24 fee;
+            bytes data;
+        }
+        function executeCyclePrefunded(
+            DragonLeg[] calldata legs,
+            address profitToken,
+            uint256 minOut,
+            uint256 deadline
+        ) external returns (uint256 out);
+    }
+}
+
+/// Dragon CREATE bytecode from artifact JSON; constructor arg is the
+/// wrapped native (wkaia/WBNB/WAVAX...).
+pub fn dragon_init_code_from_artifact(artifact_path: &str, chain: Chain) -> Result<Vec<u8>, String> {
+    let raw = std::fs::read_to_string(artifact_path)
+        .map_err(|e| format!("read artifact {artifact_path}: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("parse artifact json: {e}"))?;
+    let hex = v["bytecode"]["object"].as_str().ok_or("artifact missing bytecode.object")?;
+    let creation = alloy::hex::decode(hex.trim_start_matches("0x"))
+        .map_err(|e| format!("decode bytecode hex: {e}"))?;
+    Ok(router_init_code(&creation, constants::get_config(chain).weth))
+}
+
+/// Encode a cycle as DragonArbExecutor `executeCyclePrefunded` calldata.
+/// Returns None if any leg kind has no Dragon branch (fail closed).
+/// Kinds: 0 V2, 1 V3, 2 KlaySwap, 3 Solidly, 4 LiquidityBook, 5 Fluid,
+/// 6 InfinityCLAMM, 7 Aave, 8 RocketRETH. Kinds 5-8 carry the same
+/// sentinel payload bytes as the ArbitrageRouter legs (dynamic amount).
+pub fn encode_dragon_cycle_calldata(
+    cycle: &[TradeInstruction],
+    pools: &[AnyPool],
+    chain: Chain,
+    profit_token: TokenId,
+    deadline: u64,
+) -> Option<Vec<u8>> {
+    let by_id: HashMap<Address, &AnyPool> = pools.iter().map(|p| (p.metadata().id, p)).collect();
+    let pool_exec = build_pool_exec(pools);
+    let sky_exec = build_sky_exec(pools);
+    let zero24 = alloy::primitives::Uint::<24, 1>::ZERO;
+    let mut legs = Vec::with_capacity(cycle.len());
+    for leg in cycle {
+        let pool = by_id.get(&leg.pool_id)?;
+        let meta = pool.metadata();
+        let token_in = leg.token_in.as_evm().ok()?;
+        let token_out = leg.token_out.as_evm().ok()?;
+        let dl = match meta.dex_type {
+            DexType::UniswapV2 => IDragonArbExecutor::DragonLeg {
+                kind: 0,
+                router: pool_exec.get(&leg.pool_id).and_then(|e| e.router)
+                    .unwrap_or_else(|| constants::uniswap_v2_router(chain)),
+                tokenIn: token_in, tokenOut: token_out, fee: zero24, data: Bytes::new(),
+            },
+            DexType::UniswapV3 => IDragonArbExecutor::DragonLeg {
+                kind: 1,
+                router: pool_exec.get(&leg.pool_id).and_then(|e| e.router)
+                    .unwrap_or_else(|| constants::uniswap_v3_router(chain)),
+                tokenIn: token_in, tokenOut: token_out,
+                fee: alloy::primitives::Uint::<24, 1>::from(meta.fee_ppm), data: Bytes::new(),
+            },
+            DexType::KlaySwap => {
+                let AnyPool::KlaySwap(ks) = pool else { return None };
+                IDragonArbExecutor::DragonLeg {
+                    kind: 2, router: leg.pool_id,
+                    tokenIn: ks.onchain_token(token_in)?,
+                    tokenOut: ks.onchain_token(token_out)?,
+                    fee: zero24, data: Bytes::new(),
+                }
+            }
+            DexType::VelodromeV2Volatile | DexType::VelodromeV2Stable => {
+                let stable = matches!(meta.dex_type, DexType::VelodromeV2Stable);
+                IDragonArbExecutor::DragonLeg {
+                    kind: 3, router: constants::solidly_router(chain)?,
+                    tokenIn: token_in, tokenOut: token_out,
+                    fee: alloy::primitives::Uint::<24, 1>::from(if stable { 1u32 } else { 0u32 }),
+                    data: Bytes::new(),
+                }
+            }
+            DexType::LiquidityBook => {
+                let AnyPool::LiquidityBook(lb) = pool else { return None };
+                let version = lb_router_version(lb.factory)?;
+                IDragonArbExecutor::DragonLeg {
+                    kind: 4, router: lb.router, tokenIn: token_in, tokenOut: token_out,
+                    fee: alloy::primitives::Uint::<24, 1>::from(
+                        (lb.bin_step as u32) | ((version as u32) << 16)),
+                    data: Bytes::new(),
+                }
+            }
+            DexType::Fluid => {
+                let exec = pool_exec.get(&leg.pool_id).and_then(|e| e.fluid)?;
+                let call = enc_fluid(leg.pool_id, &exec, token_in, token_out, None);
+                IDragonArbExecutor::DragonLeg {
+                    kind: 5, router: leg.pool_id, tokenIn: token_in, tokenOut: token_out,
+                    fee: zero24, data: call.data,
+                }
+            }
+            DexType::PancakeInfinity => {
+                let exec = pool_exec.get(&leg.pool_id).and_then(|e| e.infinity)?;
+                let call = enc_infinity(&exec, token_in, None);
+                IDragonArbExecutor::DragonLeg {
+                    kind: 6, router: exec.vault, tokenIn: token_in, tokenOut: token_out,
+                    fee: zero24, data: call.data,
+                }
+            }
+            DexType::Linear => {
+                let key = sky_pair_key(token_in, token_out);
+                match sky_exec.get(&key) {
+                    Some(SkyExec::Aave { pool, atoken, underlying, atomic })
+                        if atomic[usize::from(token_in != *atoken)] =>
+                    {
+                        let call = enc_aave(*pool, *atoken, *underlying, token_in, None);
+                        IDragonArbExecutor::DragonLeg {
+                            kind: 7, router: *pool, tokenIn: token_in, tokenOut: token_out,
+                            fee: zero24, data: call.data,
+                        }
+                    }
+                    Some(SkyExec::RocketReth { reth, weth, deposit_pool, atomic })
+                        if atomic[usize::from(token_in != *reth)] =>
+                    {
+                        let call = enc_rocket_reth(*reth, *weth, *deposit_pool, token_in, None);
+                        IDragonArbExecutor::DragonLeg {
+                            kind: 8, router: *deposit_pool, tokenIn: token_in, tokenOut: token_out,
+                            fee: zero24, data: call.data,
+                        }
+                    }
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        legs.push(dl);
+    }
+    let profit = profit_token.as_evm().ok()?;
+    Some(IDragonArbExecutor::executeCyclePrefundedCall {
+        legs, profitToken: profit, minOut: U256::ZERO, deadline: U256::from(deadline),
+    }.abi_encode())
 }

@@ -125,6 +125,28 @@ impl RevmValidator {
         })).collect())
     }
 
+    /// DragonArbExecutor validation: like `validate`, but before each call
+    /// the fork cache is dealt exactly `amounts[i]` of `token` to the
+    /// deployed executor (its prefunded entry consumes full balances, so
+    /// the dealt amount IS the cycle input; return = input + profit).
+    pub async fn validate_dragon(
+        &mut self,
+        block: u64,
+        evict: Option<&[Address]>,
+        calldatas: &[Vec<u8>],
+        token: Address,
+        amounts: &[[u8; 32]],
+    ) -> Result<Vec<Option<([u8; 32], u64)>>, String> {
+        let outs = self.run_dealt(block, evict, None, calldatas, Some((token, amounts))).await?;
+        Ok(outs.into_iter().map(|o| o.and_then(|(b, gas)| {
+            if b.len() >= 32 {
+                let mut x = [0u8; 32];
+                x.copy_from_slice(&b[b.len() - 32..]);
+                Some((x, gas))
+            } else { None }
+        })).collect())
+    }
+
     /// Simulate a (pending) tx against the forked state at `block`, then read each
     /// `(pool, calldata)` in `reads` in the POST-tx state — but only for pools the
     /// tx actually touched (present in the cache after the commit). Returns outputs
@@ -240,6 +262,17 @@ impl RevmValidator {
         evict: Option<&[Address]>,
         target: Option<Address>,
         calldatas: &[Vec<u8>],
+    ) -> Result<Vec<Option<(Vec<u8>, u64)>>, String> {
+        self.run_dealt(block, evict, target, calldatas, None).await
+    }
+
+    async fn run_dealt(
+        &mut self,
+        block: u64,
+        evict: Option<&[Address]>,
+        target: Option<Address>,
+        calldatas: &[Vec<u8>],
+        deal: Option<(Address, &[[u8; 32]])>,
     ) -> Result<Vec<Option<(Vec<u8>, u64)>>, String> {
         let warm_before = self.warm.as_ref().map(|c| c.accounts.len()).unwrap_or(0);
         match evict {
@@ -358,8 +391,54 @@ impl RevmValidator {
         // (target=Some quoter) reverts-to-return by design, which isn't a fault.
         let diag = std::env::var("REVM_DIAG").is_ok() && target.is_none();
         let mut diag_left = 5i32;
+        // Dragon deal: discover the ERC20 balance mapping slot by trial
+        // (probe write + balanceOf), then re-deal the exact input amount
+        // before every call (calls are non-committed, so pool state is
+        // untouched; the dealt slot lives in the cache DB).
+        let deal_slot: Option<revm::primitives::U256> = match deal {
+            Some((token, _)) => {
+                let probe = revm::primitives::U256::from(0xdeadbeefu64);
+                let mut found = None;
+                for slot in 0u64..256 {
+                    let mut preimage = [0u8; 64];
+                    preimage[12..32].copy_from_slice(tgt.as_slice());
+                    preimage[32..].copy_from_slice(&revm::primitives::U256::from(slot).to_be_bytes::<32>());
+                    let key = alloy::primitives::keccak256(preimage);
+                    let slot_key = revm::primitives::U256::from_be_bytes(key.0);
+                    let _ = evm.ctx.journaled_state.database
+                        .insert_account_storage(token, slot_key, probe);
+                    // balanceOf(tgt)
+                    let mut cd = vec![0x70, 0xa0, 0x82, 0x31];
+                    cd.extend_from_slice(&[0u8; 12]);
+                    cd.extend_from_slice(tgt.as_slice());
+                    let tx = TxEnv::builder().caller(REVM_CALLER)
+                        .kind(TxKind::Call(token)).data(cd.into())
+                        .gas_limit(1_000_000).gas_price(0).build()
+                        .map_err(|e| format!("deal probe tx: {e:?}"))?;
+                    if let Ok(r) = evm.transact(tx) {
+                        if let ExecutionResult::Success { output: Output::Call(b), .. } = r.result {
+                            if b.len() >= 32
+                                && revm::primitives::U256::from_be_slice(&b[b.len()-32..]) == probe {
+                                found = Some(slot_key);
+                                break;
+                            }
+                        }
+                    }
+                }
+                match found {
+                    Some(k) => Some(k),
+                    None => return Err(format!("deal: balance slot not found for {token:?}")),
+                }
+            }
+            None => None,
+        };
         let mut out = Vec::with_capacity(calldatas.len());
-        for data in calldatas {
+        for (call_idx, data) in calldatas.iter().enumerate() {
+            if let (Some((token, amounts)), Some(slot_key)) = (deal, deal_slot) {
+                let amt = amounts.get(call_idx).copied().unwrap_or([0u8; 32]);
+                let _ = evm.ctx.journaled_state.database.insert_account_storage(
+                    token, slot_key, revm::primitives::U256::from_be_bytes(amt));
+            }
             let tx = TxEnv::builder()
                 .caller(REVM_CALLER)
                 .kind(TxKind::Call(tgt))

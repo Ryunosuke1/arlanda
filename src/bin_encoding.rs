@@ -100,11 +100,13 @@ sol! {
     #[sol(rpc)]
     interface IDragonArbExecutor {
         struct Leg {
-            uint8 kind;       // 0 = V2, 1 = V3
+            uint8 kind; // 0 V2,1 V3,2 KlaySwap,3 Solidly,4 LiquidityBook,
+                        // 5 Fluid,6 InfinityCLAMM,7 Aave,8 RocketRETH
             address router;
             address tokenIn;
             address tokenOut;
-            uint24 fee;       // V3 only
+            uint24 fee;       // V3 tier / Solidly stable / LB binStep|version<<16
+            bytes data;       // sentinel payload for kinds 5-8, else empty
         }
         function executeCycle(
             Leg[] calldata legs,
