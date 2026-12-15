@@ -96,6 +96,22 @@ sol! {
         function getReservesList() external view returns (address[] memory);
         function getReserveData(address asset) external view returns (ReserveData memory);
     }
+    /// Rocket Pool rETH token (rate + burn collateral).
+    #[sol(rpc)]
+    interface IRocketTokenReth {
+        function getExchangeRate() external view returns (uint256);
+        function getTotalCollateral() external view returns (uint256);
+    }
+    /// Rocket Pool deposit pool + DAO deposit settings.
+    #[sol(rpc)]
+    interface IRocketDepositPool {
+        function getMaximumDepositAmount() external view returns (uint256);
+    }
+    #[sol(rpc)]
+    interface IRocketSettingsDeposit {
+        function getDepositFee() external view returns (uint256);
+        function getDepositEnabled() external view returns (bool);
+    }
 }
 
 pub const ONE_E18: u128 = 1_000_000_000_000_000_000;
@@ -112,17 +128,31 @@ pub enum LinearKind {
     /// tokens = [wrapper, underlying], id = wrapper. Executable via the
     /// router's wrap sentinel.
     Wrap,
-    /// LST/LRT rate known from a view but mint/redeem is NOT router-executable
-    /// (rETH deposit-pool, cbETH Coinbase mint): detection only.
-    /// tokens = [lst, underlying], id = lst.
+    /// LST/LRT rate known from a view but mint/redeem is NOT on-chain
+    /// executable at all (cbETH: mint/burn are Coinbase-minter-only, no
+    /// deposit/redemption function, contract holds no ETH): detection only,
+    /// atomic = [false, false]. tokens = [lst, underlying], id = lst.
     RateOnly,
+    /// Rocket Pool rETH: tokens = [rETH, WETH], id = rETH. Mint is NOT on
+    /// the token (no wrap/deposit selector): WETH.withdraw → native ETH →
+    /// `deposit_pool.deposit{value}` (deposit fee + min/max from `settings`);
+    /// redeem is `rETH.burn` → native ETH → WETH.deposit, bounded by
+    /// `getTotalCollateral`. Executable via router sentinel 23
+    /// (SWAP_ROCKET_RETH); the wrap sentinel (9) cannot express the
+    /// native-ETH value legs (Call3 carries no value).
+    RocketReth { deposit_pool: Address, settings: Address },
     /// Maker/Sky LitePSM: tokens = [DAI, gem], id = PSM contract.
     LitePsm,
     /// Sky DaiUsds 1:1 converter: tokens = [USDS, DAI], id = converter.
     DaiUsds,
     /// Aave V3 aToken: tokens = [aToken, underlying], id = aToken.
-    /// Supply/withdraw are atomic on-chain but the router has no Aave
-    /// sentinel yet, so execution encoding skips these (detection + sizing).
+    /// Supply (`Pool.supply(underlying, amt, router, 0)`, needs approval) /
+    /// withdraw (`Pool.withdraw(underlying, amt, router)`, burns the
+    /// router's aTokens) via router sentinel 22 (SWAP_AAVE). NOTE scaled-
+    /// balance rounding: supplying `amt` can mint `amt - 1` wei of aToken
+    /// balance, so the router withdraws `min(amountIn, balance)` (fixed) /
+    /// `type(uint256).max` (dynamic) — an exact-amount withdraw reverts
+    /// (measured on mainnet aWETH, 2026-12-15).
     AaveAToken { pool: Address },
 }
 
@@ -181,6 +211,31 @@ fn rate_e18(out: U256, unit_in: U256) -> U256 {
         return U256::ZERO;
     }
     out.saturating_mul(U256::from(ONE_E18)) / unit_in
+}
+
+/// rETH mint rate (WETH→rETH, per-1e18) net of the Rocket Pool deposit
+/// fee: `rate10 = (1e36 / rate01) · (1 − fee)`, fee 1e18-scaled
+/// (measured 0.0005e18 = 5bps on 2026-12-15; a 0.1 ETH deposit minted
+/// exactly `0.1·(1−fee)/rate01` rETH in eth_call simulation). The old
+/// RateOnly reciprocal overstated mint output by the fee.
+fn rocket_mint_rate_e18(rate01_e18: U256, deposit_fee_e18: U256) -> U256 {
+    if rate01_e18.is_zero() {
+        return U256::ZERO;
+    }
+    let wad = U256::from(ONE_E18);
+    let gross = wad.saturating_mul(wad) / rate01_e18;
+    gross.saturating_mul(wad.saturating_sub(deposit_fee_e18.min(wad))) / wad
+}
+
+/// Max rETH burnable against `collateral_eth` of liquid ETH:
+/// `cap = collateral · 1e18 / rate01` (both 18-dec). Collateral was 19 wei
+/// on 2026-12-15 ⇒ cap ≈ 16 wei — the redeem direction is correctly
+/// suppressed by cap until collateral returns, not by a missing sentinel.
+fn rocket_burn_cap(collateral_eth: U256, rate01_e18: U256) -> U256 {
+    if rate01_e18.is_zero() {
+        return U256::ZERO;
+    }
+    collateral_eth.saturating_mul(U256::from(ONE_E18)) / rate01_e18
 }
 
 /// 1:1 human-unit rate between two decimal scales, as (rate01_e18, rate10_e18).
@@ -383,6 +438,34 @@ impl LinearPool {
                 // pooled ether, ether.fi liquidity) and far above arb size;
                 // leave uncapped. RateOnly legs are detection-only anyway.
                 self.cap_in = [U256::MAX, U256::MAX];
+                Ok(())
+            }
+            LinearKind::RocketReth { deposit_pool, settings } => {
+                // tokens = [rETH, WETH], both 18-dec. rate01 is the gross
+                // burn rate (no burn fee); rate10 is net of the deposit
+                // fee. Caps are real venue bounds, unlike Wrap: burn is
+                // bounded by liquid collateral, mint by the deposit-pool
+                // maximum (0 when deposits are disabled). The 0.01 ETH
+                // minimum deposit has no linear-model expression — a
+                // sub-minimum mint leg reverts at execution and is filtered
+                // by whole-cycle eth_call validation.
+                let reth = IRocketTokenReth::new(self.id, provider);
+                let pool = IRocketDepositPool::new(deposit_pool, provider);
+                let cfg = IRocketSettingsDeposit::new(settings, provider);
+                let (rate, collateral, max_deposit, fee, enabled) = provider
+                    .multicall()
+                    .add(reth.getExchangeRate())
+                    .add(reth.getTotalCollateral())
+                    .add(pool.getMaximumDepositAmount())
+                    .add(cfg.getDepositFee())
+                    .add(cfg.getDepositEnabled())
+                    .aggregate()
+                    .await
+                    .map_err(|e| rpc(&e))?;
+                self.rate01_e18 = rate;
+                self.rate10_e18 = rocket_mint_rate_e18(rate, fee);
+                self.cap_in[0] = rocket_burn_cap(collateral, rate);
+                self.cap_in[1] = if enabled { max_deposit } else { U256::ZERO };
                 Ok(())
             }
             LinearKind::LitePsm => {
@@ -678,6 +761,27 @@ mod tests {
         // Topology spot: (r1/r0)·10^(dec0−dec1) = 1.15142 human USDC per share.
         let spot = crate::pool::u256_to_f64(r1) / crate::pool::u256_to_f64(r0) * 1e12;
         assert!((spot - 1.15142).abs() < 1e-9, "spot={spot}");
+    }
+
+    #[test]
+    fn rocket_mint_rate_nets_deposit_fee_and_burn_cap() {
+        // Measured 2026-12-15: rate01 = 1.177747248566530141, fee = 5bps.
+        // 0.1 ETH deposit minted 0.084865407345805310 rETH in simulation.
+        let rate01 = U256::from(1_177_747_248_566_530_141u128);
+        let fee = U256::from(500_000_000_000_000u128);
+        let rate10 = rocket_mint_rate_e18(rate01, fee);
+        let minted = U256::from(ONE_E18) / U256::from(10u8) * rate10 / U256::from(ONE_E18);
+        let expected = U256::from(84_865_407_345_805_310u128);
+        assert!(minted.abs_diff(expected) <= U256::from(2u8), "minted={minted}");
+        // Zero fee = plain reciprocal; full fee = zero mint rate.
+        assert_eq!(
+            rocket_mint_rate_e18(rate01, U256::ZERO),
+            U256::from(ONE_E18) * U256::from(ONE_E18) / rate01
+        );
+        assert_eq!(rocket_mint_rate_e18(rate01, U256::from(ONE_E18)), U256::ZERO);
+        // Collateral 19 wei ⇒ burn cap 16 wei rETH (direction suppressed).
+        assert_eq!(rocket_burn_cap(U256::from(19u8), rate01), U256::from(16u8));
+        assert_eq!(rocket_burn_cap(U256::ZERO, rate01), U256::ZERO);
     }
 
     #[test]

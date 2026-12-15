@@ -1,11 +1,20 @@
 use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
+use alloy::sol;
 use serde::{Deserialize, Serialize};
 use crate::errors::ArlandaError;
 use crate::engine::Chain;
 use crate::pool::AnyPool;
 use crate::pools::VelodromeSlipstreamPool;
 use super::PoolDiscovery;
+
+sol! {
+    #[sol(rpc)]
+    interface ISlipstreamPoolExec {
+        function factory() external view returns (address);
+        function tickSpacing() external view returns (int24);
+    }
+}
 
 pub struct VelodromeSlipstreamDiscovery {
     pub subgraph_url: String,
@@ -119,7 +128,7 @@ async fn fetch_page(
 }
 
 impl PoolDiscovery for VelodromeSlipstreamDiscovery {
-    async fn discover<P: Provider + Clone + 'static>(&self, _provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
+    async fn discover<P: Provider + Clone + 'static>(&self, provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
         let client = reqwest::Client::new();
         
         let mut pools: Vec<AnyPool> = Vec::new();
@@ -198,6 +207,7 @@ impl PoolDiscovery for VelodromeSlipstreamDiscovery {
                     token0_decimals,
                     token1_decimals,
                     chain,
+                    router: None,
                     stale: false,
                 });
                 
@@ -210,7 +220,64 @@ impl PoolDiscovery for VelodromeSlipstreamDiscovery {
             skip += limit;
         }
 
+        // Per-pool execution resolution. A chain's Slipstream subgraph
+        // mixes factory generations (Base: legacy x3 + Aero; OP: legacy
+        // x2), each with its own single-factory SwapRouter, and the Base
+        // subgraph schema has no tickSpacing (defaulted to 100 above,
+        // wrong for most pools). Read each pool's `factory()` +
+        // `tickSpacing()` on-chain and resolve the router by factory;
+        // unknown factory / failed read => router stays None and the leg
+        // is skipped at encode time (fail closed — never route through a
+        // sibling factory's router, which would hit a different pool).
+        resolve_pool_exec(provider, chain, &mut pools).await;
+
         Ok(pools)
     }
+}
+
+/// Fill `tick_spacing` (on-chain truth) and `router` (by pool factory)
+/// for subgraph-discovered Slipstream pools, tolerant multicall batches.
+async fn resolve_pool_exec<P: Provider>(provider: &P, chain: Chain, pools: &mut [AnyPool]) {
+    let mut resolved = 0usize;
+    let mut unknown_factory = 0usize;
+    for chunk in pools.chunks_mut(200) {
+        let mut mc_factory = provider.multicall().dynamic();
+        let mut mc_ts = provider.multicall().dynamic();
+        for pool in chunk.iter() {
+            if let AnyPool::VelodromeSlipstream(p) = pool {
+                let c = ISlipstreamPoolExec::new(p.id, provider);
+                mc_factory = mc_factory.add_dynamic(c.factory());
+                mc_ts = mc_ts.add_dynamic(c.tickSpacing());
+            }
+        }
+        let (factories, spacings) = match futures::join!(
+            mc_factory.try_aggregate(false),
+            mc_ts.try_aggregate(false),
+        ) {
+            (Ok(f), Ok(t)) => (f, t),
+            _ => {
+                tracing::warn!("velodrome_slipstream: factory/tickSpacing batch failed — chunk pools stay router-less");
+                continue;
+            }
+        };
+        let mut idx = 0usize;
+        for pool in chunk.iter_mut() {
+            if let AnyPool::VelodromeSlipstream(p) = pool {
+                if let Some(Ok(ts)) = spacings.get(idx) {
+                    p.tick_spacing = ts.as_i32();
+                }
+                match factories.get(idx).and_then(|r| r.as_ref().ok()).copied() {
+                    Some(factory) => {
+                        p.router = crate::constants::slipstream_router_for_factory(chain, factory);
+                        if p.router.is_some() { resolved += 1; } else { unknown_factory += 1; }
+                    }
+                    None => unknown_factory += 1,
+                }
+                idx += 1;
+            }
+        }
+    }
+    tracing::info!(
+        "velodrome_slipstream: execution router resolved for {resolved} pool(s), {unknown_factory} unknown-factory/router-less");
 }
 

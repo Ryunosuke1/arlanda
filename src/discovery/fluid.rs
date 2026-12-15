@@ -79,12 +79,15 @@ impl PoolDiscovery for FluidDiscovery {
                 continue;
             };
             let (reserve0, reserve1) = FluidPool::imaginary_reserves(row);
-            pools.push(AnyPool::Fluid(FluidPool::new(
+            let mut pool = FluidPool::new(
                 chain, row.pool, token0, token1, d0, d1,
                 reserve0, reserve1,
                 row.fee.try_into().unwrap_or(0),
                 self.resolver,
-            )));
+            );
+            // Keep the raw pair (native sentinel unmapped) for execution.
+            pool.raw_tokens = [row.token0, row.token1];
+            pools.push(AnyPool::Fluid(pool));
         }
         if dropped > 0 {
             tracing::warn!("fluid: dropped {} pool(s) (collapsed pair or decimals() failure)", dropped);
