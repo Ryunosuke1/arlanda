@@ -23,6 +23,43 @@ pub struct ChainConfig {
     pub dexes: &'static [DexEntry],
 }
 
+// --- Batch-2 venues: Fluid DEX / PancakeSwap Infinity / Aero Slipstream ---
+// All addresses verified on-chain 2026-12-15 (code existence + live
+// enumeration/quote reads; see src/pools/fluid.rs,
+// src/pools/pancake_infinity.rs, src/discovery/onchain_slipstream.rs).
+/// Fluid DexReservesResolver — same address on Ethereum/Arbitrum/Base/
+/// Polygon/BNB (official Instadapp deployments.md). Pool counts at
+/// verification: ETH 51, ARB 23, Base 18, Polygon 8, BSC 5.
+pub const FLUID_DEX_RESERVES_RESOLVER: Address = address!("05Bd8269A20C472b148246De20E6852091BF16Ff");
+/// PancakeSwap Infinity CLPoolManager — same address on BSC + Base.
+/// BSC deploy block 47,214,308 (archive getCode binary search).
+pub const PANCAKE_INFINITY_CL_POOL_MANAGER: Address = address!("a0FfB9c1CE1Fe56963B0321B32E7A0302114058b");
+/// PancakeSwap Infinity CLQuoter — same address on BSC + Base.
+pub const PANCAKE_INFINITY_CL_QUOTER: Address = address!("d0737C9762912dD34c3271197E362Aa736Df0926");
+pub const BSC_PANCAKE_INFINITY_FROM_BLOCK: u64 = 47_214_308;
+/// Conservative pre-launch bound for the Base Infinity Initialize scan
+/// (manager has no code at 30M, code at 33M; launched 2025-07-22).
+pub const BASE_PANCAKE_INFINITY_FROM_BLOCK: u64 = 30_000_000;
+/// Aero Slipstream CLFactory on Ethereum (148 pools at verification;
+/// factory deploy block 26,238,245). Aero = unified Aerodrome+Velodrome,
+/// launched 2026-10-22 across Ethereum/Base/Arbitrum/OP/Ink/Arc/Robinhood.
+pub const ETHEREUM_AERO_CL_FACTORY: Address = address!("f4fd2e6c5b60c5b365cd1b96dd6245e6d60414c2");
+/// Aero Slipstream CLFactory on Arbitrum (82 pools; read back from a live
+/// WETH/USDC pool's `factory()`, deploy block 516,796,567).
+pub const ARBITRUM_AERO_CL_FACTORY: Address = address!("88a60ee77392577c355c0acb2a8d476d5a4ec03a");
+/// Aero Slipstream CLFactory on Base (789 pools; deploy block 52,881,649).
+/// The legacy Aerodrome factories stay on the subgraph driver.
+pub const BASE_AERO_CL_FACTORY: Address = address!("9cb220581b91b0c83223012fe69688b92ad07a76");
+/// Aero Slipstream CLFactory on Robinhood Chain (180 pools).
+pub const ROBINHOOD_AERO_CL_FACTORY: Address = address!("c63d7338c178e805c544b8f897066bd3bbcbe136");
+/// Aero Slipstream CLFactory on Elysium (31 pools).
+pub const ELYSIUM_AERO_CL_FACTORY: Address = address!("efd7a089d3057f05189b05f74ffcf30610c42891");
+/// Velodrome Superchain LeafCLPoolFactory on Unichain (same address on
+/// Mode/Lisk/Fraxtal/Metal/Superseed/Ink/Soneium/Swell/Celo per
+/// velodrome-finance/superchain-slipstream; 0 pools on Unichain at
+/// verification — wired so future pools are picked up).
+pub const UNICHAIN_VELODROME_CL_FACTORY: Address = address!("718E46d0962A66942E233760a8bd6038Ce54EdCD");
+
 // --- Ethereum Mainnet ---
 pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Ethereum,
@@ -54,9 +91,10 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
         DexEntry::with_env("sushiswap_v3", DexFamily::UniswapV3Messari, SUSHISWAP_V3_SUBGRAPH_ID, Some(SUSHISWAP_V3_QUOTER_V2), "SUSHI_V3_SUBGRAPH_URL").with_router(SUSHISWAP_V3_ROUTER),
         // Sky + Spark: fixed-rate PSM (USDS/DAI ↔ USDC 1:1) and ERC-4626 savings
         // vault legs (sUSDS↔USDS, sDAI↔DAI). Synthetic — no subgraph/factory.
-        DexEntry::sky("sky_spark"),
-        // Balancer V2 weighted pools — listed via the Balancer GraphQL API.
-        DexEntry::balancer("balancer_v2", BALANCER_V2_VAULT),
+        // Balancer V2 weighted pools — on-chain Vault `PoolRegistered` scan
+        // (GraphQL API fallback; see discovery::balancer).
+        DexEntry::balancer("balancer_v2", BALANCER_V2_VAULT, ETHEREUM_BALANCER_FROM_BLOCK),
+        DexEntry::linear("linear_mint_redeem"),
         // Curve StableSwap-NG — on-chain factory enumeration (crvUSD/USDe/GHO/…).
         DexEntry::curve_onchain("curve_stableswap_ng", CURVE_STABLE_NG_FACTORY),
         // Curve Tricrypto-NG (CryptoSwap) — WETH/WBTC/USDT/crvUSD volatile pools.
@@ -66,6 +104,13 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
         DexEntry::onchain_v3("pancakeswap_v3", PANCAKESWAP_V3_FACTORY, PANCAKESWAP_V3_QUOTER_V2, PANCAKESWAP_V3_FROM_BLOCK).with_router(PANCAKESWAP_V3_ROUTER),
         DexEntry::onchain_v2("shibaswap", SHIBASWAP_FACTORY).with_router(SHIBASWAP_ROUTER),
         DexEntry::onchain_v2("fraxswap_v2", FRAXSWAP_V2_FACTORY).with_router(FRAXSWAP_V2_ROUTER),
+        // Fluid DEX T1 (smart collateral/debt) — resolver enumeration +
+        // estimateSwapIn exact quotes. Execution leg not wired.
+        DexEntry::fluid("fluid_dex", FLUID_DEX_RESERVES_RESOLVER),
+        // Aero Slipstream CL (Aerodrome/Velodrome unified deployment) —
+        // CLFactory allPools enumeration. No CL router configured for
+        // execution on Ethereum yet (detection/validation only).
+        DexEntry::aero_slipstream("aero_slipstream", ETHEREUM_AERO_CL_FACTORY),
     ],
 };
 
@@ -102,9 +147,22 @@ pub const ARBITRUM_CONFIG: ChainConfig = ChainConfig {
         // (factories/quoters verified on-chain 2026-12-01).
         DexEntry::onchain_v3("sushiswap_v3", ARB_SUSHISWAP_V3_FACTORY, ARB_SUSHISWAP_V3_QUOTER_V2, ARB_SUSHISWAP_V3_FROM_BLOCK),
         DexEntry::onchain_v3("pancakeswap_v3", PANCAKESWAP_V3_FACTORY, PANCAKESWAP_V3_QUOTER_V2, ARB_PANCAKESWAP_V3_FROM_BLOCK).with_router(ARB_PANCAKESWAP_V3_ROUTER),
-        // Balancer V2 — the Vault is the cross-chain canonical address and
-        // the Balancer GraphQL API serves ARBITRUM.
-        DexEntry::balancer("balancer_v2", BALANCER_V2_VAULT),
+        // Balancer V2 — canonical Vault, on-chain `PoolRegistered` scan.
+        // Wide page: arb1.arbitrum.io accepts a 10M-block getLogs span
+        // (measured 2026-12-15; a 10M window answers in ~2-10s), and the
+        // scan splits windows that narrower-cap endpoints refuse. At the
+        // default 10k page the 224,873 -> head range would be ~53k windows.
+        DexEntry::balancer("balancer_v2", BALANCER_V2_VAULT, ARBITRUM_BALANCER_FROM_BLOCK).with_block_page(1_000_000),
+        // Trader Joe Liquidity Book V2.2 + V2.1 — index enumeration +
+        // reserves value filter (113 / 533 pairs at wiring).
+        DexEntry::liquidity_book("traderjoe_lb_v22", LFJ_LB_V22_FACTORY, LFJ_LB_V22_QUOTER)
+            .with_router(LFJ_LB_V22_ROUTER),
+        DexEntry::liquidity_book("traderjoe_lb_v21", LFJ_LB_V21_FACTORY, LFJ_LB_V21_QUOTER)
+            .with_router(LFJ_LB_V21_ROUTER),
+        // Fluid DEX T1 + Aero Slipstream CL (see Ethereum notes).
+        DexEntry::fluid("fluid_dex", FLUID_DEX_RESERVES_RESOLVER),
+        DexEntry::aero_slipstream("aero_slipstream", ARBITRUM_AERO_CL_FACTORY),
+        DexEntry::linear("linear_mint_redeem"),
     ],
 };
 
@@ -157,6 +215,7 @@ pub const OPTIMISM_CONFIG: ChainConfig = ChainConfig {
         DexEntry::onchain_v4("uniswap_v4", OPTIMISM_V4_POOL_MANAGER, OPTIMISM_V4_FROM_BLOCK),
         DexEntry::with_env("velodrome_slipstream", DexFamily::Slipstream, "BsBDqDf6rJJyxKACZrCHAa8Gaf384cmL2hxfLaDuB8XM", None, "VELODROME_SUBGRAPH_URL"),
         DexEntry::with_env("velodrome_v2", DexFamily::SolidlyV2, "A4Y1A82YhSLTn998BVVELC8eWzhi992k4ZitByvssxqA", None, "VELODROME_V2_SUBGRAPH_URL"),
+        DexEntry::linear("linear_mint_redeem"),
     ],
 };
 
@@ -216,6 +275,15 @@ pub const BASE_CONFIG: ChainConfig = ChainConfig {
         // (factories/quoters verified on-chain 2026-12-01).
         DexEntry::onchain_v3("pancakeswap_v3", PANCAKESWAP_V3_FACTORY, PANCAKESWAP_V3_QUOTER_V2, BASE_PANCAKESWAP_V3_FROM_BLOCK).with_router(BASE_PANCAKESWAP_V3_ROUTER),
         DexEntry::onchain_v3("sushiswap_v3", BASE_SUSHISWAP_V3_FACTORY, BASE_SUSHISWAP_V3_QUOTER_V2, BASE_SUSHISWAP_V3_FROM_BLOCK),
+        // Fluid DEX T1 — resolver enumeration + estimateSwapIn quotes.
+        DexEntry::fluid("fluid_dex", FLUID_DEX_RESERVES_RESOLVER),
+        // Aero Slipstream (new unified factory) — allPools enumeration;
+        // engine dedup absorbs overlap with the Aerodrome subgraph set.
+        DexEntry::aero_slipstream("aero_slipstream", BASE_AERO_CL_FACTORY),
+        // PancakeSwap Infinity CLAMM — CLPoolManager Initialize scan +
+        // CLQuoter exact quotes. Execution leg not wired.
+        DexEntry::pancake_infinity("pancakeswap_infinity_cl", PANCAKE_INFINITY_CL_POOL_MANAGER, PANCAKE_INFINITY_CL_QUOTER, BASE_PANCAKE_INFINITY_FROM_BLOCK),
+        DexEntry::linear("linear_mint_redeem"),
     ],
 };
 
@@ -527,6 +595,10 @@ pub const UNICHAIN_CONFIG: ChainConfig = ChainConfig {
             .with_router(UNICHAIN_V3_SWAP_ROUTER02),
         DexEntry::with_env("uniswap_v4", DexFamily::UniswapV4,
             "EoCvJ5tyMLMJcTnLQwWpjAtPdn74PcrZgzfcT5bYxNBH", None, "V4_SUBGRAPH_URL"),
+        // Velodrome Superchain Slipstream (LeafCLPoolFactory) — allPools
+        // enumeration; 0 pools at wiring (2026-12-15), future pools are
+        // picked up automatically.
+        DexEntry::aero_slipstream("velodrome_slipstream", UNICHAIN_VELODROME_CL_FACTORY),
     ],
 };
 
@@ -541,6 +613,12 @@ pub const POLYGON_CONFIG: ChainConfig = ChainConfig {
     // previous keyed defaults are GONE: the bundled Alchemy app answers 403
     // for Polygon and the per-chain drpc.live host reset every probe.
     default_rpc_endpoints: &[
+        // QuickNode public endpoint first: the only public Polygon RPC
+        // verified (2026-12-15) to serve archive `eth_getLogs` in 10k-block
+        // windows (publicnode demands a personal token for archive ranges,
+        // drpc free caps ranges at 100 blocks) — the V4 Initialize scan
+        // below needs exactly that.
+        "https://rpc-mainnet.matic.quiknode.pro",
         "https://polygon-bor-rpc.publicnode.com",
         "wss://polygon-bor-rpc.publicnode.com",
         "https://polygon.drpc.org",
@@ -557,8 +635,16 @@ pub const POLYGON_CONFIG: ChainConfig = ChainConfig {
         // (factory/quoter verified on-chain 2026-12-01).
         DexEntry::onchain_v2("sushiswap_v2", POLYGON_SUSHISWAP_V2_FACTORY).with_router(POLYGON_SUSHISWAP_V2_ROUTER),
         DexEntry::onchain_v3("sushiswap_v3", POLYGON_SUSHISWAP_V3_FACTORY, POLYGON_SUSHISWAP_V3_QUOTER_V2, POLYGON_SUSHISWAP_V3_FROM_BLOCK),
-        // Balancer V2 — canonical Vault; the Balancer API serves POLYGON.
-        DexEntry::balancer("balancer_v2", BALANCER_V2_VAULT),
+        // Balancer V2 — canonical Vault, on-chain `PoolRegistered` scan
+        // (GraphQL API fallback).
+        DexEntry::balancer("balancer_v2", BALANCER_V2_VAULT, POLYGON_BALANCER_FROM_BLOCK),
+        // Fluid DEX T1 — resolver enumeration + estimateSwapIn quotes.
+        DexEntry::fluid("fluid_dex", FLUID_DEX_RESERVES_RESOLVER),
+        DexEntry::linear("linear_mint_redeem"),
+        // Uniswap V4 via on-chain PoolManager `Initialize` scan (wired
+        // 2026-12-15 once a public archive getLogs endpoint was verified —
+        // see the endpoint note above).
+        DexEntry::onchain_v4("uniswap_v4", POLYGON_V4_POOL_MANAGER, POLYGON_V4_FROM_BLOCK),
     ],
 };
 
@@ -583,6 +669,15 @@ pub const POLYGON_SUSHISWAP_V3_QUOTER_V2: Address = address!("b1e835dc2785b52265
 /// yet pinned — public Polygon RPCs refuse old-range `eth_getLogs` from
 /// this environment; refine when an archive RPC is available.
 pub const POLYGON_SUSHISWAP_V3_FROM_BLOCK: u64 = 42_000_000;
+/// Uniswap V4 PoolManager on Polygon (official deployments page; code
+/// 24,009 B verified 2026-12-15, matching the other chains' PoolManagers).
+pub const POLYGON_V4_POOL_MANAGER: Address = address!("67366782805870060151383f4bbff9dab53e5cd6");
+/// Scan start for Polygon on-chain V4 discovery: the PoolManager's
+/// deployment block (archive `eth_getCode`: no code at 66,980,383, code at
+/// 66,980,384 — re-verified 2026-12-15). The first `Initialize` is later
+/// (none in [deploy, deploy+500k); first observed 69,208,323), so starting
+/// at deployment is exact and costs only the empty windows in between.
+pub const POLYGON_V4_FROM_BLOCK: u64 = 66_980_384;
 
 // --- Ethereum Sepolia (testnet) ---
 pub const SEPOLIA_CONFIG: ChainConfig = ChainConfig {
@@ -819,9 +914,9 @@ pub const NEUTRON_CONFIG: ChainConfig = ChainConfig {
 //     return the factory / aeWETH below.
 //   - V3 QuoterV2 `factory()` returns the V3 factory; `getPool(WETH, USDG,
 //     500)` returns the live pool 0x69Bf…8d9a.
-//   - V3 SwapRouter02 and the V4 PoolManager carry code (V4 discovery itself
-//     is NOT wired: it is subgraph-only in this codebase and no Graph subgraph
-//     exists here — Goldsky/Ormi subgraphs are a future env-override option).
+//   - V3 SwapRouter02 and the V4 PoolManager carry code. V4 discovery is
+//     wired on-chain (Initialize scan) since 2026-12-15 — no Graph subgraph
+//     exists here, and none is needed.
 // The chain's primary dollar quote is USDG (Paxos Global Dollar, 6 dec), which
 // fills the `usdc` slot (cf. Tempo's pathUSD filling both slots).
 pub const ROBINHOOD_WETH: Address = address!("0Bd7D308f8E1639FAb988df18A8011f41EAcAD73"); // aeWETH (Arbitrum-bridged WETH)
@@ -832,6 +927,15 @@ pub const ROBINHOOD_UNIV3_FACTORY: Address = address!("1f7d7550b1b028f7571e69a78
 pub const ROBINHOOD_UNIV3_QUOTER_V2: Address = address!("33e885ed0ec9bf04ecfb19341582aadcb4c8a9e7");
 pub const ROBINHOOD_UNIV3_SWAP_ROUTER: Address = address!("caf681a66d020601342297493863e78c959e5cb2");
 pub const ROBINHOOD_V4_POOL_MANAGER: Address = address!("8366a39cc670b4001a1121b8f6a443a643e40951");
+/// Scan start for Robinhood on-chain V4 discovery. The public RPC is
+/// non-archive (`eth_getCode` at old blocks errors "historical state is not
+/// available"), so the PoolManager deploy block is unverifiable; archive
+/// `eth_getLogs` DOES answer, and a full 10k-window scan of [0, 1,010,000)
+/// (2026-12-15) found the first `Initialize` at block 921,559 with no
+/// earlier pool. Scanning from 0 is exact and costs only ~92 empty windows
+/// against a ~13.8k-window full scan. `V4_FROM_BLOCK` bounds it for fast
+/// partial scans.
+pub const ROBINHOOD_V4_FROM_BLOCK: u64 = 0;
 // Goo Exchange — permissionless Uniswap V3 fork for tokenized stocks, live
 // 2026-09-26 (factory deploy block 73,266,708). Addresses from the official
 // docs (goo.exchange/docs) and verified on-chain 2026-12-14: quoter/router
@@ -876,6 +980,12 @@ pub const ROBINHOOD_CONFIG: ChainConfig = ChainConfig {
         // from its verified factory deploy block.
         DexEntry::onchain_v3("goo_exchange", ROBINHOOD_GOO_FACTORY, ROBINHOOD_GOO_QUOTER_V2, ROBINHOOD_GOO_FROM_BLOCK)
             .with_router(ROBINHOOD_GOO_SWAP_ROUTER),
+        // Aero Slipstream CL — CLFactory allPools enumeration.
+        DexEntry::aero_slipstream("aero_slipstream", ROBINHOOD_AERO_CL_FACTORY),
+        // Uniswap V4 — on-chain PoolManager `Initialize` scan (see
+        // ROBINHOOD_V4_FROM_BLOCK). This also surfaces Fables' hooked pools;
+        // delta-overriding hooks are skipped unless V4_INCLUDE_HOOKED is set.
+        DexEntry::onchain_v4("uniswap_v4", ROBINHOOD_V4_POOL_MANAGER, ROBINHOOD_V4_FROM_BLOCK),
     ],
 };
 
@@ -894,8 +1004,8 @@ pub const ROBINHOOD_CONFIG: ChainConfig = ChainConfig {
 //   - V3 `getPool(WHYPE, USDC, {100,500,3000,10000})` is empty — no direct
 //     WHYPE/USDC V3 pool; the V2 `getPair(WHYPE, USDC)` pair exists
 //     (0x10f964b6…), so WHYPE↔USDC routes through V2.
-//   - V4 PoolManager carries code but V4 discovery is NOT wired (subgraph-only
-//     in this codebase).
+//   - V4 PoolManager carries code; V4 discovery is wired on-chain
+//     (Initialize scan) since 2026-12-15.
 //   - Ramses V3 (factory 0x29cd8852…, deploy block 61,399) IS wired below:
 //     QuoterV2 0xAdAe7544… verified 2026-12-07 — its constructor's deployer
 //     (0x71775Fee…) points at the Ramses factory, and on-chain quotes work
@@ -905,13 +1015,12 @@ pub const ROBINHOOD_CONFIG: ChainConfig = ChainConfig {
 //     `with_quote_by_tick_spacing()`; the pool fee is dynamic (WHYPE/USDC:
 //     creation fee 3000, live fee 350 — refreshed into `fee_ppm`).
 //   - Aero CLFactory (0xefd7a089…, Slipstream factory, deploy block
-//     1,947,859) is NOT wired: no Quoter/QuoterV2 linked to it exists on the
-//     chain (all 29 found quoters checked 2026-12-07), and the only
-//     `CLQuoter` (0xAFFd2FcE…) is an Infinity-type quoter for a CLPoolManager
-//     (0x6D072123…), not for CLFactory pools — do NOT wire it as Aero's
-//     quoter. Aero also needs a Slipstream-specific discovery variant (its
-//     PoolCreated is `PoolCreated(address,address,int24,address)`, topic0
-//     0xab0d57f0…), so it stays unwired until a real quoter is found.
+//     1,947,859) is wired since 2026-12-15 via on-chain allPools
+//     enumeration (31 pools; local CL closed-form quoting needs no Quoter).
+//     The only `CLQuoter` (0xAFFd2FcE…) on the chain is an Infinity-type
+//     quoter for a CLPoolManager (0x6D072123…), NOT for CLFactory pools —
+//     do NOT wire it as Aero's quoter. No CL SwapRouter is configured, so
+//     Aero legs are detection/validation only.
 // The chain's dollar quote is canonical bridged USDC (6 dec, from the official
 // bridge docs); WHYPE (18 dec) fills the `weth` slot.
 pub const ELYSIUM_WHYPE: Address = address!("bA876237B0F021A6c6D852d6c26E107997cC5E81");
@@ -922,6 +1031,10 @@ pub const ELYSIUM_UNIV3_FACTORY: Address = address!("1707327F626496A7b5b3872e7E4
 pub const ELYSIUM_UNIV3_QUOTER_V2: Address = address!("204FAca1764B154221e35c0d20aBb3c525710498");
 pub const ELYSIUM_UNIV3_SWAP_ROUTER: Address = address!("2d01411773c8C24805306E89A41F7855C3c4Fe65");
 pub const ELYSIUM_V4_POOL_MANAGER: Address = address!("E2e105d3F7209A9DA11f83cCf3E7398a753823F1");
+/// Scan start for Elysium on-chain V4 discovery: the PoolManager's
+/// deployment block (archive `eth_getCode` binary search, 2026-12-15;
+/// first `Initialize` at 265,295, inside the deploy window).
+pub const ELYSIUM_V4_FROM_BLOCK: u64 = 256_083;
 pub const ELYSIUM_UNIV3_FROM_BLOCK: u64 = 256_055;
 // Ramses V3 on Elysium (verified 2026-12-07; see the header comment above).
 pub const ELYSIUM_RAMSES_V3_FACTORY: Address = address!("29cd8852FF040CfE74fb20277A121eD1293AFb41");
@@ -950,6 +1063,13 @@ pub const ELYSIUM_CONFIG: ChainConfig = ChainConfig {
         // comment), hence `with_quote_by_tick_spacing()`.
         DexEntry::onchain_v3("ramses_v3", ELYSIUM_RAMSES_V3_FACTORY, ELYSIUM_RAMSES_V3_QUOTER_V2, ELYSIUM_RAMSES_V3_FROM_BLOCK)
             .with_quote_by_tick_spacing(),
+        // Aero Slipstream CL — CLFactory allPools enumeration (31 pools at
+        // wiring). No quoter needed: Slipstream quoting is the local CL
+        // closed form; no CL router for execution on this chain.
+        DexEntry::aero_slipstream("aero_slipstream", ELYSIUM_AERO_CL_FACTORY),
+        // Uniswap V4 — on-chain PoolManager `Initialize` scan. Elysium's
+        // DEX volume is mostly V4, so this is the chain's main venue.
+        DexEntry::onchain_v4("uniswap_v4", ELYSIUM_V4_POOL_MANAGER, ELYSIUM_V4_FROM_BLOCK),
     ],
 };
 
@@ -975,6 +1095,12 @@ pub const ARC_MAINNET_UNIV3_FACTORY: Address = address!("f0db7b58379503491d857dB
 pub const ARC_MAINNET_UNIV3_QUOTER_V2: Address = address!("7DfD4F31be6814D2906BDE155c3e1B146EAc1468");
 pub const ARC_MAINNET_UNIV3_SWAP_ROUTER: Address = address!("53BF6B0684Ec7eF91e1387Da3D1a1769bC5A6F77");
 pub const ARC_MAINNET_V4_POOL_MANAGER: Address = address!("8366a39CC670B4001A1121B8F6A443A643e40951");
+/// Scan start for Arc-mainnet on-chain V4 discovery: the PoolManager's
+/// deployment block (archive `eth_getCode` binary search, 2026-12-15; no
+/// `Initialize` in the deploy window or the sampled windows after it —
+/// V4 pool creation on Arc is sparse, but live Swap logs confirm pools
+/// exist and trade).
+pub const ARC_MAINNET_V4_FROM_BLOCK: u64 = 1_948_056;
 pub const ARC_MAINNET_UNIV3_FROM_BLOCK: u64 = 1_948_019;
 
 pub const ARC_MAINNET_CONFIG: ChainConfig = ChainConfig {
@@ -995,6 +1121,8 @@ pub const ARC_MAINNET_CONFIG: ChainConfig = ChainConfig {
         // Uniswap V3 — on-chain PoolCreated scan from the verified factory
         // deploy block + verified QuoterV2.
         DexEntry::onchain_v3("uniswap_v3", ARC_MAINNET_UNIV3_FACTORY, ARC_MAINNET_UNIV3_QUOTER_V2, ARC_MAINNET_UNIV3_FROM_BLOCK),
+        // Uniswap V4 — on-chain PoolManager `Initialize` scan.
+        DexEntry::onchain_v4("uniswap_v4", ARC_MAINNET_V4_POOL_MANAGER, ARC_MAINNET_V4_FROM_BLOCK),
     ],
 };
 
@@ -1070,15 +1198,23 @@ pub const BSC_CONFIG: ChainConfig = ChainConfig {
         // Uniswap V4 via The Graph (community `uniswap-v4-bnb` deployment;
         // gateway indexer allocation unhealthy at wiring time — see above).
         DexEntry::with_env("uniswap_v4", DexFamily::UniswapV4, "2qQpC8inZPZL4tYfRQPFGZhsE8mYzE67n5z3Yf5uuKMu", None, "V4_SUBGRAPH_URL"),
+        // Trader Joe Liquidity Book V2.1 (legacy-only on BSC; the V2.2
+        // addresses carry no code here — verified 2026-12-15). 147 pairs.
+        DexEntry::liquidity_book("traderjoe_lb_v21", LFJ_LB_V21_FACTORY, LFJ_LB_V21_QUOTER)
+            .with_router(LFJ_LB_V21_ROUTER),
+        // PancakeSwap Infinity CLAMM — CLPoolManager Initialize scan from
+        // its deploy block + CLQuoter exact quotes. Execution not wired.
+        DexEntry::pancake_infinity("pancakeswap_infinity_cl", PANCAKE_INFINITY_CL_POOL_MANAGER, PANCAKE_INFINITY_CL_QUOTER, BSC_PANCAKE_INFINITY_FROM_BLOCK),
+        // Fluid DEX T1 — resolver enumeration + estimateSwapIn quotes.
+        DexEntry::fluid("fluid_dex", FLUID_DEX_RESERVES_RESOLVER),
     ],
 };
 
 // --- Avalanche C-Chain mainnet (chain id 43114, AVAX gas) ---
 // Second chain of the TVL-ordered expansion (DefiLlama TVL ~$439M on
 // 2026-12-01). Pangolin is the native DEX; Uniswap v2/v3, SushiSwap v2/v3
-// and Balancer v2 are also live. Trader Joe is deliberately NOT wired:
-// its Liquidity Book is a bin-based AMM that none of the V2/V3/V4 pool
-// families here can model.
+// and Balancer v2 are also live. Trader Joe Liquidity Book (V2.2 + V2.1)
+// is wired as DexFamily::LiquidityBook (see the LFJ_LB_* consts).
 //
 // Every address below was verified against the chain's public RPC on
 // 2026-12-02 (avalanche-c-chain-rpc.publicnode.com; head 101,938,460):
@@ -1100,9 +1236,13 @@ pub const BSC_CONFIG: ChainConfig = ChainConfig {
 //   - Balancer V2 Vault is the cross-chain canonical address; its
 //     eth_getCode response (~49 KB hex) repeatedly truncated in transit
 //     from this network, but the partial reads confirm a large contract.
-//     Discovery goes through the Balancer API regardless (which maps
-//     AVALANCHE; the API itself is unreachable from Muse's VM — the
-//     same standing blocker as Arbitrum/Polygon).
+//     Discovery is the on-chain `PoolRegistered` scan (2026-12-15) with
+//     the Balancer API as fallback (the API itself is unreachable from
+//     Muse's VM). Note the default endpoints' getLogs caps measured
+//     2026-12-15: api.avax.network allows 100 blocks/request and
+//     publicnode is archive-gated for old ranges, so a full-history scan
+//     needs RPC_URLS pointed at an archive-capable endpoint (the same
+//     standing limitation as the V3 PoolCreated scans above).
 // The quote token is native USDC (6 decimals — unlike BSC's 18-dec USDC;
 // USDC.e is the bridged variant and is not used as the config quote).
 // The V3 from_blocks are conservative lower bounds from the 2023 launch
@@ -1151,20 +1291,25 @@ pub const AVALANCHE_CONFIG: ChainConfig = ChainConfig {
         // SushiSwap V3 — on-chain PoolCreated scan + verified QuoterV2
         // (no router wired: the probable SwapRouter02 is unconfirmed).
         DexEntry::onchain_v3("sushiswap_v3", AVAX_SUSHISWAP_V3_FACTORY, AVAX_SUSHISWAP_V3_QUOTER_V2, AVAX_SUSHISWAP_V3_FROM_BLOCK),
-        // Balancer V2 — canonical Vault; discovery via the Balancer API
-        // (AVALANCHE mapped in balancer.rs; API unreachable from Muse's
-        // VM, see the standing note above).
-        DexEntry::balancer("balancer_v2", BALANCER_V2_VAULT),
+        // Balancer V2 — canonical Vault, on-chain `PoolRegistered` scan
+        // (GraphQL API fallback; see the standing note above).
+        DexEntry::balancer("balancer_v2", BALANCER_V2_VAULT, AVALANCHE_BALANCER_FROM_BLOCK),
+        // Trader Joe Liquidity Book V2.2 (46k pairs, value-filtered in
+        // discovery) + V2.1 (2,072 pairs).
+        DexEntry::liquidity_book("traderjoe_lb_v22", LFJ_LB_V22_FACTORY, LFJ_LB_V22_QUOTER)
+            .with_router(LFJ_LB_V22_ROUTER),
+        DexEntry::liquidity_book("traderjoe_lb_v21", LFJ_LB_V21_FACTORY, LFJ_LB_V21_QUOTER)
+            .with_router(LFJ_LB_V21_ROUTER),
+        DexEntry::linear("linear_mint_redeem"),
     ],
 };
 
 // --- Mantle mainnet (chain id 5000, MNT gas) ---
 // Third chain of the TVL-ordered expansion (DefiLlama TVL ~$79M on
 // 2026-12-01). Agni is the native V3 DEX; Uniswap v3 (official GFX Labs
-// deployment) and FusionX v3 are also live. Merchant Moe is deliberately
-// NOT wired: its Liquidity Book is a bin-based AMM that none of the
-// V2/V3/V4 pool families here can model (same exclusion as Trader Joe
-// on Avalanche). Fluxion (another V3 fork) is not wired either — its
+// deployment) and FusionX v3 are also live. Merchant Moe Liquidity Book
+// is wired as DexFamily::LiquidityBook (see MERCHANT_MOE_LB_* consts).
+// Fluxion (another V3 fork) is not wired either — its
 // factory is known (0xF883162E…) but its QuoterV2 is unconfirmed.
 //
 // Every address below was verified against the chain's public RPC on
@@ -1229,6 +1374,9 @@ pub const MANTLE_CONFIG: ChainConfig = ChainConfig {
         // FusionX V3 — on-chain PoolCreated scan + verified QuoterV2/router.
         DexEntry::onchain_v3("fusionx_v3", MANTLE_FUSIONX_V3_FACTORY, MANTLE_FUSIONX_V3_QUOTER_V2, MANTLE_FUSIONX_V3_FROM_BLOCK)
             .with_router(MANTLE_FUSIONX_V3_ROUTER),
+        // Merchant Moe Liquidity Book (V2.2 codebase; 198 pairs at wiring).
+        DexEntry::liquidity_book("merchant_moe_lb", MERCHANT_MOE_LB_FACTORY, MERCHANT_MOE_LB_QUOTER)
+            .with_router(MERCHANT_MOE_LB_ROUTER),
     ],
 };
 
@@ -1426,6 +1574,181 @@ pub const SCROLL_CONFIG: ChainConfig = ChainConfig {
     ],
 };
 
+// --- Ink mainnet (chain id 57073) ---
+// Kraken OP-Stack L2, ETH gas, 1s blocks (head ~63.8M at wiring time).
+// All addresses verified on-chain 2026-12-15 against official sources:
+// - WETH is the OP-Stack predeploy; native USDC 0x2d27…eaed (symbol USDC,
+//   6 decimals). Two other published "USDC" candidates have no code.
+// - Velodrome superchain leaf deployment (velodrome-finance
+//   superchain-contracts deployment-addresses/ink.json +
+//   superchain-slipstream README shared addresses): V2 PoolFactory
+//   allPoolsLength=130, Router.weth()=WETH, factory getFee(pool,false)=30
+//   (0.3%); CLFactory with Quoter/SwapRouter factory() matching it, a live
+//   USDT0/WETH CL pool's factory() matching too. No WETH/USDC CL pool at
+//   any tickSpacing (1/10/50/100/200/2000 all zero) — the flagship CL pair
+//   is USDT0 (0x0200…70c1)/WETH. CLFactory deploy block 43,270,714
+//   (archive eth_getCode binary search).
+// - Uniswap V4 (official deployments list): PoolManager 0x360e…fb32
+//   (owner 0x2bad…6cd), Quoter/StateView code present; PoolManager deploy
+//   block 4,580,556. Scan starts at deployment (first Initialize ≥ that).
+// - InkySwap V2 (docs.inkyswap.com router + aggregator-listed factory):
+//   router.factory() matches the factory, router.WETH()=WETH,
+//   allPairsLength=398, WETH/USDC pair exists. InkSwap (14 pairs, no
+//   WETH/USDC pair) omitted.
+// RPC getLogs caps measured 2026-12-15: rpc-gel 1,000 blocks (excluded so
+// 10k discovery windows are never routed to an endpoint that must fail
+// them, cf. Sonic), rpc-qnd 10,000, publicnode 50,000 cap, tenderly
+// gateway accepts 10,000, drpc free 100 (excluded). qnd/publicnode
+// intermittently drop connections under parallel getLogs; per-window
+// retries + endpoint fallback cover it, at the cost of partial scans.
+pub const INK_USDC: Address = address!("2d270e6886d130d724215a266106e6832161eaed");
+pub const INK_VELODROME_V2_FACTORY: Address = address!("31832f2a97Fd20664D76Cc421207669b55CE4BC0");
+pub const INK_VELODROME_V2_ROUTER: Address = address!("3a63171DD9BebF4D07BC782FECC7eb0b890C2A45");
+pub const INK_VELODROME_CL_FACTORY: Address = address!("718E46d0962A66942E233760a8bd6038Ce54EdCD");
+pub const INK_VELODROME_CL_QUOTER: Address = address!("426ef6F781bA0Fbc1A7b0D3399D6FA6548464C85");
+pub const INK_VELODROME_CL_ROUTER: Address = address!("c58C8aC11b62D9f649Ba6EBA19d6b70FcbBb2E80");
+pub const INK_VELODROME_CL_FROM_BLOCK: u64 = 43_270_714;
+pub const INK_UNISWAP_V4_POOL_MANAGER: Address = address!("360e68faccca8ca495c1b759fd9eee466db9fb32");
+pub const INK_UNISWAP_V4_FROM_BLOCK: u64 = 4_580_556;
+pub const INK_INKYSWAP_V2_FACTORY: Address = address!("458C5d5B75ccBA22651D2C5b61cB1EA1e0b0f95D");
+pub const INK_INKYSWAP_V2_ROUTER: Address = address!("A8C1C38FF57428e5C3a34E0899Be5Cb385476507");
+
+pub const INK_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Ink,
+    weth: address!("4200000000000000000000000000000000000006"),
+    usdc: INK_USDC,
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &[
+        "https://ink-rpc.publicnode.com",
+        "https://rpc-qnd.inkonchain.com",
+        "https://ink.gateway.tenderly.co",
+    ],
+    dexes: &[
+        // Velodrome V2 (Solidly) — factory enumeration (allPools).
+        DexEntry::onchain_solidly("velodrome_v2", INK_VELODROME_V2_FACTORY),
+        // Velodrome Slipstream CL — CLPoolCreated scan from factory deploy.
+        // Full history is ~2,050 windows of 10k; CL_FROM_BLOCK bounds it.
+        DexEntry::onchain_slipstream(
+            "velodrome_cl",
+            INK_VELODROME_CL_FACTORY,
+            INK_VELODROME_CL_QUOTER,
+            INK_VELODROME_CL_FROM_BLOCK,
+        )
+        .with_router(INK_VELODROME_CL_ROUTER),
+        // Uniswap V4 — PoolManager Initialize scan from deployment.
+        // Full history is ~5,900 windows of 10k; V4_FROM_BLOCK bounds it.
+        DexEntry::onchain_v4("uniswap_v4", INK_UNISWAP_V4_POOL_MANAGER, INK_UNISWAP_V4_FROM_BLOCK),
+        // InkySwap V2 — factory enumeration (allPairs).
+        DexEntry::onchain_v2("inkyswap_v2", INK_INKYSWAP_V2_FACTORY)
+            .with_router(INK_INKYSWAP_V2_ROUTER),
+    ],
+};
+
+// --- X Layer mainnet (chain id 196) ---
+// OKX zkEVM L2, OKB gas (head ~78.5M at wiring time). The weth slot holds
+// WOKB (wrapped native); usdc holds native USDC (symbol/decimals verified)
+// even though USDT0 carries the deeper pools.
+// All addresses verified on-chain 2026-12-15 against official sources:
+// - Uniswap V3 (official X Layer deployments page): QuoterV2.factory() and
+//   SwapRouter02.factory() match the factory, router WETH9()=WOKB, live
+//   two-way quotes on WOKB/USDT0 (fee 500/3000) and WOKB/USDC (fee
+//   100/500). Factory deploy block 46,106,351 (archive eth_getCode search).
+// - Uniswap V4 (official deployments list): same PoolManager/Quoter/
+//   StateView addresses as Ink/Arbitrum; code present, deploy block
+//   46,106,392.
+// - PotatoSwap V2: router factory() gives the factory on-chain
+//   (allPairsLength=32,530 — cap with ONCHAIN_V2_MAX_POOLS for partial
+//   scans), WOKB/USDT0 pair exists. PotatoSwap V3 factory/router also
+//   verify (router02.factory() matches, WOKB/USDT0+USDC pools at every
+//   fee tier) but no official QuoterV2 address was found, so V3 is NOT
+//   wired (on-chain validation needs the quoter).
+// - iZiSwap: no official X Layer deployment found; not wired.
+// RPC getLogs cap measured 2026-12-15: BOTH official endpoints
+// (rpc.xlayer.tech, xlayerrpc.okx.com) reject ranges over 100 blocks;
+// drpc free likewise, publicnode has no X Layer endpoint, ankr needs a
+// key. Hence block_page=100 everywhere: a full V3/V4 history scan is
+// ~324k windows and impractical on public RPC — bounded scans via
+// V3_FROM_BLOCK/V4_FROM_BLOCK, or a keyed RPC via RPC_URLS.
+pub const XLAYER_WOKB: Address = address!("e538905cf8410324e03A5A23C1c177a474D59b2b");
+pub const XLAYER_USDC: Address = address!("74b7F16337b8972027F6196A17a631aC6dE26d22");
+pub const XLAYER_UNISWAP_V3_FACTORY: Address = address!("4B2ab38DBF28D31D467aA8993f6c2585981D6804");
+pub const XLAYER_UNISWAP_V3_QUOTER_V2: Address = address!("d1b797d92d87b688193a2b976efc8d577d204343");
+pub const XLAYER_UNISWAP_V3_ROUTER: Address = address!("4f0c28f5926afda16bf2506d5d9e57ea190f9bca");
+pub const XLAYER_UNISWAP_V3_FROM_BLOCK: u64 = 46_106_351;
+pub const XLAYER_UNISWAP_V4_POOL_MANAGER: Address = address!("360e68faccca8ca495c1b759fd9eee466db9fb32");
+pub const XLAYER_UNISWAP_V4_FROM_BLOCK: u64 = 46_106_392;
+pub const XLAYER_POTATOSWAP_V2_FACTORY: Address = address!("630db8e822805c82ca40a54dae02dd5ac31f7fcf");
+pub const XLAYER_POTATOSWAP_V2_ROUTER: Address = address!("881fb2f98c13d521009464e7d1cbf16e1b394e8e");
+
+pub const XLAYER_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::XLayer,
+    weth: XLAYER_WOKB,
+    usdc: XLAYER_USDC,
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &[
+        "https://rpc.xlayer.tech",
+        "https://xlayerrpc.okx.com",
+    ],
+    dexes: &[
+        DexEntry::onchain_v3(
+            "uniswap_v3",
+            XLAYER_UNISWAP_V3_FACTORY,
+            XLAYER_UNISWAP_V3_QUOTER_V2,
+            XLAYER_UNISWAP_V3_FROM_BLOCK,
+        )
+        .with_router(XLAYER_UNISWAP_V3_ROUTER)
+        .with_block_page(100),
+        DexEntry::onchain_v4("uniswap_v4", XLAYER_UNISWAP_V4_POOL_MANAGER, XLAYER_UNISWAP_V4_FROM_BLOCK)
+            .with_block_page(100),
+        DexEntry::onchain_v2("potatoswap_v2", XLAYER_POTATOSWAP_V2_FACTORY)
+            .with_router(XLAYER_POTATOSWAP_V2_ROUTER),
+    ],
+};
+
+// --- Soneium mainnet (chain id 1868) ---
+// Sony OP-Stack L2, ETH gas (head ~32.1M at wiring time). Long-tail add
+// 2026-12-15 reusing the Ink Velodrome/Uniswap wiring: the superchain
+// leaf factories and the Uniswap V4 deployment are at the same
+// deterministic addresses as Ink (official Velodrome superchain /
+// Uniswap deployments lists), all verified on-chain 2026-12-15
+// (V2 allPoolsLength=96, Router.weth()=WETH predeploy, CL Quoter
+// factory() matches, V4 PoolManager code + owner present).
+// usdc slot holds bridged USDC.e 0xba99…c369 (symbol USDC.e, 6 decimals,
+// paired with WETH in Velodrome V2 pool #0; provisional like Scroll).
+// CLFactory deploy block 21,820,501, V4 PoolManager deploy 2,473,300
+// (archive eth_getCode binary search). Official RPC caps eth_getLogs at
+// 1,000 blocks; publicnode's Soneium endpoint demands a token for
+// archive getLogs, so the official endpoint stands alone at page=1,000
+// (full CL history ~10k windows, V4 ~29.6k — bound with
+// CL_FROM_BLOCK/V4_FROM_BLOCK or a keyed RPC).
+pub const SONEIUM_USDC_E: Address = address!("ba9986d2381edf1da03b0b9c1f8b00dc4aacc369");
+pub const SONEIUM_VELODROME_CL_FROM_BLOCK: u64 = 21_820_501;
+pub const SONEIUM_UNISWAP_V4_FROM_BLOCK: u64 = 2_473_300;
+
+pub const SONEIUM_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Soneium,
+    weth: address!("4200000000000000000000000000000000000006"),
+    usdc: SONEIUM_USDC_E,
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://rpc.soneium.org"],
+    dexes: &[
+        DexEntry::onchain_solidly("velodrome_v2", INK_VELODROME_V2_FACTORY),
+        DexEntry::onchain_slipstream(
+            "velodrome_cl",
+            INK_VELODROME_CL_FACTORY,
+            INK_VELODROME_CL_QUOTER,
+            SONEIUM_VELODROME_CL_FROM_BLOCK,
+        )
+        .with_router(INK_VELODROME_CL_ROUTER)
+        .with_block_page(1_000),
+        DexEntry::onchain_v4("uniswap_v4", INK_UNISWAP_V4_POOL_MANAGER, SONEIUM_UNISWAP_V4_FROM_BLOCK)
+            .with_block_page(1_000),
+    ],
+};
+
 /// Get the configuration for a specific chain.
 pub fn get_config(chain: Chain) -> &'static ChainConfig {
     match chain {
@@ -1457,6 +1780,9 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Linea => &LINEA_CONFIG,
         Chain::Sonic => &SONIC_CONFIG,
         Chain::Scroll => &SCROLL_CONFIG,
+        Chain::Ink => &INK_CONFIG,
+        Chain::XLayer => &XLAYER_CONFIG,
+        Chain::Soneium => &SONEIUM_CONFIG,
     }
 }
 
@@ -1515,6 +1841,8 @@ pub fn uniswap_v3_router(chain: Chain) -> Address {
         Chain::Elysium => ELYSIUM_UNIV3_SWAP_ROUTER,
         // Uniswap SwapRouter02 on Arc mainnet (chain-specific deployment).
         Chain::ArcMainnet => ARC_MAINNET_UNIV3_SWAP_ROUTER,
+        // Uniswap SwapRouter02 on X Layer (factory()/WETH9() verified 2026-12-15).
+        Chain::XLayer => XLAYER_UNISWAP_V3_ROUTER,
         _ => address!("68b3465833fb72a70ecdf485e0e4c7bd8665fc45"),
     }
 }
@@ -1639,12 +1967,27 @@ pub const SUSHISWAP_V2_ROUTER: Address = address!("d9e1cE17f2641f24aE83637ab66a2
 /// V3 factory. Same `exactInputSingle` (no-deadline) ABI as Uniswap SwapRouter02.
 pub const SUSHISWAP_V3_ROUTER: Address = address!("2214A42d8e2A1d20635c2cb0664422c528B6A432");
 
-// --- Balancer V2 (Ethereum) ---
+// --- Balancer V2 ---
 /// Balancer V2 Vault — the singleton entry point for every Balancer pool (same
-/// address on all chains). Pools are listed via the Balancer GraphQL API; exact
-/// quotes use `Vault.queryBatchSwap` via eth_call, and live balances via
-/// `Vault.getPoolTokens`.
+/// address on all chains). Pools are discovered by scanning its
+/// `PoolRegistered` logs (GraphQL API fallback; see `discovery::balancer`);
+/// exact quotes use `Vault.queryBatchSwap` via eth_call, and live balances
+/// via `Vault.getPoolTokens`.
 pub const BALANCER_V2_VAULT: Address = address!("BA12222222228d8Ba445958a75a0704d566BF2C8");
+/// Scan starts for Balancer on-chain discovery, measured 2026-12-15.
+/// Arbitrum: the Vault's first `PoolRegistered` block (eth_getLogs over
+/// [0, 10M) on arb1.arbitrum.io; 1,713 registrations total to head
+/// 533,401,100). The other chains' public endpoints refuse the wide
+/// historical getLogs that locating the first registration needs
+/// (publicnode archive-gated, drpc free plan 100-block cap), so their
+/// starts are the Vault's first-code (deployment) block, binary-searched
+/// via archive `eth_getCode` — the first `PoolRegistered` is at/after
+/// deployment, so the scan is exact and only pays for empty windows
+/// between deployment and the first pool.
+pub const ETHEREUM_BALANCER_FROM_BLOCK: u64 = 12_272_146;
+pub const ARBITRUM_BALANCER_FROM_BLOCK: u64 = 224_873;
+pub const POLYGON_BALANCER_FROM_BLOCK: u64 = 15_832_990;
+pub const AVALANCHE_BALANCER_FROM_BLOCK: u64 = 26_386_141;
 /// Balancer V3 Vault (live balances) + Router (single-token exact-in quote). V3
 /// STABLE pools (where Balancer's stable liquidity migrated) use the pool address
 /// as the id and quote via the Router, not the V2 Vault.
@@ -1666,6 +2009,30 @@ pub const PANCAKESWAP_V3_QUOTER_V2: Address = address!("B048Bbc1Ee6b733FFfCFb9e9
 /// PancakeSwap V3 SmartRouter. NOTE: its `exactInputSingle` KEEPS the deadline
 /// param, so execution needs a deadline-carrying V3 leg (detection works now).
 pub const PANCAKESWAP_V3_ROUTER: Address = address!("1b81D678ffb9C0263b24A97847620C99d213eB14");
+
+/// True for V3 routers whose `exactInputSingle` keeps the original
+/// SwapRouter deadline field (selector 0x414bf389) instead of SwapRouter02's
+/// deadline-less form (0x04e45aaf): every PancakeSwap SmartRouter plus Goo
+/// Exchange's router (selector presence verified in deployed bytecode
+/// 2026-12-15 — Goo carries 0x414bf389 and NOT 0x04e45aaf, the inverse of
+/// Robinhood's Uniswap SwapRouter02). Execution encoding must route these
+/// through the deadline-carrying V3 leg or the call reverts on ABI mismatch.
+/// The previous check compared against the single Ethereum Pancake router,
+/// so Pancake legs on Arbitrum/Base/BSC/Linea and any Goo leg encoded the
+/// wrong form.
+pub fn is_deadline_v3_router(router: Address) -> bool {
+    // (Base and Linea share one SmartRouter address, hence a list, not a
+    // match — duplicate const patterns would be unreachable.)
+    [
+        PANCAKESWAP_V3_ROUTER,
+        ARB_PANCAKESWAP_V3_ROUTER,
+        BASE_PANCAKESWAP_V3_ROUTER,
+        BSC_PANCAKESWAP_V3_ROUTER,
+        LINEA_PANCAKESWAP_V3_ROUTER,
+        ROBINHOOD_GOO_SWAP_ROUTER,
+    ]
+    .contains(&router)
+}
 /// PancakeSwap V3 factory first-code block (binary-searched) — PoolCreated scan.
 pub const PANCAKESWAP_V3_FROM_BLOCK: u64 = 16_950_686;
 /// ShibaSwap (UniswapV2 fork, 0.3%) — ~1040 pairs.
@@ -1674,6 +2041,35 @@ pub const SHIBASWAP_ROUTER:  Address = address!("03f7724180AA6b939894B5Ca4314783
 /// Fraxswap V2 (UniswapV2 fork + TWAMM, 0.3%) — instantaneous quote is plain V2.
 pub const FRAXSWAP_V2_FACTORY: Address = address!("43eC799eAdd63848443E2347C49f5f52e8Fe0F6f");
 pub const FRAXSWAP_V2_ROUTER:  Address = address!("C14d550632db8592D1243Edc8B95b0Ad06703867");
+
+// --- Liquidity Book (Trader Joe / LFJ + Merchant Moe) ---
+// LFJ deploys each LB version at the SAME addresses on every chain
+// (developers.lfj.gg/deployment-addresses, verified on-chain 2026-12-15 via
+// Alchemy eth_call: factory/router/quoter code present, router.getFactory()
+// and quoter.getFactoryV2_1()/getFactoryV2_2() cross-return the factories,
+// getAllLBPairs returns live pairs, pair.getFactory() matches):
+//   V2.2 — Avalanche + Arbitrum (NO code on BSC: legacy-only there).
+//          Pair counts at wiring: Avalanche 46,345 (permissionless spam
+//          long tail; discovery value-filters), Arbitrum 113.
+//   V2.1 — Avalanche (2,072 pairs) + Arbitrum (533) + BSC (147).
+// Merchant Moe (Mantle) runs the V2.2 codebase at its own addresses
+// (factory code size matches LFJ V2.2; quoter.getFactoryV2_2() returns the
+// Moe factory, getFactoryV2_1() is zero; 198 pairs at wiring).
+// Exact leg quotes use the pair's getSwapOut; the LBQuoter is carried for
+// cross-checks. Discovery enumerates factory indices (getLBPairAtIndex),
+// so no deploy block is needed (measured anyway 2026-12-15 via getCode
+// binary search: Avax V2.1 28,371,396 / V2.2 46,536,124, Arb V2.1
+// 77,473,198 / V2.2 220,345,839, BSC V2.1 27,099,333, Mantle Moe
+// 61,742,957).
+pub const LFJ_LB_V22_FACTORY: Address = address!("b43120c4745967fa9b93E79C149E66B0f2D6Fe0c");
+pub const LFJ_LB_V22_ROUTER: Address = address!("18556DA13313f3532c54711497A8FedAC273220E");
+pub const LFJ_LB_V22_QUOTER: Address = address!("9A550a522BBaDFB69019b0432800Ed17855A51C3");
+pub const LFJ_LB_V21_FACTORY: Address = address!("8e42f2F4101563bF679975178e880FD87d3eFd4e");
+pub const LFJ_LB_V21_ROUTER: Address = address!("b4315e873dBcf96Ffd0acd8EA43f689D8c20fB30");
+pub const LFJ_LB_V21_QUOTER: Address = address!("d76019A16606FDa4651f636D9751f500Ed776250");
+pub const MERCHANT_MOE_LB_FACTORY: Address = address!("a6630671775c4EA2743840F9A5016dCf2A104054");
+pub const MERCHANT_MOE_LB_ROUTER: Address = address!("013e138EF6008ae5FDFDE29700e3f2Bc61d21E3a");
+pub const MERCHANT_MOE_LB_QUOTER: Address = address!("501b8AFd35df20f531fF45F6f695793AC3316c85");
 
 // --- Spark / Sky extra instruments (Ethereum) ---
 /// DAI — the legacy Maker stablecoin, bridged to the stable graph via the Maker
@@ -1693,7 +2089,7 @@ pub const DAIUSDS_CONVERTER: Address = address!("3225737a9Bbb6473CB4a45b7244ACa2
 pub const WSTETH_ADDRESS: Address = address!("7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0");
 pub const STETH_ADDRESS:  Address = address!("ae7ab96520DE3A18E5e111B5EaAb095312D7fE84");
 pub const WEETH_ADDRESS:  Address = address!("Cd5fE23C85820F7B72D0926FC9b05b43E359b7ee");
-pub const EETH_ADDRESS:   Address = address!("35fA164735182d8395aB8f76Dd25Ce1bA6b6f9E0");
+pub const EETH_ADDRESS:   Address = address!("35fA164735182de50811E8e2E824cFb9B6118AC2"); // symbol eETH verified 2026-12-15 (prior value had no code)
 // Additional LSTs (rate view exact; on-chain redeem is NOT atomic — RocketPool
 // deposit-pool capacity / Coinbase / Ethena cooldown — so these widen DETECTION;
 // the flash-executable wrappers are wstETH/weETH + the instant-redeem 4626 vaults).
@@ -1721,6 +2117,22 @@ pub const WOUSD_ADDRESS:   Address = address!("D2af830E8CBdFed6CC11Bab697bB25496
 pub const OUSD_ADDRESS:    Address = address!("2A8e1E676Ec238d8A992307B495b45B3fEAa5e86");
 /// MetaMorpho steakhouse USDC vault (6-dec underlying).
 pub const STEAKUSDC_ADDRESS: Address = address!("BEEF01735c132Ada46AA9aA4c54623cAA92A64CB");
+
+/// Aave V3 Pool per chain for aToken linear-leg discovery, or `None` where
+/// not verified. Verified on-chain 2026-12-15: `getReservesList` returns
+/// the chain's known reserves (WETH/USDC/…) and `getReserveData` aToken
+/// addresses answer. The 0x794a… address is Aave's deterministic deployment
+/// shared by Arbitrum/Optimism/Polygon/Avalanche.
+pub fn aave_v3_pool(chain: Chain) -> Option<Address> {
+    match chain {
+        Chain::Ethereum => Some(address!("87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2")),
+        Chain::Arbitrum | Chain::Optimism | Chain::Polygon | Chain::Avalanche => {
+            Some(address!("794a61358D6845594F94dc1db02A252b5b4814aD"))
+        }
+        Chain::Base => Some(address!("A238Dd80C259a72e81d7e4664a9801593F98d1c5")),
+        _ => None,
+    }
+}
 
 /// Uniswap V4 singleton PoolManager (mainnet).
 pub const UNISWAP_V4_POOL_MANAGER: Address = address!("000000000004444c5dc75cB358380D2e3dE08A90");
@@ -1769,6 +2181,9 @@ pub const VELODROME_V2_FACTORY_OP: Address = address!("F1046053aa5682b4F9a81b548
 pub fn velodrome_v2_router(chain: Chain) -> Option<(Address, Address)> {
     match chain {
         Chain::Optimism => Some((VELODROME_V2_ROUTER_OP, VELODROME_V2_FACTORY_OP)),
+        // Ink leaf deployment (verified 2026-12-15: Router.weth() = WETH
+        // predeploy, factory allPoolsLength = 130).
+        Chain::Ink | Chain::Soneium => Some((INK_VELODROME_V2_ROUTER, INK_VELODROME_V2_FACTORY)),
         _ => None,
     }
 }
@@ -1782,6 +2197,9 @@ pub const VELODROME_CL_SWAP_ROUTER_OP: Address = address!("0792a633F0c19c351081C
 pub fn velodrome_cl_router(chain: Chain) -> Option<Address> {
     match chain {
         Chain::Optimism => Some(VELODROME_CL_SWAP_ROUTER_OP),
+        // Ink superchain Slipstream SwapRouter (factory() verified
+        // 2026-12-15 against the Ink CLFactory).
+        Chain::Ink | Chain::Soneium => Some(INK_VELODROME_CL_ROUTER),
         _ => None,
     }
 }
@@ -1801,13 +2219,18 @@ pub fn uniswap_v4_pool_manager(chain: Chain) -> Address {
         Chain::Optimism => OPTIMISM_V4_POOL_MANAGER,
         Chain::Base => BASE_V4_POOL_MANAGER,
         Chain::Arbitrum => ARBITRUM_V4_POOL_MANAGER,
-        Chain::Polygon => address!("67366782805870060151383f4bbff9dab53e5cd6"),
+        Chain::Polygon => POLYGON_V4_POOL_MANAGER,
         // Robinhood Chain V4 PoolManager (chain-specific; verified code present).
         Chain::Robinhood => ROBINHOOD_V4_POOL_MANAGER,
         // Elysium V4 PoolManager (chain-specific; verified code present).
         Chain::Elysium => ELYSIUM_V4_POOL_MANAGER,
         // Arc mainnet V4 PoolManager (chain-specific; verified code present).
         Chain::ArcMainnet => ARC_MAINNET_V4_POOL_MANAGER,
+        // Ink / X Layer share the 0x360e… PoolManager deployment with
+        // Arbitrum (official deployments list; code + owner verified
+        // on-chain 2026-12-15 on both chains).
+        Chain::Ink | Chain::Soneium => INK_UNISWAP_V4_POOL_MANAGER,
+        Chain::XLayer => XLAYER_UNISWAP_V4_POOL_MANAGER,
         _ => UNISWAP_V4_POOL_MANAGER,
     }
 }
@@ -1823,6 +2246,8 @@ pub fn uniswap_v4_quoter(chain: Chain) -> Option<Address> {
         Chain::Base => Some(address!("0d5e0f971ed27fbff6c2837bf31316121532048d")),
         Chain::Arbitrum => Some(address!("3972c00f7ed4885e145823eb7c655375d275a1c5")),
         Chain::Polygon => Some(address!("b3d5c3dfc3a7aebff71895a7191796bffc2c81b9")),
+        // Ink / X Layer (official deployments list; code verified 2026-12-15).
+        Chain::Ink | Chain::XLayer | Chain::Soneium => Some(address!("8928074CA1b241D8Ec02815881c1Af11E8bC5219")),
         _ => None,
     }
 }
@@ -1837,6 +2262,8 @@ pub fn uniswap_v4_state_view(chain: Chain) -> Option<Address> {
         Chain::Base => Some(address!("a3c0c9b65bad0b08107aa264b0f3db444b867a71")),
         Chain::Arbitrum => Some(address!("76fd297e2d437cd7f76d50f01afe6160f86e9990")),
         Chain::Polygon => Some(address!("5ea1bd7974c8a611cbab0bdcafcb1d9cc9b3ba5a")),
+        // Ink / X Layer (official deployments list; code verified 2026-12-15).
+        Chain::Ink | Chain::XLayer | Chain::Soneium => Some(address!("76fd297e2d437cd7f76d50f01afe6160f86e9990")),
         _ => None,
     }
 }
@@ -1850,8 +2277,8 @@ pub const ETHEREUM_DEFAULT_TOKENS: &[Address] = &[
     address!("6B175474E89094C44Da98b954EedeAC495271d0F"), // DAI
     address!("853d955aCEf822Db058eb8505911ED77F175b99e"), // FRAX
     address!("5f98805A474b304359070220257541b992183e21"), // LUSD
-    address!("4c9edd5852cd30587322a59340ebb55a002c8131"), // USDe
-    address!("9D39A5DE30e57443BfF2A8307A412cb2c0076241"), // sUSDe
+    address!("4c9EDD5852cd905f086C759E8383e09bff1E68B3"), // USDe
+    address!("9D39A5DE30e57443BfF2A8307A4256c8797A3497"), // sUSDe
     address!("40D16FC02440358484fe3ED15010074fA0A2688b"), // GHO
     address!("f939E0A03FB0C882d92d6e0ccDEd84945749f82E"), // crvUSD
     address!("6c3ea9036406852006290770bedfc29a99200423"), // pyUSD
@@ -1882,7 +2309,7 @@ pub const ETHEREUM_DEFAULT_TOKENS: &[Address] = &[
 
     // --- Liquid Restaking Tokens (LRT) ---
     address!("35fA164735182de50811E8e2E824cFb9B6118AC2"), // eETH
-    address!("Cd5fE237363C5130022fFf4d1f8923fd5250ff51"), // weETH
+    address!("Cd5fE23C85820F7B72D0926FC9b05b43E359b7ee"), // weETH
     address!("D9A4428b8C9b117E489865455642eB45a5569427"), // pufETH
     address!("A129064133b0f6D65A57b9B3cf3f9973C3317340"), // rsETH
     address!("bf5495E011554ef2230D3287277307a1D0089097"), // ezETH

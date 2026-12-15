@@ -178,7 +178,7 @@ impl PoolDiscovery for UniswapV4OnchainDiscovery {
         if seen.is_empty() {
             tracing::warn!(
                 "onchain_v4: PoolManager {:?} produced ZERO pools scanning [{}, {}] — check from_block ({}) is at/before the first Initialize",
-                self.pool_manager, self.from_block, latest, self.from_block
+                self.pool_manager, start, latest, self.from_block
             );
             return Ok(vec![]);
         }

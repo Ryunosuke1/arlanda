@@ -39,6 +39,9 @@ pub(crate) fn parse_chain() -> Chain {
             "linea" | "59144" => Chain::Linea,
             "sonic" | "146" => Chain::Sonic,
             "scroll" | "534352" => Chain::Scroll,
+            "ink" | "57073" => Chain::Ink,
+            "xlayer" | "x-layer" | "x_layer" | "196" => Chain::XLayer,
+            "soneium" | "1868" => Chain::Soneium,
             _ => Chain::Ethereum,
         })
         .unwrap_or(Chain::Ethereum)
