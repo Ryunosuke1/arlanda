@@ -35,43 +35,59 @@ sol! {
 /// near-exact SEED for a small on-chain verification — replacing a brute-force
 /// size ladder with one formula + a couple of probes.
 ///
+/// Capped linear legs (ERC-4626/PSM/LST mint-redeem, aToken, liquidation,
+/// identity) are the q=0 degenerate Möbius `out = rate·x` up to an input
+/// cap. Cycle profit is then concave piecewise in x with kinks where a
+/// linear leg saturates, so candidates are evaluated at BOTH the interior
+/// stationary point and every cap boundary (the input x at which that leg's
+/// input reaches its cap, solved through the prefix composite) — the max
+/// is the exact optimum of the piecewise model.
+///
 /// Returns `(x_star_wei, predicted_max_profit_wei)` in profit-token units, or
 /// `None` if the cycle isn't profitable at the margin or a leg lacks usable
-/// constant-product reserves (Curve/Sky/Balancer — fall back to a probe ladder).
+/// constant-product reserves (Curve/Balancer — fall back to a probe ladder).
 pub fn analytic_optimal_input(
     cycle: &[TradeInstruction],
     pools: &[AnyPool],
 ) -> Option<(U256, f64)> {
     // Composite Möbius coefficients for out(x) = A·x / (B·x + C); identity start.
     let (mut a, mut b, mut c) = (1.0f64, 0.0f64, 1.0f64);
-    // Hard input cap from any Liquidation leg (`max_debt_to_cover`). Exact when the
-    // liquidation leg is the cycle's first leg (its input == x); otherwise a
-    // conservative bound. Tracked as the min across liquidation legs.
-    let mut cap_on_x: Option<f64> = None;
+    // Cap-boundary candidates: for each capped linear leg, the cycle input x
+    // at which that leg's input reaches its cap. The leg input as a function
+    // of x is the prefix composite `A_pre·x/(B_pre·x + C_pre)`; solving
+    // `= cap` gives `x = cap·C_pre/(A_pre − cap·B_pre)` (no boundary when
+    // the denominator is ≤ 0 — the leg input asymptotes below the cap).
+    let mut cap_boundaries: Vec<f64> = Vec::new();
     // Set when a leg's swap curve is NOT a Möbius transform (a general-weight GAMM
     // pool whose `out(x)` carries a fractional power). The composite Möbius answer
     // is then invalid, so we fall back to a tolerance-bounded numeric optimize of
     // the exact composed cycle. We still run the Möbius loop to (a) reject obvious
     // non-arb cycles and (b) seed the numeric search.
     let mut needs_numeric = false;
-    for (i, leg) in cycle.iter().enumerate() {
+    for leg in cycle.iter() {
         let pool = pools.iter().find(|p| p.metadata().id == leg.pool_id)?;
-        // Liquidation leg: a LINEAR fixed-rate leg `out = rate·x` (no slippage) up to
-        // `max_debt_to_cover`. Möbius (p,q,r)=(rate,0,1) ⇒ A'=rate·A, B'=B, C'=C.
-        if let AnyPool::Liquidation(lp) = pool {
-            let rate = u256_to_f64(lp.rate_e18) / 1e18;
-            if !(rate.is_finite() && rate > 0.0) {
-                return None;
+        // Capped linear leg (mint/redeem, PSM, aToken, liquidation, identity):
+        // `out = rate·x` (no slippage) up to its input cap. Möbius
+        // (p,q,r)=(rate,0,1) ⇒ A'=rate·A, B'=B, C'=C. The cap kink is
+        // recorded as a boundary candidate via the prefix composite.
+        if let (Ok(ti), Ok(to)) = (leg.token_in.as_evm(), leg.token_out.as_evm())
+            && let Some((rate, cap)) = pool.linear_leg(ti, to)
+        {
+            if let Some(cap) = cap {
+                if !(cap.is_finite() && cap > 0.0) {
+                    return None; // zero-cap direction: leg cannot settle
+                }
+                let denom = a - cap * b;
+                if denom > 0.0 {
+                    let x_boundary = cap * c / denom;
+                    if x_boundary.is_finite() && x_boundary > 0.0 {
+                        cap_boundaries.push(x_boundary);
+                    }
+                }
             }
             a *= rate; // q=0, r=1 leave B,C unchanged
             if !(a.is_finite() && b.is_finite() && c.is_finite()) {
                 return None;
-            }
-            if i == 0 {
-                let cap = u256_to_f64(lp.max_debt_to_cover);
-                if cap > 0.0 {
-                    cap_on_x = Some(cap_on_x.map_or(cap, |x| x.min(cap)));
-                }
             }
             continue;
         }
@@ -304,12 +320,14 @@ pub fn analytic_optimal_input(
             continue;
         }
         // Only constant-product / concentrated-liquidity legs are Möbius beyond this.
-        // iZiSwap (DL-AMM) and Maverick (bin AMM) both expose a `reserves()` in the
-        // right form — iZiSwap as V3-style virtual reserves (sqrtPrice·liquidity),
-        // Maverick as CP reserves (pool balances) — so the same CP Möbius local
-        // linearization applies; the exact eth_call Quoter remains the profit gate.
+        // iZiSwap (DL-AMM), Maverick (bin AMM) and Liquidity Book (bin AMM) all
+        // expose a `reserves()` in the right form — iZiSwap as V3-style virtual
+        // reserves (sqrtPrice·liquidity), Maverick as CP reserves (pool
+        // balances), Liquidity Book as virtual reserves at the active-bin
+        // price scaled by bin-window depth — so the same CP Möbius local
+        // linearization applies; the exact eth_call quote remains the profit gate.
         let meta = pool.metadata();
-        if !matches!(meta.dex_type, DexType::UniswapV2 | DexType::UniswapV3 | DexType::UniswapV4 | DexType::IziSwap | DexType::Maverick) {
+        if !matches!(meta.dex_type, DexType::UniswapV2 | DexType::UniswapV3 | DexType::UniswapV4 | DexType::IziSwap | DexType::Maverick | DexType::LiquidityBook) {
             return None;
         }
         let (r0, r1) = pool.reserves();
@@ -340,24 +358,32 @@ pub fn analytic_optimal_input(
     if !(a > c && c > 0.0) {
         return None;
     }
-    // B>0 ⇒ a finite interior optimum (then clamp to the liquidation cap). B==0 ⇒
-    // profit is linear in x (all fixed-rate legs), so it's bounded only by the cap;
-    // without a cap it's unbounded → reject.
-    let x_star = if b > 0.0 {
+    // Candidate inputs: the interior stationary point (B>0) when it lies at
+    // or below the first cap boundary, plus every cap boundary. Profit is
+    // concave piecewise with kinks only at boundaries, and past the first
+    // boundary a saturated leg makes cycle output constant (profit strictly
+    // decreasing), so the max over these candidates is the exact optimum.
+    // B==0 ⇒ all legs linear, profit is linear in x, optimum is a boundary;
+    // without any cap it is unbounded → reject.
+    let first_boundary = cap_boundaries.iter().copied().reduce(f64::min);
+    let mut candidates: Vec<f64> = cap_boundaries.clone();
+    if b > 0.0 {
         let xs = ((a * c).sqrt() - c) / b;
-        if !(xs.is_finite() && xs > 0.0) {
-            return None;
+        if xs.is_finite() && xs > 0.0 && first_boundary.is_none_or(|fb| xs <= fb) {
+            candidates.push(xs);
         }
-        match cap_on_x {
-            Some(cap) => xs.min(cap),
-            None => xs,
-        }
-    } else {
-        match cap_on_x {
-            Some(cap) if cap > 0.0 => cap,
-            _ => return None,
-        }
-    };
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    // Evaluate candidates on the exact (cap-aware) composed cycle. For the
+    // pure Möbius/linear model this equals A·x/(B·x+C) below the first
+    // boundary and the saturated output at/above it.
+    let (x_star, _) = candidates
+        .iter()
+        .map(|&x| (x, cycle_out_exact(cycle, pools, x) - x))
+        .filter(|(_, p)| p.is_finite())
+        .max_by(|u, v| u.1.partial_cmp(&v.1).unwrap_or(std::cmp::Ordering::Equal))?;
     if !(x_star.is_finite() && x_star > 0.0) || x_star >= 1.79e308 {
         return None;
     }
@@ -375,10 +401,7 @@ pub fn analytic_optimal_input(
     // interior (or the cap / a finite-arithmetic guard stops us).
     if needs_numeric {
         let profit_at = |x: f64| -> f64 { cycle_out_exact(cycle, pools, x) - x };
-        let cap_upper = match cap_on_x {
-            Some(cap) if cap > 0.0 => Some(cap),
-            _ => None,
-        };
+        let cap_upper = first_boundary.filter(|cap| *cap > 0.0);
         let lower = (x_star / 64.0).max(1.0);
         // Coarse geometric sweep to bracket the argmax; widen the upper bound and
         // re-sweep while the best sits on the top edge (peak not yet bracketed).
@@ -453,8 +476,7 @@ pub fn analytic_optimal_input(
         let x_wei = U256::from(x_opt.max(1.0) as u128);
         return Some((x_wei, p_opt));
     }
-    let out_star = a * x_star / (b * x_star + c);
-    let profit = out_star - x_star;
+    let profit = cycle_out_exact(cycle, pools, x_star) - x_star;
     if !(profit.is_finite() && profit > 0.0) {
         return None;
     }
@@ -508,6 +530,22 @@ fn cycle_out_exact(cycle: &[TradeInstruction], pools: &[AnyPool], x: f64) -> f64
                 }
                 let in_idx = if sp.assets[0].token == leg.token_in { 0 } else { 1 };
                 amt = sp.quote_out(in_idx, amt.max(0.0) as u128) as f64;
+            }
+            _ if leg.token_in.as_evm().is_ok()
+                && leg.token_out.as_evm().is_ok()
+                && pool
+                    .linear_leg(leg.token_in.as_evm().unwrap(), leg.token_out.as_evm().unwrap())
+                    .is_some() =>
+            {
+                // Capped linear leg: out = rate · min(in, cap). Saturation
+                // (not revert) is the right model here — this function
+                // evaluates candidate sizes, and the optimizer only returns
+                // sizes at/below the first cap boundary.
+                let (rate, cap) = pool
+                    .linear_leg(leg.token_in.as_evm().unwrap(), leg.token_out.as_evm().unwrap())
+                    .unwrap();
+                let eff_in = cap.map_or(amt, |cap| amt.min(cap));
+                amt = rate * eff_in;
             }
             _ => {
                 // CP / V3 / Maverick / iZiSwap local Möbius (matches the seed model).
@@ -1402,4 +1440,114 @@ mod tests {
         assert!((p_star - pred).abs() <= pred.abs() * 1e-2 + 8.0,
             "pred={pred} actual={p_star}");
     }
+    // --- Capped linear (mint/redeem) leg analytic tests ---
+
+    use crate::pools::linear::{LinearKind, LinearPool, LinearRateSource};
+
+    fn linear(id: u8, t0: u8, t1: u8, rate01: f64, cap01: Option<u128>) -> AnyPool {
+        let mut p = LinearPool::new(
+            Chain::Ethereum,
+            Address::repeat_byte(id),
+            LinearKind::Erc4626,
+            LinearRateSource::Erc4626Preview,
+            Address::repeat_byte(t0),
+            Address::repeat_byte(t1),
+            18, 18,
+            [true, true],
+        );
+        p.rate01_e18 = U256::from((rate01 * 1e18) as u128);
+        p.rate10_e18 = U256::from((1e18 / rate01) as u128);
+        p.cap_in[0] = cap01.map(U256::from).unwrap_or(U256::MAX);
+        p.stale = false;
+        AnyPool::Linear(p)
+    }
+
+    /// Linear leg first, cap binds: optimum is exactly the cap boundary, not
+    /// the (much larger) interior stationary point.
+    #[test]
+    fn test_linear_cap_boundary_optimum() {
+        let r: u128 = 1_000_000_000_000_000_000_000; // 1e21
+        let cap: u128 = 4_000_000_000_000_000_000; // 4e18
+        let pools = vec![
+            linear(1, 10, 11, 1.25, Some(cap)), // A→B at 1.25, capped
+            v2(2, 11, 10, r, r),                // B→A balanced CP
+        ];
+        let cycle = vec![leg(1, 10, 11), leg(2, 11, 10)];
+        let (x_star, profit) = analytic_optimal_input(&cycle, &pools)
+            .expect("capped linear cycle must yield an optimum");
+        assert_eq!(x_star, U256::from(cap), "optimum must sit on the cap boundary");
+        // Exact profit at the boundary: CP out of 1.25·cap into balanced pool.
+        let amt = 1.25 * cap as f64;
+        let gamma = 1.0 - pools[1].metadata().fee_ppm as f64 / 1e6;
+        let expect = gamma * r as f64 * amt / (r as f64 + gamma * amt) - cap as f64;
+        assert!((profit - expect).abs() <= expect.abs() * 1e-9 + 1.0,
+            "profit={profit} expect={expect}");
+        assert!(profit > 0.0);
+    }
+
+    /// Linear leg second: boundary is solved through the CP prefix composite
+    /// (leg input = cap), not equated with the cycle input.
+    #[test]
+    fn test_linear_second_leg_boundary() {
+        let r: u128 = 1_000_000_000_000_000_000_000; // 1e21
+        let cap: u128 = 1_000_000_000_000_000_000; // 1e18 of B
+        let pools = vec![
+            v2(1, 10, 11, r, r),                // A→B balanced CP
+            linear(2, 11, 10, 1.10, Some(cap)), // B→A at 1.10, capped
+        ];
+        let cycle = vec![leg(1, 10, 11), leg(2, 11, 10)];
+        let (x_star, profit) = analytic_optimal_input(&cycle, &pools)
+            .expect("capped linear cycle must yield an optimum");
+        // Prefix: in2(x) = γ·r·x/(r+γ·x) = cap ⇒ x = cap·r/(γ·(r−cap)).
+        let gamma = 1.0 - pools[0].metadata().fee_ppm as f64 / 1e6;
+        let x_boundary = cap as f64 * r as f64 / (gamma * (r as f64 - cap as f64));
+        let xs = u256_to_f64(x_star);
+        assert!((xs - x_boundary).abs() <= x_boundary * 1e-9 + 1.0,
+            "x*={xs} boundary={x_boundary}");
+        assert!(profit > 0.0);
+        // Sizing past the boundary cannot help (saturated leg, CP slippage).
+        let p_beyond = cycle_out_exact(&cycle, &pools, 2.0 * xs) - 2.0 * xs;
+        assert!(profit >= p_beyond, "profit={profit} beyond={p_beyond}");
+    }
+
+    /// All-linear cycle (B=0): optimum is the binding cap; without a cap the
+    /// cycle is unbounded and must be rejected.
+    #[test]
+    fn test_all_linear_cycle_cap_optimum() {
+        let cap: u128 = 3_000_000_000_000_000_000;
+        let pools = vec![
+            linear(1, 10, 11, 1.10, Some(cap)),
+            linear(2, 11, 10, 1.0, None),
+        ];
+        let cycle = vec![leg(1, 10, 11), leg(2, 11, 10)];
+        let (x_star, profit) = analytic_optimal_input(&cycle, &pools).unwrap();
+        assert_eq!(x_star, U256::from(cap));
+        assert!((profit - 0.1 * cap as f64).abs() <= cap as f64 * 1e-9 + 1.0);
+
+        let pools_uncapped = vec![
+            linear(1, 10, 11, 1.10, None),
+            linear(2, 11, 10, 1.0, None),
+        ];
+        assert!(analytic_optimal_input(&cycle, &pools_uncapped).is_none(),
+            "uncapped all-linear arb is unbounded → None");
+    }
+
+    /// Cap far above the interior optimum: interior stationary point wins.
+    #[test]
+    fn test_linear_interior_optimum_below_cap() {
+        let r: u128 = 1_000_000_000_000_000_000; // 1e18, shallow CP leg
+        let pools = vec![
+            linear(1, 10, 11, 1.25, Some(10u128.pow(24))),
+            v2(2, 11, 10, r, r),
+        ];
+        let cycle = vec![leg(1, 10, 11), leg(2, 11, 10)];
+        let (x_star, profit) = analytic_optimal_input(&cycle, &pools).unwrap();
+        let xs = u256_to_f64(x_star);
+        assert!(xs < 1e24, "interior optimum below cap, got {xs}");
+        for f in [0.8f64, 1.25] {
+            let pf = cycle_out_exact(&cycle, &pools, f * xs) - f * xs;
+            assert!(profit >= pf - 1.0, "x* not argmax: f={f} profit={profit} pf={pf}");
+        }
+    }
+
 }

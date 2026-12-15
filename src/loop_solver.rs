@@ -16,7 +16,7 @@ pub struct LoopSolverConfig {
 
 impl Default for LoopSolverConfig {
     fn default() -> Self {
-        Self { max_hops: 8, max_candidates: 64, search_budget: 50_000 }
+        Self { max_hops: 8, max_candidates: 256, search_budget: 50_000 }
     }
 }
 
@@ -24,7 +24,7 @@ impl LoopSolverConfig {
     /// Build from env, falling back to the defaults. Lets a run widen/deepen the
     /// cycle search without a rebuild:
     ///   MAX_HOPS         longest cycle to enumerate (default 8)
-    ///   MAX_CANDIDATES   cycles forwarded to on-chain validation (default 64)
+    ///   MAX_CANDIDATES   cycles forwarded to on-chain validation (default 256)
     ///   SEARCH_BUDGET    DFS step budget — higher explores more paths (default 50000)
     /// Bigger values find more/longer cycles but cost CPU per solve (and more revm
     /// validation calls); on fast chains keep the solve under the block time.
