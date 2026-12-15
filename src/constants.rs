@@ -2105,7 +2105,9 @@ pub fn dragon_arb_executor(chain: Chain) -> Option<Address> {
         // immutables): BSC testnet tx 0xcfc67f64..., Fuji tx 0x20baa629....
         // Neither chain has a Uniswap V4 PoolManager, so the V4
         // flash-accounting ArbitrageRouter cannot run there.
-        Chain::BscTestnet => Some(address!("a07f1b10f2ef782d2d810f326a5a7a65fa11a3db")),
+        // Redeployed 2026-12-15 with Kind 4-8 (LB/Fluid/Infinity/Aave/Rocket):
+        // tx 0x034aa4f4..., runtime 15,608 bytes.
+        Chain::BscTestnet => Some(address!("e11a5d941754e36def142fab8c4885c8b58d34cc")),
         Chain::AvalancheFuji => Some(address!("52bff86a7104efc11ba57208ef7d3ea0baeb9121")),
         // Chain::Kaia => Some(...) once deployed on mainnet.
         _ => None,

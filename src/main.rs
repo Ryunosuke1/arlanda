@@ -157,13 +157,30 @@ async fn main() {
     if std::env::var("REVM_SIM").is_ok() {
         match std::env::var("RPC_URL") {
             Ok(rpc) => {
+                // REVM_DRAGON=1: PM-less chains (BSC/...) inject
+                // DragonArbExecutor instead of the V4 ArbitrageRouter.
+                let dragon = std::env::var("REVM_DRAGON").is_ok();
                 let artifact = std::env::var("ROUTER_ARTIFACT").unwrap_or_else(|_| {
-                    "contracts/out/ArbitrageRouter.sol/ArbitrageRouter.json".to_string()
+                    if dragon {
+                        "contracts/out/DragonArbExecutor.sol/DragonArbExecutor.json".to_string()
+                    } else {
+                        "contracts/out/ArbitrageRouter.sol/ArbitrageRouter.json".to_string()
+                    }
                 });
-                match arlanda::executor::router_init_code_from_artifact(&artifact, chain) {
+                let init = if dragon {
+                    arlanda::executor::dragon_init_code_from_artifact(&artifact, chain)
+                } else {
+                    arlanda::executor::router_init_code_from_artifact(&artifact, chain)
+                };
+                match init {
                     Ok(init_code) => {
-                        engine.set_revm_validation(rpc, init_code);
-                        tracing::info!("REVM_SIM enabled: router injected in-revm from {artifact}");
+                        if dragon {
+                            engine.set_revm_validation_dragon(rpc, init_code);
+                        } else {
+                            engine.set_revm_validation(rpc, init_code);
+                        }
+                        tracing::info!("REVM_SIM enabled: {} injected in-revm from {artifact}",
+                            if dragon { "DragonArbExecutor" } else { "router" });
                     }
                     Err(e) => tracing::warn!(
                         "REVM_SIM: cannot build router init_code ({e}) — using RPC validation"
