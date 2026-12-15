@@ -56,6 +56,12 @@ impl UniswapV2FactoryDiscovery {
 }
 
 const BATCH: usize = 200;
+/// Bounded multicall-batch concurrency for every discovery phase. Batches are
+/// independent eth_calls; running them serially made V2 enumeration the scan
+/// bottleneck (BSC: Pancake 109s + Sushi 90s of a 412s scan, 2026-12-15).
+/// 8 in flight spreads over the FallbackLayer endpoints without bursting a
+/// single rate-limited RPC the way unbounded join_all did (Robinhood 2026-11-27).
+const BATCH_CONCURRENCY: usize = 8;
 
 impl PoolDiscovery for UniswapV2FactoryDiscovery {
     async fn discover<P: Provider + Clone + 'static>(&self, provider: &P, chain: Chain) -> Result<Vec<AnyPool>, ArlandaError> {
@@ -97,94 +103,165 @@ impl PoolDiscovery for UniswapV2FactoryDiscovery {
             tracing::info!("onchain_v2: capping to newest {} of {} pairs (ONCHAIN_V2_MAX_POOLS={})", len - start, len, cap);
         }
 
-        // 1. allPairs(i) -> pair addresses (multicall batches).
-        let mut pairs: Vec<Address> = Vec::with_capacity((len - start) as usize);
-        let mut i = start;
-        while i < len {
-            let end = (i + BATCH as u64).min(len);
-            let mut mc = provider.multicall().dynamic();
-            for j in i..end {
-                mc = mc.add_dynamic(IUniswapV2Factory::new(self.factory, provider).allPairs(U256::from(j)));
-            }
-            let res = mc.aggregate().await.map_err(|e| ArlandaError::RpcError(format!("allPairs batch: {}", e)))?;
-            pairs.extend(res);
-            i = end;
-        }
+        // 1. allPairs(i) -> pair addresses (multicall batches, bounded
+        //    concurrency, order preserved). try_aggregate(false): a single
+        //    reverting index drops only itself, not the batch.
+        let t_phase = std::time::Instant::now();
+        let index_chunks: Vec<Vec<u64>> = (start..len)
+            .collect::<Vec<_>>()
+            .chunks(BATCH)
+            .map(|c| c.to_vec())
+            .collect();
+        let n_batches = index_chunks.len();
+        let provider_owned = provider.clone();
+        let factory_addr = self.factory;
+        let pair_chunks = stream::iter(index_chunks)
+            .map(move |chunk| {
+                let provider = provider_owned.clone();
+                async move {
+                    let mut mc = provider.multicall().dynamic();
+                    for &j in &chunk {
+                        mc = mc.add_dynamic(
+                            IUniswapV2Factory::new(factory_addr, &provider).allPairs(U256::from(j)),
+                        );
+                    }
+                    match mc.try_aggregate(false).await {
+                        Ok(results) => results
+                            .into_iter()
+                            .map(|r| r.ok())
+                            .collect::<Vec<Option<Address>>>(),
+                        Err(e) => {
+                            tracing::warn!(
+                                "onchain_v2: allPairs batch failed ({} indices dropped): {}",
+                                chunk.len(), e
+                            );
+                            vec![None; chunk.len()]
+                        }
+                    }
+                }
+            })
+            .buffered(BATCH_CONCURRENCY)
+            .collect::<Vec<Vec<Option<Address>>>>()
+            .await;
+        let pairs: Vec<Address> = pair_chunks.into_iter().flatten().flatten().collect();
+        tracing::info!(
+            "onchain_v2: phase allPairs: {} pairs ({} batches) in {:.2}s",
+            pairs.len(), n_batches, t_phase.elapsed().as_secs_f64()
+        );
 
-        // 2. token0/token1 per pair (multicall batches).
-        let mut tokens: Vec<(Address, Address)> = Vec::with_capacity(pairs.len());
-        for chunk in pairs.chunks(BATCH) {
-            let mut mc0 = provider.multicall().dynamic();
-            let mut mc1 = provider.multicall().dynamic();
-            for &p in chunk {
-                mc0 = mc0.add_dynamic(IUniswapV2Pair::new(p, provider).token0());
-                mc1 = mc1.add_dynamic(IUniswapV2Pair::new(p, provider).token1());
-            }
-            let (r0, r1) = futures::try_join!(mc0.aggregate(), mc1.aggregate())
-                .map_err(|e| ArlandaError::RpcError(format!("token0/token1 batch: {}", e)))?;
-            for (a, b) in r0.into_iter().zip(r1) {
-                tokens.push((a, b));
-            }
-        }
+        // 2. token0/token1 per pair (multicall batches, bounded concurrency).
+        //    try_aggregate(false) both sides; a pair whose token0 or token1
+        //    reverts is dropped alone, never the batch.
+        let t_phase = std::time::Instant::now();
+        let chunks: Vec<Vec<Address>> = pairs.chunks(BATCH).map(|c| c.to_vec()).collect();
+        let n_batches = chunks.len();
+        let provider_owned = provider.clone();
+        let token_chunks = stream::iter(chunks)
+            .map(move |chunk| {
+                let provider = provider_owned.clone();
+                async move {
+                    let mut mc0 = provider.multicall().dynamic();
+                    let mut mc1 = provider.multicall().dynamic();
+                    for &p in &chunk {
+                        mc0 = mc0.add_dynamic(IUniswapV2Pair::new(p, &provider).token0());
+                        mc1 = mc1.add_dynamic(IUniswapV2Pair::new(p, &provider).token1());
+                    }
+                    let (r0, r1) = futures::join!(
+                        mc0.try_aggregate(false),
+                        mc1.try_aggregate(false)
+                    );
+                    match (r0, r1) {
+                        (Ok(t0s), Ok(t1s)) => chunk
+                            .into_iter()
+                            .zip(t0s)
+                            .zip(t1s)
+                            .filter_map(|((pair, t0), t1)| match (t0.ok(), t1.ok()) {
+                                (Some(a), Some(b)) => Some((pair, a, b)),
+                                _ => None,
+                            })
+                            .collect::<Vec<(Address, Address, Address)>>(),
+                        (Err(e), _) | (_, Err(e)) => {
+                            tracing::warn!(
+                                "onchain_v2: token0/token1 batch failed ({} pairs dropped): {}",
+                                chunk.len(), e
+                            );
+                            Vec::new()
+                        }
+                    }
+                }
+            })
+            .buffered(BATCH_CONCURRENCY)
+            .collect::<Vec<Vec<(Address, Address, Address)>>>()
+            .await;
+        let triples: Vec<(Address, Address, Address)> =
+            token_chunks.into_iter().flatten().collect();
+        let token_dropped = pairs.len() - triples.len();
+        tracing::info!(
+            "onchain_v2: phase token0/token1: {} pairs ({} dropped, {} batches) in {:.2}s",
+            triples.len(), token_dropped, n_batches, t_phase.elapsed().as_secs_f64()
+        );
+        let (pairs, tokens): (Vec<Address>, Vec<(Address, Address)>) = triples
+            .into_iter()
+            .map(|(pair, t0, t1)| (pair, (t0, t1)))
+            .unzip();
 
-        // 3. decimals per unique token, via multicall batches (one eth_call per
-        //    BATCH tokens) run with bounded concurrency — NOT one RPC call per
-        //    token fired all at once. The old unbounded `join_all` collapsed on
-        //    rate-limited public RPCs: on Robinhood's V2 factory it dropped
-        //    29,999 of 30,000 pairs (run-robinhood1.log, 2026-11-27) while a
-        //    500-pair diagnostic succeeded 500/500, so the wiring was fine and
-        //    the burst was the fault. A batch that fails (e.g. one token
-        //    without decimals() reverts the whole multicall, or a transient
-        //    429) falls back to per-token calls for just that batch, so the
-        //    old semantics hold: only the failing token's pools are dropped,
-        //    never a whole batch. A failed decimals() still drops the pools
-        //    that use that token rather than defaulting to 18 — a wrong
-        //    default misprices non-18-dec tokens (6-dec USDT etc.) by orders
-        //    of magnitude.
+        // 3. decimals per unique token, multicall batches with bounded
+        //    concurrency (see BATCH_CONCURRENCY). A failed decimals() drops
+        //    the pools using that token rather than defaulting to 18 — a
+        //    wrong default misprices non-18-dec tokens (6-dec USDT etc.) by
+        //    orders of magnitude.
         //
         // Ownership note: everything held across an await here is owned
         // (chunk Vecs, cloned providers) — no `&provider` / `&unique`
         // borrows cross an await, or the `discover` future stops being
         // `Send` and the background-refresh `tokio::spawn` in engine.rs
         // refuses to compile.
-        const DECIMALS_CONCURRENCY: usize = 8;
+        let t_phase = std::time::Instant::now();
         let mut unique: Vec<Address> = tokens.iter().flat_map(|(a, b)| [*a, *b]).collect();
         unique.sort_unstable();
         unique.dedup();
+        let n_unique = unique.len();
         let chunks: Vec<Vec<Address>> =
             unique.chunks(BATCH).map(|c| c.to_vec()).collect();
+        let n_batches = chunks.len();
         let provider_owned = provider.clone();
         let chunk_results = stream::iter(chunks)
             .map(move |chunk| {
                 let provider = provider_owned.clone();
                 async move {
-                    let mut mc = provider.multicall().dynamic();
-                    for &t in &chunk {
-                        mc = mc.add_dynamic(IERC20Dec::new(t, &provider).decimals());
-                    }
-                    match mc.aggregate().await {
-                        Ok(ds) => {
-                            let ds: Vec<u8> = ds;
-                            chunk.into_iter().zip(ds.into_iter().map(Some)).collect::<Vec<_>>()
+                    // try_aggregate(false): a token without decimals() drops
+                    // only itself. The old aggregate()+per-token fallback
+                    // turned one bad token into 200 individual calls — with
+                    // bad tokens scattered (Sushi BSC: 65 pairs dropped),
+                    // most batches took the slow path. A whole-batch
+                    // transport error retries once, then marks the batch
+                    // unknown (pools dropped, same as failed decimals).
+                    for attempt in 0..2 {
+                        let mut mc = provider.multicall().dynamic();
+                        for &t in &chunk {
+                            mc = mc.add_dynamic(IERC20Dec::new(t, &provider).decimals());
                         }
-                        Err(_) => {
-                            // Fall back to per-token calls, bounded, for this batch only.
-                            let fallback_provider = provider.clone();
-                            stream::iter(chunk)
-                                .map(move |t| {
-                                    let provider = fallback_provider.clone();
-                                    async move {
-                                        (t, IERC20Dec::new(t, &provider).decimals().call().await.ok())
-                                    }
-                                })
-                                .buffer_unordered(DECIMALS_CONCURRENCY)
-                                .collect::<Vec<_>>()
-                                .await
+                        match mc.try_aggregate(false).await {
+                            Ok(results) => {
+                                return chunk
+                                    .into_iter()
+                                    .zip(results.into_iter().map(|r| r.ok()))
+                                    .collect::<Vec<(Address, Option<u8>)>>();
+                            }
+                            Err(e) => {
+                                if attempt == 1 {
+                                    tracing::warn!(
+                                        "onchain_v2: decimals batch failed after retry ({} tokens unknown): {}",
+                                        chunk.len(), e
+                                    );
+                                }
+                            }
                         }
                     }
+                    chunk.into_iter().map(|t| (t, None)).collect()
                 }
             })
-            .buffer_unordered(DECIMALS_CONCURRENCY)
+            .buffered(BATCH_CONCURRENCY)
             .collect::<Vec<Vec<(Address, Option<u8>)>>>()
             .await;
         let decimals: HashMap<Address, Option<u8>> =
@@ -205,6 +282,11 @@ impl PoolDiscovery for UniswapV2FactoryDiscovery {
             if let Some(r) = self.router { pool = pool.with_router(r); }
             pools.push(AnyPool::UniswapV2(pool));
         }
+        let decimals_failed = decimals.values().filter(|d| d.is_none()).count();
+        tracing::info!(
+            "onchain_v2: phase decimals: {} unique tokens ({} failed, {} batches) in {:.2}s",
+            n_unique, decimals_failed, n_batches, t_phase.elapsed().as_secs_f64()
+        );
         if dropped > 0 {
             tracing::warn!("onchain_v2: dropped {} pair(s) whose token decimals() failed", dropped);
         }

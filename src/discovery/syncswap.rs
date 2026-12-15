@@ -39,6 +39,7 @@ use alloy::primitives::{Address, U256, Bytes};
 use alloy::providers::Provider;
 use alloy::sol;
 use std::collections::HashMap;
+use futures::stream::{self, StreamExt};
 
 use crate::engine::Chain;
 use crate::errors::ArlandaError;
@@ -92,6 +93,9 @@ const DEFAULT_CLASSIC_FEE_PPM: u32 = 3000; // 0.30%
 const DEFAULT_STABLE_FEE_PPM: u32 = 100; // 0.01%
 
 const BATCH: usize = 100;
+/// Bounded multicall-batch concurrency (mirrors onchain_v2; serial batches
+/// made V2 enumeration the scan bottleneck on BSC, 2026-12-15).
+const BATCH_CONCURRENCY: usize = 8;
 
 /// Discovers SyncSwap classic + stable pools by enumerating the PoolMaster.
 pub struct SyncSwapDiscovery {
@@ -167,119 +171,195 @@ impl PoolDiscovery for SyncSwapDiscovery {
             self.master, count, n_scan, start
         );
 
-        // 1. pool addresses (multicall batches). A failed batch is dropped, not fatal.
-        let mut pools_addrs: Vec<Address> = Vec::with_capacity(n_scan as usize);
-        let mut i = start;
-        while i < count {
-            let end = (i + BATCH as u64).min(count);
-            let mut mc = provider.multicall().dynamic();
-            for j in i..end {
-                mc = mc.add_dynamic(ISyncSwapMaster::new(self.master, provider).pools(U256::from(j)));
-            }
-            match mc.aggregate().await {
-                Ok(res) => pools_addrs.extend(res),
-                Err(e) => tracing::warn!("syncswap: pools() batch [{},{}) dropped: {}", i, end, e),
-            }
-            i = end;
-        }
+        // 1. pool addresses (multicall batches, bounded concurrency, order
+        //    preserved). try_aggregate(false): a reverting index drops only
+        //    itself; a failed batch drops its indices, not fatal.
+        let t_phase = std::time::Instant::now();
+        let index_chunks: Vec<Vec<u64>> = (start..count)
+            .collect::<Vec<_>>()
+            .chunks(BATCH)
+            .map(|c| c.to_vec())
+            .collect();
+        let n_batches = index_chunks.len();
+        let provider_owned = provider.clone();
+        let master_addr = self.master;
+        let addr_chunks = stream::iter(index_chunks)
+            .map(move |chunk| {
+                let provider = provider_owned.clone();
+                async move {
+                    let mut mc = provider.multicall().dynamic();
+                    for &j in &chunk {
+                        mc = mc.add_dynamic(
+                            ISyncSwapMaster::new(master_addr, &provider).pools(U256::from(j)),
+                        );
+                    }
+                    match mc.try_aggregate(false).await {
+                        Ok(results) => results
+                            .into_iter()
+                            .filter_map(|r| r.ok())
+                            .collect::<Vec<Address>>(),
+                        Err(e) => {
+                            tracing::warn!(
+                                "syncswap: pools() batch failed ({} indices dropped): {}",
+                                chunk.len(), e
+                            );
+                            Vec::new()
+                        }
+                    }
+                }
+            })
+            .buffered(BATCH_CONCURRENCY)
+            .collect::<Vec<Vec<Address>>>()
+            .await;
+        let pools_addrs: Vec<Address> = addr_chunks.into_iter().flatten().collect();
+        tracing::info!(
+            "syncswap: phase pools: {} addrs ({} batches) in {:.2}s",
+            pools_addrs.len(), n_batches, t_phase.elapsed().as_secs_f64()
+        );
         if pools_addrs.is_empty() {
             return Ok(vec![]);
         }
 
-        // 2. token0/token1/poolType/getReserves/getSwapFee per pool (multicall
-        // batches, 5 passes per batch). A bad pass drops just that batch.
+        // 2. token0/token1/poolType/getReserves/getSwapFee per pool
+        //    (multicall batches, bounded concurrency, try_aggregate(false)
+        //    per pass: a pool failing any pass drops alone).
         // meta = (addr, t0, t1, pool_type, r0, r1, fee_ppm)
-        let mut metas: Vec<(Address, Address, Address, u16, U256, U256, u32)> =
-            Vec::with_capacity(pools_addrs.len());
-        for batch in pools_addrs.chunks(BATCH) {
-            let mut mc_t0 = provider.multicall().dynamic();
-            let mut mc_t1 = provider.multicall().dynamic();
-            let mut mc_pt = provider.multicall().dynamic();
-            let mut mc_rs = provider.multicall().dynamic();
-            for &addr in batch {
-                mc_t0 = mc_t0.add_dynamic(ISyncSwapPool::new(addr, provider).token0());
-                mc_t1 = mc_t1.add_dynamic(ISyncSwapPool::new(addr, provider).token1());
-                mc_pt = mc_pt.add_dynamic(ISyncSwapPool::new(addr, provider).poolType());
-                mc_rs = mc_rs.add_dynamic(ISyncSwapPool::new(addr, provider).getReserves());
-            }
-            let t0s = match mc_t0.aggregate().await {
-                Ok(v) => v,
-                Err(e) => { tracing::warn!("syncswap: token0 batch dropped: {}", e); continue; }
-            };
-            let t1s = match mc_t1.aggregate().await {
-                Ok(v) => v,
-                Err(e) => { tracing::warn!("syncswap: token1 batch dropped: {}", e); continue; }
-            };
-            let pts = match mc_pt.aggregate().await {
-                Ok(v) => v,
-                Err(e) => { tracing::warn!("syncswap: poolType batch dropped: {}", e); continue; }
-            };
-            let rss = match mc_rs.aggregate().await {
-                Ok(v) => v,
-                Err(e) => { tracing::warn!("syncswap: getReserves batch dropped: {}", e); continue; }
-            };
-
-            // Per-pool getSwapFee (dynamic fee). Pass a zero sender + the in/out
-            // tokens + empty data for the base fee. If the whole fee batch fails we
-            // fall back to per-type defaults rather than dropping the pools.
-            let fees_raw: Option<Vec<u32>> = {
-                let mut mc_fee = provider.multicall().dynamic();
-                for k in 0..batch.len() {
-                    mc_fee = mc_fee.add_dynamic(ISyncSwapPool::new(batch[k], provider).getSwapFee(
-                        Address::ZERO,
-                        t0s[k],
-                        t1s[k],
-                        Bytes::new(),
-                    ));
-                }
-                match mc_fee.aggregate().await {
-                    // getSwapFee returns uint24 (alloy `Uint<24,1>`); widen to u32.
-                    Ok(fs) => Some(fs.iter().map(|f| f.to::<u32>()).collect()),
-                    Err(e) => {
-                        tracing::warn!("syncswap: getSwapFee batch fell back to defaults: {}", e);
-                        None
+        type Meta = (Address, Address, Address, u16, U256, U256, u32);
+        let t_phase = std::time::Instant::now();
+        let chunks: Vec<Vec<Address>> =
+            pools_addrs.chunks(BATCH).map(|c| c.to_vec()).collect();
+        let n_batches = chunks.len();
+        let provider_owned = provider.clone();
+        let meta_chunks = stream::iter(chunks)
+            .map(move |batch| {
+                let provider = provider_owned.clone();
+                async move {
+                    let mut mc_t0 = provider.multicall().dynamic();
+                    let mut mc_t1 = provider.multicall().dynamic();
+                    let mut mc_pt = provider.multicall().dynamic();
+                    let mut mc_rs = provider.multicall().dynamic();
+                    for &addr in &batch {
+                        mc_t0 = mc_t0.add_dynamic(ISyncSwapPool::new(addr, &provider).token0());
+                        mc_t1 = mc_t1.add_dynamic(ISyncSwapPool::new(addr, &provider).token1());
+                        mc_pt = mc_pt.add_dynamic(ISyncSwapPool::new(addr, &provider).poolType());
+                        mc_rs = mc_rs.add_dynamic(ISyncSwapPool::new(addr, &provider).getReserves());
                     }
+                    let (r_t0, r_t1, r_pt, r_rs) = futures::join!(
+                        mc_t0.try_aggregate(false),
+                        mc_t1.try_aggregate(false),
+                        mc_pt.try_aggregate(false),
+                        mc_rs.try_aggregate(false),
+                    );
+                    let (t0s, t1s, pts, rss) = match (r_t0, r_t1, r_pt, r_rs) {
+                        (Ok(a), Ok(b), Ok(c), Ok(d)) => (a, b, c, d),
+                        _ => {
+                            tracing::warn!(
+                                "syncswap: meta batch failed ({} pools dropped)",
+                                batch.len()
+                            );
+                            return Vec::new();
+                        }
+                    };
+                    // Per-pool getSwapFee (dynamic fee): zero sender + in/out
+                    // tokens + empty data for the base fee. Per-pool failure
+                    // falls back to the per-type default, pool kept.
+                    let mut mc_fee = provider.multicall().dynamic();
+                    for k in 0..batch.len() {
+                        let t0 = t0s.get(k).and_then(|r| r.as_ref().ok()).copied().unwrap_or(Address::ZERO);
+                        let t1 = t1s.get(k).and_then(|r| r.as_ref().ok()).copied().unwrap_or(Address::ZERO);
+                        mc_fee = mc_fee.add_dynamic(ISyncSwapPool::new(batch[k], &provider).getSwapFee(
+                            Address::ZERO, t0, t1, Bytes::new(),
+                        ));
+                    }
+                    let fees: Vec<Option<u32>> = match mc_fee.try_aggregate(false).await {
+                        Ok(fs) => fs.into_iter().map(|f| f.ok().map(|v| v.to::<u32>())).collect(),
+                        Err(e) => {
+                            tracing::warn!("syncswap: getSwapFee batch fell back to defaults: {}", e);
+                            vec![None; batch.len()]
+                        }
+                    };
+                    let mut out: Vec<Meta> = Vec::new();
+                    for k in 0..batch.len() {
+                        let (Some(t0), Some(t1), Some(pt), Some(rs)) = (
+                            t0s.get(k).and_then(|r| r.as_ref().ok()).copied(),
+                            t1s.get(k).and_then(|r| r.as_ref().ok()).copied(),
+                            pts.get(k).and_then(|r| r.as_ref().ok()).copied(),
+                            rss.get(k).and_then(|r| r.as_ref().ok()),
+                        ) else {
+                            continue;
+                        };
+                        let fee_ppm = match fees.get(k).copied().flatten() {
+                            Some(f) if f > 0 => f * FEE_RAW_TO_PPM,
+                            _ if pt == POOL_TYPE_STABLE => DEFAULT_STABLE_FEE_PPM,
+                            _ => DEFAULT_CLASSIC_FEE_PPM,
+                        };
+                        out.push((batch[k], t0, t1, pt, rs.reserve0, rs.reserve1, fee_ppm));
+                    }
+                    out
                 }
-            };
+            })
+            .buffered(BATCH_CONCURRENCY)
+            .collect::<Vec<Vec<Meta>>>()
+            .await;
+        let metas: Vec<Meta> = meta_chunks.into_iter().flatten().collect();
+        tracing::info!(
+            "syncswap: phase meta: {} pools ({} batches) in {:.2}s",
+            metas.len(), n_batches, t_phase.elapsed().as_secs_f64()
+        );
 
-            for k in 0..batch.len() {
-                let pt = pts[k];
-                let fee_ppm = match &fees_raw {
-                    Some(fs) if fs[k] > 0 => fs[k] * FEE_RAW_TO_PPM,
-                    _ if pt == POOL_TYPE_STABLE => DEFAULT_STABLE_FEE_PPM,
-                    _ => DEFAULT_CLASSIC_FEE_PPM,
-                };
-                metas.push((batch[k], t0s[k], t1s[k], pt, rss[k].reserve0, rss[k].reserve1, fee_ppm));
-            }
-        }
-
-        // 3. decimals for unique tokens (multicall batches; per-token fallback). A
-        // wrong default would misprice non-18-dec tokens (6-dec USDC.e/USDT) by
-        // orders of magnitude, so a failed decimals() drops the pools using it.
+        // 3. decimals for unique tokens (multicall batches, bounded
+        //    concurrency, try_aggregate(false): a token without decimals()
+        //    drops only itself — no per-token fallback). A wrong default
+        //    would misprice non-18-dec tokens (6-dec USDC.e/USDT) by orders
+        //    of magnitude, so a failed decimals() drops the pools using it.
+        let t_phase = std::time::Instant::now();
         let mut unique: Vec<Address> = metas.iter().flat_map(|m| [m.1, m.2]).collect();
         unique.sort_unstable();
         unique.dedup();
-        let mut decimals: HashMap<Address, u8> = HashMap::new();
-        for batch in unique.chunks(BATCH) {
-            let mut mc = provider.multicall().dynamic();
-            for &t in batch {
-                mc = mc.add_dynamic(IERC20DecSS::new(t, provider).decimals());
-            }
-            match mc.aggregate().await {
-                Ok(ds) => {
-                    for (k, &t) in batch.iter().enumerate() {
-                        decimals.insert(t, ds[k]);
-                    }
-                }
-                Err(_) => {
-                    for &t in batch {
-                        if let Ok(d) = IERC20DecSS::new(t, provider).decimals().call().await {
-                            decimals.insert(t, d);
+        let n_unique = unique.len();
+        let chunks: Vec<Vec<Address>> =
+            unique.chunks(BATCH).map(|c| c.to_vec()).collect();
+        let n_batches = chunks.len();
+        let provider_owned = provider.clone();
+        let dec_chunks = stream::iter(chunks)
+            .map(move |chunk| {
+                let provider = provider_owned.clone();
+                async move {
+                    for attempt in 0..2 {
+                        let mut mc = provider.multicall().dynamic();
+                        for &t in &chunk {
+                            mc = mc.add_dynamic(IERC20DecSS::new(t, &provider).decimals());
+                        }
+                        match mc.try_aggregate(false).await {
+                            Ok(results) => {
+                                return chunk
+                                    .into_iter()
+                                    .zip(results)
+                                    .filter_map(|(t, r)| r.ok().map(|d| (t, d)))
+                                    .collect::<Vec<(Address, u8)>>();
+                            }
+                            Err(e) => {
+                                if attempt == 1 {
+                                    tracing::warn!(
+                                        "syncswap: decimals batch failed after retry ({} tokens unknown): {}",
+                                        chunk.len(), e
+                                    );
+                                }
+                            }
                         }
                     }
+                    Vec::new()
                 }
-            }
-        }
+            })
+            .buffered(BATCH_CONCURRENCY)
+            .collect::<Vec<Vec<(Address, u8)>>>()
+            .await;
+        let decimals: HashMap<Address, u8> =
+            dec_chunks.into_iter().flatten().collect();
+        tracing::info!(
+            "syncswap: phase decimals: {} unique tokens ({} resolved, {} batches) in {:.2}s",
+            n_unique, decimals.len(), n_batches, t_phase.elapsed().as_secs_f64()
+        );
 
         // 4. build pools, dropping dust + decimals-failed + unknown pool types.
         let mut out = Vec::new();
