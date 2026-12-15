@@ -292,8 +292,11 @@ pub(crate) async fn broadcast_cycles_parallel(
         Ok(id) => id,
         Err(e) => { eprintln!("get_chain_id failed: {}", e); return false; }
     };
-    if e2e_testnet && chain_id != 11155111 {
-        eprintln!("E2E_TESTNET requires Sepolia (chain id 11155111), connected to {}", chain_id);
+    // E2E broadcast is testnet-only: refuse any chain id outside the
+    // testnet allowlist (mainnet ids are deliberately absent).
+    const TESTNET_CHAIN_IDS: [u64; 6] = [11155111, 421614, 84532, 11155420, 97, 43113];
+    if e2e_testnet && !TESTNET_CHAIN_IDS.contains(&chain_id) {
+        eprintln!("E2E_TESTNET requires a testnet chain id, connected to {}", chain_id);
         return false;
     }
 
@@ -383,11 +386,14 @@ pub(crate) async fn broadcast_cycles_parallel(
     );
 
     let wprovider = &wprovider;
-    let futs = selected_cycles.iter().map(|&(i, cycle)| {
+    // Nonce by position in the selected set, NOT the original cycle index:
+    // E2E selects one cycle (e.g. index 20) and base_nonce+20 leaves a nonce
+    // gap the tx can never mine through.
+    let futs = selected_cycles.iter().enumerate().map(|(pos, &(i, cycle))| {
         let data = encode_cycle_calldata(
             cycle, pool_info, &v4_keys, deadline, report.profit_token, min_profit,
         );
-        let nonce = base_nonce + i as u64;
+        let nonce = base_nonce + pos as u64;
         async move {
             let tx = TransactionRequest {
                 from: Some(from),
@@ -432,10 +438,26 @@ pub(crate) async fn broadcast_cycles_parallel(
             return false;
         };
         let pre = pre_balance.expect("E2E pre-balance was read");
-        let post = match read_erc20_balance(&wprovider, profit_token, from).await {
-            Ok(balance) => balance,
-            Err(e) => { eprintln!("E2E_TESTNET could not read post-submit balance: {}", e); return false; }
-        };
+        // Public RPCs can lag the receipt: a post-submit balanceOf read
+        // immediately after get_receipt returned the pre-tx balance on
+        // Arbitrum Sepolia (delta 0 despite a landed, profitable tx).
+        // Re-read until it moves or a few attempts pass.
+        let mut post = pre;
+        for attempt in 0..10 {
+            match read_erc20_balance(&wprovider, profit_token, from).await {
+                Ok(balance) => {
+                    post = balance;
+                    if post != pre { break; }
+                }
+                Err(e) => {
+                    if attempt == 9 {
+                        eprintln!("E2E_TESTNET could not read post-submit balance: {}", e);
+                        return false;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
         let realized = post.saturating_sub(pre);
         let within_tolerance = profit_within_tolerance(estimated_profit, realized, tolerance_bps);
         let pools = selected_cycles[0].1.iter()
@@ -575,6 +597,40 @@ pub(crate) fn find_flash_pool(
             .map(|p| (p.metadata().id, false)))
 }
 
+/// All flash-pool candidates, V3 first then V2, deepest profit-token side
+/// first. NOTE: V3 `reserves()` are VIRTUAL (liquidity/sqrtPrice-derived);
+/// a pool whose price is out of range can report a large virtual reserve
+/// while holding ZERO of the token (BSC testnet 2026-12-15: flash borrow
+/// reverted TF). Callers MUST check the pool's actual ERC20 balance before
+/// borrowing — see `broadcast_cycles_kaia`.
+pub(crate) fn find_flash_pools(
+    pools: &[arlanda::pool::AnyPool],
+    profit_token: arlanda::token_id::TokenId,
+    cycle: &[TradeInstruction],
+    need: U256,
+) -> Vec<(Address, bool)> {
+    use arlanda::pool::AnyPool;
+    let in_cycle: std::collections::HashSet<Address> = cycle.iter().map(|l| l.pool_id).collect();
+    let need2 = need.saturating_mul(U256::from(2u64));
+    let side_reserve = |p: &AnyPool| -> Option<U256> {
+        let m = p.metadata();
+        if in_cycle.contains(&m.id) { return None; }
+        let (r0, r1) = p.reserves();
+        if TokenId::evm(m.tokens[0]) == profit_token { Some(r0) }
+        else if TokenId::evm(m.tokens[1]) == profit_token { Some(r1) } else { None }
+    };
+    let mut out: Vec<(Address, bool, U256)> = pools.iter()
+        .filter_map(|p| {
+            let is_v3 = matches!(p, AnyPool::UniswapV3(_));
+            if !is_v3 && !matches!(p, AnyPool::UniswapV2(_)) { return None; }
+            let r = side_reserve(p)?;
+            (r >= need2).then(|| (p.metadata().id, is_v3, r))
+        })
+        .collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+    out.into_iter().map(|(id, is_v3, _)| (id, is_v3)).collect()
+}
+
 /// Execute validated cycles on Kaia/DragonSwap via the V4-independent
 /// `DragonArbExecutor`. Approves the profit token (cycle start token) to the
 /// executor once, then sends one `executeCycle` per cycle sequentially. The
@@ -684,8 +740,25 @@ pub(crate) async fn broadcast_cycles_kaia(
         let start_amount = cycle.first().map(|l| l.amount_in).unwrap_or(U256::ZERO);
         if start_amount.is_zero() { println!("  cycle {}: skipped (zero start)", i); continue; }
         let data = if flash {
-            let Some((pool, is_v3)) = find_flash_pool(&report.pools, profit_token, cycle, start_amount) else {
-                println!("  cycle {}: skipped (no flash pool holding {:?} outside the cycle)", i, profit_token);
+            // Pick the first candidate whose ACTUAL profit-token balance
+            // covers borrow + fee headroom (V3 virtual reserves lie).
+            let mut chosen: Option<(Address, bool)> = None;
+            for (pool, is_v3) in find_flash_pools(&report.pools, profit_token, cycle, start_amount) {
+                let bal_tx = TransactionRequest {
+                    from: Some(from), to: Some(TxKind::Call(profit_token_addr)),
+                    input: TransactionInput::new(IERC20::balanceOfCall { account: pool }.abi_encode().into()),
+                    ..Default::default()
+                };
+                if let Ok(ret) = wprovider.call(bal_tx).await {
+                    let bal = U256::from_be_slice(ret.as_ref());
+                    if bal >= start_amount + start_amount / U256::from(100u64) {
+                        chosen = Some((pool, is_v3));
+                        break;
+                    }
+                }
+            }
+            let Some((pool, is_v3)) = chosen else {
+                println!("  cycle {}: skipped (no flash pool with actual {:?} balance outside the cycle)", i, profit_token);
                 continue;
             };
             println!("  cycle {}: flash {} pool {:?}, borrow {}", i, if is_v3 { "V3" } else { "V2" }, pool, start_amount);

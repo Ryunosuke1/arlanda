@@ -96,6 +96,16 @@ pub enum Chain {
     /// simulate its VM, so detection is off-chain and execution needs a zksolc path.
     Zksync,
     Sepolia,
+    /// Arbitrum Sepolia testnet (chain id 421614).
+    ArbitrumSepolia,
+    /// Base Sepolia testnet (chain id 84532).
+    BaseSepolia,
+    /// OP Sepolia testnet (chain id 11155420).
+    OptimismSepolia,
+    /// BNB Smart Chain testnet (chain id 97).
+    BscTestnet,
+    /// Avalanche Fuji testnet (chain id 43113).
+    AvalancheFuji,
     /// Kaia mainnet (formerly Klaytn; chain id 8217).
     Kaia,
     /// Kaia Kairos testnet (formerly Baobab; chain id 1001).

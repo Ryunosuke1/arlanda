@@ -229,6 +229,19 @@ impl PoolDiscovery for UniswapV3FactoryDiscovery {
         if failed > 0 {
             tracing::warn!("onchain_v3: {} window(s) failed after retries — V3 discovery may be partial", failed);
         }
+        // Seed pools (SEED_V3_POOLS=pool:token0:token1:fee,...) for flagship
+        // pools created before a bounded scan window (testnets with huge
+        // block heights). Caller must verify pool.factory() matches.
+        if let Ok(spec) = std::env::var("SEED_V3_POOLS") {
+            for entry in spec.split(',').filter(|e| !e.trim().is_empty()) {
+                let parts: Vec<&str> = entry.trim().split(':').collect();
+                if parts.len() == 4 {
+                    if let (Ok(pool), Ok(t0), Ok(t1), Ok(fee)) = (
+                        parts[0].parse::<Address>(), parts[1].parse::<Address>(),
+                        parts[2].parse::<Address>(), parts[3].parse::<u32>(),
+                    ) {
+                        seen.entry(pool).or_insert((t0, t1, fee, 0));
+                    }
         if seen.is_empty() {
             // Most likely `from_block` is past the factory deploy (so the scan
             // missed every PoolCreated), not that the DEX is empty. Warn loudly —
@@ -238,6 +251,9 @@ impl PoolDiscovery for UniswapV3FactoryDiscovery {
                 self.factory, self.from_block, latest, self.from_block
             );
             return Ok(vec![]);
+        }
+                }
+            }
         }
         tracing::info!("onchain_v3: factory {:?} -> {} pools from PoolCreated scan", self.factory, seen.len());
 

@@ -590,6 +590,7 @@ pub async fn submit_direct(
     use reqwest::Url;
 
     let signer: PrivateKeySigner = private_key.parse().map_err(|e| format!("PRIVATE_KEY parse: {}", e))?;
+    let signer_addr = signer.address();
     let wallet = EthereumWallet::from(signer);
     let url = Url::parse(rpc_url).map_err(|e| format!("invalid RPC_URL: {}", e))?;
     let provider = ProviderBuilder::new().wallet(wallet).connect_http(url);
@@ -617,6 +618,10 @@ pub async fn submit_direct(
         // cap and the net-of-gas minProfit.
         let probe = ctx.encode_cycle_calldata(cycle, pool_info, deadline, report.profit_token, U256::ZERO);
         let probe_tx = TransactionRequest {
+            // Nonzero caller: multicall refunds profit to msg.sender; an
+            // eth_call/estimate from the zero address reverts on OZ-ERC20
+            // wrapped natives (Arb Sepolia WETH) — Sepolia WETH9 masked it.
+            from: Some(signer_addr),
             to: Some(TxKind::Call(router)),
             input: TransactionInput::new(probe.into()),
             ..Default::default()
@@ -627,6 +632,7 @@ pub async fn submit_direct(
 
         let data = ctx.encode_cycle_calldata(cycle, pool_info, deadline, report.profit_token, min_profit);
         let tx = TransactionRequest {
+            from: Some(signer_addr),
             to: Some(TxKind::Call(router)),
             input: TransactionInput::new(data.into()),
             gas: Some(gas_limit),
@@ -687,13 +693,25 @@ pub async fn optimize_cycle_via_router<P: alloy::providers::Provider>(
         sized[0].amount_in = seed;
         let calldata = ctx.encode_cycle_calldata(&sized, pool_info, DEADLINE, profit_token, U256::ZERO);
         let tx = TransactionRequest {
+            // Nonzero caller: multicall refunds profit to msg.sender; an
+            // eth_call from the zero address reverts on OZ-ERC20 wrapped
+            // natives (Arb Sepolia WETH) — Sepolia WETH9 masked it.
+            from: Some(router),
             to: Some(TxKind::Call(router)),
             input: TransactionInput::new(calldata.into()),
             gas: Some(12_000_000),
             ..Default::default()
         };
         // A revert at this size (unprofitable / minProfit unmet) -> skip it.
-        let Ok(bytes) = provider.call(tx).await else { continue };
+        let bytes = match provider.call(tx).await {
+            Ok(b) => b,
+            Err(e) => {
+                if std::env::var("DEBUG_ROUTER").is_ok() {
+                    tracing::warn!("router validation call reverted (seed={}): {e}", seed);
+                }
+                continue;
+            }
+        };
         let Ok(profit) = IArbitrageRouter::multicallCall::abi_decode_returns(&bytes) else { continue };
         if profit > U256::ZERO && (best.is_none() || profit > best_profit) {
             best_profit = profit;
