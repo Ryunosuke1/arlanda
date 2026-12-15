@@ -504,10 +504,13 @@ fn profit_within_tolerance(estimate: U256, realized: U256, tolerance_bps: u32) -
     difference <= tolerance_amount(estimate, tolerance_bps)
 }
 
-/// Map a validated cycle to `DragonArbExecutor.Leg[]`. Each leg is tagged V2/V3
-/// from `pool_info`, with the chain-appropriate DragonSwap router and (for V3)
-/// the pool fee. Returns `None` if a leg isn't a V2/V3 pool (the executor only
-/// handles those).
+/// Map a validated cycle to `DragonArbExecutor.Leg[]`. Each leg is tagged by
+/// kind from `pool_info`, with the chain-appropriate router and (for V3) the
+/// pool fee. Returns `None` if a leg isn't a pool kind the executor handles
+/// (V2/V3/KLAYswap/Solidly/LiquidityBook). Liquidity Book legs (kind 4) are
+/// the V4-independent path for LB chains without a Uniswap V4 PoolManager
+/// (Avalanche/BSC/Mantle); they require the proposed Kind.LiquidityBook
+/// branch (contracts/src/LiquidityBookLeg.sol) in the deployed executor.
 pub(crate) fn cycle_to_legs(
     cycle: &[TradeInstruction],
     pools: &[arlanda::pool::AnyPool],
@@ -561,7 +564,24 @@ pub(crate) fn cycle_to_legs(
                     fee: alloy::primitives::Uint::<24, 1>::from(if stable { 1u32 } else { 0u32 }),
                 }
             }
-            _ => return None, // executor handles V2/V3/KLAYswap/Solidly
+            // Liquidity Book (LFJ/Merchant Moe): kind 4, router = the pair's
+            // LBRouter, `fee` packs binStep | (version << 16) — binStep is
+            // uint16 and the LBRouter Version enum (V2_1=2, V2_2=3) fits the
+            // remaining byte. Unknown factory → fail closed.
+            DexType::LiquidityBook => {
+                let AnyPool::LiquidityBook(lb) = pool else { return None };
+                let version = arlanda::executor::lb_router_version(lb.factory)?;
+                IDragonArbExecutor::Leg {
+                    kind: 4,
+                    router: lb.router,
+                    tokenIn: token_in,
+                    tokenOut: token_out,
+                    fee: alloy::primitives::Uint::<24, 1>::from(
+                        (lb.bin_step as u32) | ((version as u32) << 16),
+                    ),
+                }
+            }
+            _ => return None, // executor handles V2/V3/KLAYswap/Solidly/LiquidityBook
         };
         legs.push(kaia_leg);
     }

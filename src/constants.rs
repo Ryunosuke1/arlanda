@@ -36,6 +36,20 @@ pub const FLUID_DEX_RESERVES_RESOLVER: Address = address!("05Bd8269A20C472b14824
 pub const PANCAKE_INFINITY_CL_POOL_MANAGER: Address = address!("a0FfB9c1CE1Fe56963B0321B32E7A0302114058b");
 /// PancakeSwap Infinity CLQuoter — same address on BSC + Base.
 pub const PANCAKE_INFINITY_CL_QUOTER: Address = address!("d0737C9762912dD34c3271197E362Aa736Df0926");
+/// PancakeSwap Infinity Vault (custody + flash accounting; the execution
+/// leg locks it directly instead of routing via UniversalRouter/Permit2) —
+/// same address on BSC + Base (official infinity-periphery
+/// `script/config/{bsc,base}-mainnet.json`; code present and
+/// `isAppRegistered(CLPoolManager) == true` re-verified on-chain
+/// 2026-12-15 on both chains).
+pub const PANCAKE_INFINITY_VAULT: Address = address!("238a358808379702088667322f80aC48bAd5e6c4");
+/// Infinity Vault for `chain`, `None` where Infinity CL is not wired.
+pub fn pancake_infinity_vault(chain: Chain) -> Option<Address> {
+    match chain {
+        Chain::Bsc | Chain::Base => Some(PANCAKE_INFINITY_VAULT),
+        _ => None,
+    }
+}
 pub const BSC_PANCAKE_INFINITY_FROM_BLOCK: u64 = 47_214_308;
 /// Conservative pre-launch bound for the Base Infinity Initialize scan
 /// (manager has no code at 30M, code at 33M; launched 2025-07-22).
@@ -59,6 +73,56 @@ pub const ELYSIUM_AERO_CL_FACTORY: Address = address!("efd7a089d3057f05189b05f74
 /// velodrome-finance/superchain-slipstream; 0 pools on Unichain at
 /// verification — wired so future pools are picked up).
 pub const UNICHAIN_VELODROME_CL_FACTORY: Address = address!("718E46d0962A66942E233760a8bd6038Ce54EdCD");
+/// Aero Slipstream SwapRouter — same deterministic address on Ethereum /
+/// Arbitrum / Base / Robinhood (official dromos-labs/metadex-slipstream-
+/// public `deployment-addresses/cl-{ethereum,arbitrum,base,robinhood}.json`;
+/// constructor args are (clFactory, WETH) per chain). Verified on-chain
+/// 2026-12-15 on all four chains: `factory()` returns that chain's Aero
+/// CLFactory above, `WETH9()` the chain WETH, and `exactInputSingle`
+/// eth_call simulations (state-override funded, no broadcast) succeeded in
+/// BOTH directions on a live pool per chain. Elysium's factory also
+/// answers at this address (`factory()` == ELYSIUM_AERO_CL_FACTORY,
+/// `WETH9()` == WHYPE, verified 2026-12-15) — see the Elysium DexEntry.
+pub const AERO_CL_SWAP_ROUTER: Address = address!("9Ee35Bf1bd69a03c6F0393582030fCe8Bb93D418");
+/// Legacy Aerodrome Slipstream generations on Base (aerodrome-finance/
+/// slipstream README): initial / GaugeCaps / GaugesV3 CLFactory, each with
+/// its own single-factory SwapRouter. The Base subgraph mixes pools from
+/// all three (plus the Aero factory above), so execution routing is
+/// resolved per pool by `factory()` — see `slipstream_router_for_factory`.
+pub const BASE_AERO_LEGACY_CL_FACTORY: Address = address!("5e7BB104d84c7CB9B682AaC2F3d509f5F406809A");
+pub const BASE_AERO_LEGACY_CL_ROUTER: Address = address!("BE6D8f0d05cC4be24d5167a3eF062215bE6D18a5");
+pub const BASE_AERO_GAUGECAPS_CL_FACTORY: Address = address!("aDe65c38CD4849aDBA595a4323a8C7DdfE89716a");
+pub const BASE_AERO_GAUGECAPS_CL_ROUTER: Address = address!("cbBb8035cAc7D4B3Ca7aBb74cF7BdF900215Ce0D");
+pub const BASE_AERO_GAUGESV3_CL_FACTORY: Address = address!("f8f2eB4940CFE7d13603DDDD87f123820Fc061Ef");
+pub const BASE_AERO_GAUGESV3_CL_ROUTER: Address = address!("698Cb2b6dd822994581fEa6eA4Fc755d1363A92F");
+/// Legacy Velodrome Slipstream generations on Optimism (velodrome-finance/
+/// slipstream README): initial / GaugesV2 CLFactory + SwapRouter. The OP
+/// subgraph likewise mixes both generations.
+pub const OP_VELO_LEGACY_CL_FACTORY: Address = address!("Cc0bDDB707055e04e497aB22a59c2aF4391cd12F");
+pub const OP_VELO_GAUGESV2_CL_FACTORY: Address = address!("e13Dd1fbA721Aa81a1826D9523AC9BC7d260c879");
+pub const OP_VELO_GAUGESV2_CL_ROUTER: Address = address!("bA3aEe516399388C779463183d00bB579f5041Ca");
+
+/// Slipstream SwapRouter for a pool's CLFactory on `chain`, or `None` when
+/// the factory is unknown/unverified (the execution leg is then skipped —
+/// fail closed, never fall back to a sibling factory's router). This is
+/// the per-pool resolution the subgraph discovery applies via each pool's
+/// on-chain `factory()`; enum-discovered pools carry their DexEntry router
+/// directly. Ink/Soneium Slipstream pools are UniswapV3-typed (router on
+/// the pool via `with_router` in their DexEntry) and do not use this map.
+pub fn slipstream_router_for_factory(chain: Chain, factory: Address) -> Option<Address> {
+    match (chain, factory) {
+        (Chain::Ethereum, ETHEREUM_AERO_CL_FACTORY)
+        | (Chain::Arbitrum, ARBITRUM_AERO_CL_FACTORY)
+        | (Chain::Base, BASE_AERO_CL_FACTORY)
+        | (Chain::Robinhood, ROBINHOOD_AERO_CL_FACTORY) => Some(AERO_CL_SWAP_ROUTER),
+        (Chain::Base, BASE_AERO_LEGACY_CL_FACTORY) => Some(BASE_AERO_LEGACY_CL_ROUTER),
+        (Chain::Base, BASE_AERO_GAUGECAPS_CL_FACTORY) => Some(BASE_AERO_GAUGECAPS_CL_ROUTER),
+        (Chain::Base, BASE_AERO_GAUGESV3_CL_FACTORY) => Some(BASE_AERO_GAUGESV3_CL_ROUTER),
+        (Chain::Optimism, OP_VELO_LEGACY_CL_FACTORY) => Some(VELODROME_CL_SWAP_ROUTER_OP),
+        (Chain::Optimism, OP_VELO_GAUGESV2_CL_FACTORY) => Some(OP_VELO_GAUGESV2_CL_ROUTER),
+        _ => None,
+    }
+}
 
 // --- Ethereum Mainnet ---
 pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
@@ -105,12 +169,11 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
         DexEntry::onchain_v2("shibaswap", SHIBASWAP_FACTORY).with_router(SHIBASWAP_ROUTER),
         DexEntry::onchain_v2("fraxswap_v2", FRAXSWAP_V2_FACTORY).with_router(FRAXSWAP_V2_ROUTER),
         // Fluid DEX T1 (smart collateral/debt) — resolver enumeration +
-        // estimateSwapIn exact quotes. Execution leg not wired.
+        // estimateSwapIn exact quotes; execution via pool swapIn (sentinel 20).
         DexEntry::fluid("fluid_dex", FLUID_DEX_RESERVES_RESOLVER),
         // Aero Slipstream CL (Aerodrome/Velodrome unified deployment) —
-        // CLFactory allPools enumeration. No CL router configured for
-        // execution on Ethereum yet (detection/validation only).
-        DexEntry::aero_slipstream("aero_slipstream", ETHEREUM_AERO_CL_FACTORY),
+        // CLFactory allPools enumeration + verified SwapRouter leg.
+        DexEntry::aero_slipstream("aero_slipstream", ETHEREUM_AERO_CL_FACTORY).with_router(AERO_CL_SWAP_ROUTER),
     ],
 };
 
@@ -161,7 +224,7 @@ pub const ARBITRUM_CONFIG: ChainConfig = ChainConfig {
             .with_router(LFJ_LB_V21_ROUTER),
         // Fluid DEX T1 + Aero Slipstream CL (see Ethereum notes).
         DexEntry::fluid("fluid_dex", FLUID_DEX_RESERVES_RESOLVER),
-        DexEntry::aero_slipstream("aero_slipstream", ARBITRUM_AERO_CL_FACTORY),
+        DexEntry::aero_slipstream("aero_slipstream", ARBITRUM_AERO_CL_FACTORY).with_router(AERO_CL_SWAP_ROUTER),
         DexEntry::linear("linear_mint_redeem"),
     ],
 };
@@ -279,9 +342,9 @@ pub const BASE_CONFIG: ChainConfig = ChainConfig {
         DexEntry::fluid("fluid_dex", FLUID_DEX_RESERVES_RESOLVER),
         // Aero Slipstream (new unified factory) — allPools enumeration;
         // engine dedup absorbs overlap with the Aerodrome subgraph set.
-        DexEntry::aero_slipstream("aero_slipstream", BASE_AERO_CL_FACTORY),
+        DexEntry::aero_slipstream("aero_slipstream", BASE_AERO_CL_FACTORY).with_router(AERO_CL_SWAP_ROUTER),
         // PancakeSwap Infinity CLAMM — CLPoolManager Initialize scan +
-        // CLQuoter exact quotes. Execution leg not wired.
+        // CLQuoter exact quotes; execution via Vault lock + CLPoolManager.swap (sentinel 21).
         DexEntry::pancake_infinity("pancakeswap_infinity_cl", PANCAKE_INFINITY_CL_POOL_MANAGER, PANCAKE_INFINITY_CL_QUOTER, BASE_PANCAKE_INFINITY_FROM_BLOCK),
         DexEntry::linear("linear_mint_redeem"),
     ],
@@ -597,7 +660,12 @@ pub const UNICHAIN_CONFIG: ChainConfig = ChainConfig {
             "EoCvJ5tyMLMJcTnLQwWpjAtPdn74PcrZgzfcT5bYxNBH", None, "V4_SUBGRAPH_URL"),
         // Velodrome Superchain Slipstream (LeafCLPoolFactory) — allPools
         // enumeration; 0 pools at wiring (2026-12-15), future pools are
-        // picked up automatically.
+        // picked up automatically. Execution router NOT wired: the
+        // superchain-leaf SwapRouter candidate (Ink's INK_VELODROME_CL_ROUTER
+        // address) could not be verified on Unichain 2026-12-15 (public +
+        // Alchemy RPCs unreachable from the VM) and with 0 pools there is
+        // nothing to simulate against — wire it only after a `factory()`
+        // match + swap simulation on a live pool.
         DexEntry::aero_slipstream("velodrome_slipstream", UNICHAIN_VELODROME_CL_FACTORY),
     ],
 };
@@ -1082,7 +1150,7 @@ pub const ROBINHOOD_CONFIG: ChainConfig = ChainConfig {
         DexEntry::onchain_v3("goo_exchange", ROBINHOOD_GOO_FACTORY, ROBINHOOD_GOO_QUOTER_V2, ROBINHOOD_GOO_FROM_BLOCK)
             .with_router(ROBINHOOD_GOO_SWAP_ROUTER),
         // Aero Slipstream CL — CLFactory allPools enumeration.
-        DexEntry::aero_slipstream("aero_slipstream", ROBINHOOD_AERO_CL_FACTORY),
+        DexEntry::aero_slipstream("aero_slipstream", ROBINHOOD_AERO_CL_FACTORY).with_router(AERO_CL_SWAP_ROUTER),
         // Uniswap V4 — on-chain PoolManager `Initialize` scan (see
         // ROBINHOOD_V4_FROM_BLOCK). This also surfaces Fables' hooked pools;
         // delta-overriding hooks are skipped unless V4_INCLUDE_HOOKED is set.
@@ -1166,7 +1234,12 @@ pub const ELYSIUM_CONFIG: ChainConfig = ChainConfig {
             .with_quote_by_tick_spacing(),
         // Aero Slipstream CL — CLFactory allPools enumeration (31 pools at
         // wiring). No quoter needed: Slipstream quoting is the local CL
-        // closed form; no CL router for execution on this chain.
+        // closed form. Execution router NOT wired yet: AERO_CL_SWAP_ROUTER
+        // answers on Elysium with `factory()` == ELYSIUM_AERO_CL_FACTORY and
+        // `WETH9()` == WHYPE (verified 2026-12-15), but the exactInputSingle
+        // simulation could not be completed — the public RPC stopped
+        // answering mid-verification. Add `.with_router(AERO_CL_SWAP_ROUTER)`
+        // once a both-directions eth_call sim passes on a live pool.
         DexEntry::aero_slipstream("aero_slipstream", ELYSIUM_AERO_CL_FACTORY),
         // Uniswap V4 — on-chain PoolManager `Initialize` scan. Elysium's
         // DEX volume is mostly V4, so this is the chain's main venue.
@@ -1304,7 +1377,7 @@ pub const BSC_CONFIG: ChainConfig = ChainConfig {
         DexEntry::liquidity_book("traderjoe_lb_v21", LFJ_LB_V21_FACTORY, LFJ_LB_V21_QUOTER)
             .with_router(LFJ_LB_V21_ROUTER),
         // PancakeSwap Infinity CLAMM — CLPoolManager Initialize scan from
-        // its deploy block + CLQuoter exact quotes. Execution not wired.
+        // its deploy block + CLQuoter exact quotes; execution via Vault lock (sentinel 21).
         DexEntry::pancake_infinity("pancakeswap_infinity_cl", PANCAKE_INFINITY_CL_POOL_MANAGER, PANCAKE_INFINITY_CL_QUOTER, BSC_PANCAKE_INFINITY_FROM_BLOCK),
         // Fluid DEX T1 — resolver enumeration + estimateSwapIn quotes.
         DexEntry::fluid("fluid_dex", FLUID_DEX_RESERVES_RESOLVER),
@@ -2039,6 +2112,24 @@ pub fn dragon_arb_executor(chain: Chain) -> Option<Address> {
     }
 }
 
+/// `ArbitrageRouter` (V4 flash-accounting, sentinel 1-23 incl. Liquidity
+/// Book 19 / Fluid 20 / Infinity 21 / Aave 22 / rETH 23) testnet
+/// deployments, redeployed 2026-12-15 from the integrated
+/// contracts/src/ArbitrageRouter.sol (solc 0.8.28, runtime 22,069 bytes).
+/// Sepolia E2E solver-detect -> execute proven same day
+/// (tx 0xb752272b..., estimate == balance delta). Mainnet: NOT deployed;
+/// pass via ARBITRAGE_ROUTER env once deployed there.
+pub fn arbitrage_router_testnet(chain: Chain) -> Option<Address> {
+    match chain {
+        // deploy tx 0xe452ca3a...
+        Chain::Sepolia => Some(address!("cbc4774f83d038d132a75ae7d828bc9f1d08cb86")),
+        Chain::ArbitrumSepolia => Some(address!("87CedD093A36d0a876B0Ea1a90729C6b3982e092")),
+        // deploy tx 0x934ba164...
+        Chain::BaseSepolia => Some(address!("f308d79d45d6b0d0f7d047392e89cbc101ee7382")),
+        _ => None,
+    }
+}
+
 /// DragonSwap V3 QuoterV2 on Kaia (PancakeV3 fork). Same QuoterV2 interface as
 /// Uniswap V3, so the existing `IQuoterV2` ABI works. Verified deployed on-chain.
 pub const DRAGONSWAP_V3_QUOTER_V2: Address = address!("673d88960D320909af24db6eE7665aF223fec060");
@@ -2210,10 +2301,20 @@ pub const WSTETH_ADDRESS: Address = address!("7f39C581F595B53c5cb19bD0b3f8dA6c93
 pub const STETH_ADDRESS:  Address = address!("ae7ab96520DE3A18E5e111B5EaAb095312D7fE84");
 pub const WEETH_ADDRESS:  Address = address!("Cd5fE23C85820F7B72D0926FC9b05b43E359b7ee");
 pub const EETH_ADDRESS:   Address = address!("35fA164735182de50811E8e2E824cFb9B6118AC2"); // symbol eETH verified 2026-12-15 (prior value had no code)
-// Additional LSTs (rate view exact; on-chain redeem is NOT atomic — RocketPool
-// deposit-pool capacity / Coinbase / Ethena cooldown — so these widen DETECTION;
-// the flash-executable wrappers are wstETH/weETH + the instant-redeem 4626 vaults).
+// Additional LSTs. rETH IS router-executable (sentinel 23): mint =
+// WETH.withdraw → RocketDepositPool.deposit{value} (0.05% deposit fee, min
+// 0.01 ETH, max = getMaximumDepositAmount), redeem = rETH.burn → ETH →
+// WETH.deposit, bounded by getTotalCollateral (≈19 wei on 2026-12-15, so the
+// redeem cap refreshes to ~0 until collateral returns). cbETH has NO on-chain
+// mint/redeem (mint/burn are Coinbase-minter-only, verified by eth_call
+// revert "caller is not a minter"; contract holds 0 ETH) — detection only.
 pub const RETH_ADDRESS:   Address = address!("ae78736Cd615f374D3085123A210448E74Fc6393"); // getExchangeRate() 0xe6aa216c
+/// RocketDepositPool — resolved via RocketStorage.getAddress(
+/// keccak256("contract.addressrocketDepositPool")) on 2026-12-15.
+pub const ROCKET_DEPOSIT_POOL: Address = address!("CE15294273CFb9D9b628F4D61636623decDF4fdC");
+/// RocketDAOProtocolSettingsDeposit (getDepositFee/getMinimumDeposit/
+/// getDepositEnabled) — resolved via RocketStorage the same way.
+pub const ROCKET_SETTINGS_DEPOSIT: Address = address!("227BE8dD01DF8ad9BED0178e4F8cEC2996C5c365");
 pub const CBETH_ADDRESS:  Address = address!("Be9895146f7AF43049ca1c1AE358B0541Ea49704"); // exchangeRate() 0x3ba0b9a9
 pub const SUSDE_ADDRESS:  Address = address!("9D39A5DE30e57443BfF2A8307A4256c8797A3497"); // ERC-4626 convertToAssets
 pub const USDE_ADDRESS:   Address = address!("4c9EDD5852cd905f086C759E8383e09bff1E68B3");
@@ -2313,16 +2414,13 @@ pub fn velodrome_v2_router(chain: Chain) -> Option<(Address, Address)> {
 /// fee`). Verified on-chain (code present).
 pub const VELODROME_CL_SWAP_ROUTER_OP: Address = address!("0792a633F0c19c351081CF4B211F68F79bCc9676");
 
-/// Velodrome/Aerodrome Slipstream (CL) SwapRouter for `chain`, or `None`.
-pub fn velodrome_cl_router(chain: Chain) -> Option<Address> {
-    match chain {
-        Chain::Optimism => Some(VELODROME_CL_SWAP_ROUTER_OP),
-        // Ink superchain Slipstream SwapRouter (factory() verified
-        // 2026-12-15 against the Ink CLFactory).
-        Chain::Ink | Chain::Soneium => Some(INK_VELODROME_CL_ROUTER),
-        _ => None,
-    }
-}
+// NOTE: there is deliberately NO chain-level Slipstream router lookup.
+// Base and Optimism each run several Slipstream factory generations with
+// distinct single-factory SwapRouters, so a per-chain router misroutes
+// pools from sibling generations. Resolution is per pool: enum discovery
+// carries the DexEntry router, subgraph discovery resolves via the pool's
+// on-chain `factory()` through `slipstream_router_for_factory`, and
+// Ink/Soneium CL pools carry INK_VELODROME_CL_ROUTER on the pool itself.
 
 /// Uniswap V4 PoolManager per chain. The V4 swap-leg target MUST equal the
 /// address the deployed ArbitrageRouter was constructed with, otherwise the
@@ -2495,4 +2593,51 @@ pub fn default_ethereum_token_set() -> HashSet<crate::token_id::TokenId> {
 /// Helper to build a Subgraph URL from an ID and an API key.
 pub fn build_subgraph_url(id: &str, api_key: &str) -> String {
     format!("https://gateway.thegraph.com/api/{}/subgraphs/id/{}", api_key, id)
+}
+
+#[cfg(test)]
+mod slipstream_router_tests {
+    use super::*;
+
+    #[test]
+    fn aero_factory_router_per_chain() {
+        for (chain, factory) in [
+            (Chain::Ethereum, ETHEREUM_AERO_CL_FACTORY),
+            (Chain::Arbitrum, ARBITRUM_AERO_CL_FACTORY),
+            (Chain::Base, BASE_AERO_CL_FACTORY),
+            (Chain::Robinhood, ROBINHOOD_AERO_CL_FACTORY),
+        ] {
+            assert_eq!(slipstream_router_for_factory(chain, factory), Some(AERO_CL_SWAP_ROUTER));
+        }
+    }
+
+    #[test]
+    fn base_and_op_generations_have_distinct_routers() {
+        // The per-pool point: sibling generations must NOT share a router.
+        let base = [
+            slipstream_router_for_factory(Chain::Base, BASE_AERO_LEGACY_CL_FACTORY),
+            slipstream_router_for_factory(Chain::Base, BASE_AERO_GAUGECAPS_CL_FACTORY),
+            slipstream_router_for_factory(Chain::Base, BASE_AERO_GAUGESV3_CL_FACTORY),
+            slipstream_router_for_factory(Chain::Base, BASE_AERO_CL_FACTORY),
+        ];
+        assert!(base.iter().all(|r| r.is_some()));
+        let mut uniq = base.to_vec();
+        uniq.sort();
+        uniq.dedup();
+        assert_eq!(uniq.len(), 4, "Base generations need 4 distinct routers");
+        assert_ne!(
+            slipstream_router_for_factory(Chain::Optimism, OP_VELO_LEGACY_CL_FACTORY),
+            slipstream_router_for_factory(Chain::Optimism, OP_VELO_GAUGESV2_CL_FACTORY),
+        );
+    }
+
+    #[test]
+    fn unknown_or_cross_chain_factory_fails_closed() {
+        assert_eq!(slipstream_router_for_factory(Chain::Base, Address::ZERO), None);
+        // A factory address is only valid on its own chain.
+        assert_eq!(slipstream_router_for_factory(Chain::Ethereum, BASE_AERO_CL_FACTORY), None);
+        assert_eq!(slipstream_router_for_factory(Chain::Base, ETHEREUM_AERO_CL_FACTORY), None);
+        // Unverified chains stay router-less until verified on-chain.
+        assert_eq!(slipstream_router_for_factory(Chain::Unichain, UNICHAIN_VELODROME_CL_FACTORY), None);
+    }
 }
