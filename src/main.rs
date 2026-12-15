@@ -397,6 +397,18 @@ mod tests {
         assert_eq!(w.target, swap_wrap_sentinel());
         let exp_w: Vec<u8> = (coin0, coin1, coin0, U256::ZERO).abi_encode_params();
         assert_eq!(w.data.as_ref(), exp_w.as_slice());
+
+        // Aave (sentinel 22): (pool, aToken, underlying, tokenIn, amount).
+        let a = encode_aave_call(pool, coin0, coin1, coin1, Some(U256::from(11u64)));
+        assert_eq!(a.target, swap_aave_sentinel());
+        let exp_a: Vec<u8> = (pool, coin0, coin1, coin1, U256::from(11u64)).abi_encode_params();
+        assert_eq!(a.data.as_ref(), exp_a.as_slice());
+
+        // Rocket rETH (sentinel 23): (rETH, WETH, depositPool, tokenIn, amount).
+        let r = encode_rocket_reth_call(coin0, coin1, pool, coin0, None);
+        assert_eq!(r.target, swap_rocket_reth_sentinel());
+        let exp_r: Vec<u8> = (coin0, coin1, pool, coin0, U256::ZERO).abi_encode_params();
+        assert_eq!(r.data.as_ref(), exp_r.as_slice());
     }
 
     /// The contract decodes `_execV4Swap` data as

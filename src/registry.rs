@@ -621,8 +621,11 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                     }
                 }
                 DexFamily::SlipstreamEnum => {
-                    // On-chain CLFactory enumeration (Aero cross-chain).
-                    Some(AnyDiscovery::SlipstreamOnchain(SlipstreamOnchainDiscovery::new(factory)))
+                    // On-chain CLFactory enumeration (Aero cross-chain);
+                    // the DexEntry router (verified per factory) rides
+                    // onto every pool for the execution leg.
+                    Some(AnyDiscovery::SlipstreamOnchain(
+                        SlipstreamOnchainDiscovery::new(factory).with_router(dex.router)))
                 }
                 other => {
                     tracing::warn!("registry: {} skipped — on-chain enumeration not supported for {:?}", dex.name, other);

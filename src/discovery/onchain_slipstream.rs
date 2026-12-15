@@ -55,11 +55,20 @@ const BATCH: usize = 200;
 
 pub struct SlipstreamOnchainDiscovery {
     pub factory: Address,
+    /// Execution-leg SwapRouter for this factory (from the DexEntry).
+    /// `None` = unverified router for this chain/factory: pools are
+    /// detection/validation only and their legs are skipped at encode.
+    pub router: Option<Address>,
 }
 
 impl SlipstreamOnchainDiscovery {
     pub fn new(factory: Address) -> Self {
-        Self { factory }
+        Self { factory, router: None }
+    }
+
+    pub fn with_router(mut self, router: Option<Address>) -> Self {
+        self.router = router;
+        self
     }
 }
 
@@ -179,10 +188,12 @@ impl PoolDiscovery for SlipstreamOnchainDiscovery {
                 decimals.get(&m.token0).copied().flatten(),
                 decimals.get(&m.token1).copied().flatten(),
             ) else { dropped += 1; continue };
-            pools.push(AnyPool::VelodromeSlipstream(VelodromeSlipstreamPool::new(
-                chain, m.pool, m.token0, m.token1, d0, d1,
-                U256::ZERO, 0, 0, m.fee_ppm, m.tick_spacing,
-            )));
+            pools.push(AnyPool::VelodromeSlipstream(
+                VelodromeSlipstreamPool::new(
+                    chain, m.pool, m.token0, m.token1, d0, d1,
+                    U256::ZERO, 0, 0, m.fee_ppm, m.tick_spacing,
+                ).with_router(self.router),
+            ));
         }
         if dropped > 0 {
             tracing::warn!("slipstream: dropped {} pool(s) whose token decimals() failed", dropped);

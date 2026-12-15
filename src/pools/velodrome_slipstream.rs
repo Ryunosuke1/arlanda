@@ -30,13 +30,27 @@ pub struct VelodromeSlipstreamPool {
     /// CL tick spacing — Velodrome's CL SwapRouter keys swaps by `tickSpacing`
     /// (not `fee` like Uniswap V3). Needed for the execution leg.
     pub tick_spacing: i32,
+    /// Execution-leg SwapRouter for THIS pool's CLFactory. Slipstream runs
+    /// several factory generations per chain (Base legacy x3 + Aero, OP
+    /// legacy x2), each with its own single-factory SwapRouter, so the
+    /// router must be resolved per pool (by factory), never per chain —
+    /// a chain-level router silently routes a pool through a sibling
+    /// factory's same-pair/tickSpacing pool. `None` = unknown factory /
+    /// unverified router: the leg is skipped at encode time (fail closed).
+    pub router: Option<Address>,
     pub stale: bool,
 }
 
 impl VelodromeSlipstreamPool {
     #[allow(clippy::too_many_arguments)] // pool constructor needs all fields; a builder would add indirection without clarity gain
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, sqrt_price_x96: U256, liquidity: u128, tick: i32, fee_ppm: u32, tick_spacing: i32) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_ppm, tick_spacing, stale: false }
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, sqrt_price_x96, liquidity, tick, fee_ppm, tick_spacing, router: None, stale: false }
+    }
+
+    /// Attach the execution-leg SwapRouter resolved for this pool's factory.
+    pub fn with_router(mut self, router: Option<Address>) -> Self {
+        self.router = router;
+        self
     }
 
     pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
@@ -159,6 +173,7 @@ mod tests {
             tick: 0,
             fee_ppm,
             tick_spacing: 100,
+            router: None,
             token0_decimals: 18,
             token1_decimals: 18,
             chain: crate::engine::Chain::Ethereum,
