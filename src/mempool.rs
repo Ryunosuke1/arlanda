@@ -125,7 +125,7 @@ pub async fn run_mempool_backrun<P>(
     let ws = match ProviderBuilder::new().connect_ws(WsConnect::new(ws_url.clone())).await {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("mempool: WS connect failed at {}: {}", ws_url, e);
+            eprintln!("mempool: WS connect failed at {}: {}", crate::redact_endpoint(&ws_url), e);
             return;
         }
     };

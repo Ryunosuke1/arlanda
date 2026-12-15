@@ -158,7 +158,7 @@ impl PoolDiscovery for MessariV3Discovery {
             skip += page;
         }
 
-        tracing::info!("messari_v3: {} pools from {} ({:?})", pools.len(), self.subgraph_url, chain);
+        tracing::info!("messari_v3: {} pools from {} ({:?})", pools.len(), crate::redact_endpoint(&self.subgraph_url), chain);
         Ok(pools)
     }
 }

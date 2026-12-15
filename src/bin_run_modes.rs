@@ -31,11 +31,7 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
     let tick_secs: u64 = std::env::var("WS_TICK_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
 
     // Log scheme+host only: WS URLs routinely embed the API key in the path.
-    let ws_host = ws_url
-        .split("://")
-        .nth(1)
-        .map(|rest| rest.split('/').next().unwrap_or(rest))
-        .unwrap_or("<unparsable>");
+    let ws_host = arlanda::redact_endpoint(&ws_url);
     println!("\n=== WebSocket log-subscription mode: {} ===", ws_host);
 
     // Bound + retry the connect: a half-dead endpoint left `connect_ws`
