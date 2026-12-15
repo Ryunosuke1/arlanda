@@ -39,6 +39,7 @@ impl CosmosLcdClient {
     /// number of times with a short linear backoff.
     pub async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ArlandaError> {
         let url = format!("{}{}", self.base, path);
+        let shown = crate::redact_endpoint(&url);
         let mut last_err: Option<String> = None;
         for attempt in 0..MAX_ATTEMPTS {
             // `rate_limited` (429 / 5xx / timeout) backs off harder so a public
@@ -51,14 +52,14 @@ impl CosmosLcdClient {
                         return resp
                             .json::<T>()
                             .await
-                            .map_err(|e| ArlandaError::RpcError(format!("lcd decode {url}: {e}")));
+                            .map_err(|e| ArlandaError::RpcError(format!("lcd decode {shown}: {}", e.without_url())));
                     }
                     rate_limited = status.as_u16() == 429 || status.is_server_error();
-                    last_err = Some(format!("lcd status {url}: HTTP {status}"));
+                    last_err = Some(format!("lcd status {shown}: HTTP {status}"));
                 }
                 Err(e) => {
                     rate_limited = e.is_timeout();
-                    last_err = Some(format!("lcd get {url}: {e}"));
+                    last_err = Some(format!("lcd get {shown}: {}", e.without_url()));
                 }
             }
             if attempt + 1 < MAX_ATTEMPTS {
@@ -70,7 +71,7 @@ impl CosmosLcdClient {
             }
         }
         Err(ArlandaError::RpcError(
-            last_err.unwrap_or_else(|| format!("lcd get {url}: unknown error")),
+            last_err.unwrap_or_else(|| format!("lcd get {shown}: unknown error")),
         ))
     }
 

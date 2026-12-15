@@ -130,7 +130,7 @@ impl PoolDiscovery for UniswapV3Discovery {
             // Schema probe: this subgraph has no `totalValueLockedUSD` — retry the
             // same page in minimal mode (id cursor only, no USD filter).
             if !minimal && response_text.contains("totalValueLockedUSD") && response_text.contains("rror") {
-                tracing::info!("v3 subgraph {} lacks totalValueLockedUSD — using minimal schema (id cursor, no USD filter)", self.subgraph_url);
+                tracing::info!("v3 subgraph {} lacks totalValueLockedUSD — using minimal schema (id cursor, no USD filter)", crate::redact_endpoint(&self.subgraph_url));
                 minimal = true;
                 continue;
             }
