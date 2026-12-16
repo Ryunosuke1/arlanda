@@ -98,6 +98,74 @@ pub fn redact_endpoint(url: &str) -> String {
     }
 }
 
+/// Parse the WebSocket endpoint list for the log subscription:
+/// `WS_RPC_URLS` (comma-separated, entries trimmed, empties dropped) wins;
+/// else the legacy single `WS_RPC_URL`; else `ws://localhost:8545`.
+/// A list that is set but empty after trimming counts as unset, so a stray
+/// `WS_RPC_URLS=` cannot silently disable the legacy variable. The result is
+/// never empty.
+pub fn parse_ws_urls(list: Option<&str>, single: Option<&str>) -> Vec<String> {
+    if let Some(list) = list {
+        let urls: Vec<String> = list
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !urls.is_empty() {
+            return urls;
+        }
+    }
+    if let Some(single) = single {
+        let single = single.trim();
+        if !single.is_empty() {
+            return vec![single.to_string()];
+        }
+    }
+    vec!["ws://localhost:8545".to_string()]
+}
+
+/// [`parse_ws_urls`] from the process environment (`WS_RPC_URLS` /
+/// `WS_RPC_URL`).
+pub fn resolve_ws_urls() -> Vec<String> {
+    parse_ws_urls(
+        std::env::var("WS_RPC_URLS").ok().as_deref(),
+        std::env::var("WS_RPC_URL").ok().as_deref(),
+    )
+}
+
+/// Round-robin cursor over the WS endpoint list. `next` is the endpoint to
+/// try FIRST on the next (re)connect; [`advance_past`](Self::advance_past)
+/// moves it past an endpoint that just succeeded (so a later disconnect
+/// reconnects to the *next* endpoint, not the one that died) or just failed
+/// (so the retry loop moves on instead of hammering a dead provider).
+#[derive(Debug, Clone)]
+pub struct WsEndpointRotation {
+    len: usize,
+    next: usize,
+}
+
+impl WsEndpointRotation {
+    pub fn new(len: usize) -> Self {
+        Self { len: len.max(1), next: 0 }
+    }
+
+    /// Endpoint indices in the order they should be tried, starting at the
+    /// cursor and wrapping once: every endpoint exactly once.
+    pub fn order(&self) -> Vec<usize> {
+        (0..self.len).map(|i| (self.next + i) % self.len).collect()
+    }
+
+    /// Index that will be tried first on the next (re)connect.
+    pub fn next_index(&self) -> usize {
+        self.next
+    }
+
+    /// Move the cursor to the endpoint after `idx` (wrapping).
+    pub fn advance_past(&mut self, idx: usize) {
+        self.next = (idx + 1) % self.len;
+    }
+}
+
 /// A configured retry/backoff transport layer for HTTP RPC clients. Attach it to
 /// an `alloy` RPC client so transient `429`/timeout responses back off and retry
 /// instead of failing the call (important for the revm lazy-fork burst and for
@@ -496,7 +564,7 @@ fn pin_request(
 
 #[cfg(test)]
 mod block_pin_tests {
-    use super::{pin_request, redact_endpoint};
+    use super::{parse_ws_urls, pin_request, redact_endpoint, WsEndpointRotation};
     use alloy_json_rpc::{Id, Request};
 
     fn req(method: &str, params: serde_json::Value) -> alloy_json_rpc::SerializedRequest {
@@ -540,6 +608,41 @@ mod block_pin_tests {
         );
         assert_eq!(redact_endpoint("ws://localhost:8545"), "ws://localhost:8545");
         assert_eq!(redact_endpoint("not a url SECRET"), "<unparsable endpoint>");
+    }
+
+    #[test]
+    fn parse_ws_urls_list_trims_and_drops_empties() {
+        assert_eq!(
+            parse_ws_urls(Some(" wss://a.example/v2/K , ,wss://b.example, "), Some("wss://legacy.example")),
+            vec!["wss://a.example/v2/K".to_string(), "wss://b.example".to_string()]
+        );
+    }
+
+    #[test]
+    fn parse_ws_urls_fallbacks() {
+        // Unset list → legacy single; unset both → localhost default.
+        assert_eq!(parse_ws_urls(None, Some(" wss://legacy.example ")), vec!["wss://legacy.example"]);
+        assert_eq!(parse_ws_urls(None, None), vec!["ws://localhost:8545"]);
+        // Set-but-empty list/single count as unset, never an empty result.
+        assert_eq!(parse_ws_urls(Some(" , ,"), Some("wss://legacy.example")), vec!["wss://legacy.example"]);
+        assert_eq!(parse_ws_urls(Some(""), Some("  ")), vec!["ws://localhost:8545"]);
+    }
+
+    #[test]
+    fn ws_rotation_order_and_advance() {
+        let mut r = WsEndpointRotation::new(3);
+        assert_eq!(r.order(), vec![0, 1, 2]);
+        // Endpoint 0 died / failed → next attempt starts at 1, wraps once.
+        r.advance_past(0);
+        assert_eq!(r.next_index(), 1);
+        assert_eq!(r.order(), vec![1, 2, 0]);
+        // Success on the last endpoint wraps the cursor to the first.
+        r.advance_past(2);
+        assert_eq!(r.order(), vec![0, 1, 2]);
+        // Single endpoint: rotation is a no-op (legacy behaviour).
+        let mut one = WsEndpointRotation::new(1);
+        one.advance_past(0);
+        assert_eq!(one.order(), vec![0]);
     }
 
     #[test]

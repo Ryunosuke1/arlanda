@@ -572,6 +572,106 @@ where
     Ok(futures::stream::select_all(streams).boxed())
 }
 
+/// Merged scoped-log stream returned by [`subscribe_scoped_logs`].
+type WsLogStream =
+    std::pin::Pin<Box<dyn futures::Stream<Item = alloy::rpc::types::Log> + Send>>;
+
+/// One live WS session: the provider (kept for same-endpoint resubscribe on
+/// the catch-up path), its merged log stream, and which endpoint it is.
+struct WsSession {
+    provider: alloy::providers::RootProvider,
+    stream: WsLogStream,
+    idx: usize,
+}
+
+/// Strip any verbatim copy of `url` (which may embed an API key) out of an
+/// error string before it reaches a log; the redacted host form replaces it.
+fn scrub_endpoint(url: &str, msg: String) -> String {
+    if url.is_empty() {
+        msg
+    } else {
+        msg.replace(url, &crate::redact_endpoint(url))
+    }
+}
+
+/// One connect+subscribe attempt against endpoint `idx`. Both stages are
+/// time-bounded (connect by `connect_timeout`, subscribe inside
+/// [`subscribe_scoped_logs`]) so a half-dead endpoint fails over instead of
+/// parking the caller. Errors name the endpoint by index + redacted host.
+#[allow(clippy::too_many_arguments)]
+async fn try_ws_endpoint(
+    idx: usize,
+    urls: &[String],
+    addrs: &[Address],
+    pool_ids: &[B256],
+    pool_manager: Address,
+    chunk: usize,
+    connect_timeout: Duration,
+) -> Result<WsSession, String> {
+    use alloy::providers::{ProviderBuilder, WsConnect};
+    let url = &urls[idx];
+    let label = format!("endpoint {}/{} {}", idx + 1, urls.len(), crate::redact_endpoint(url));
+    // Fillers disabled: this provider only subscribes, and the plain
+    // RootProvider type lets sessions be stored/swapped on rotation.
+    let provider = match tokio::time::timeout(
+        connect_timeout,
+        ProviderBuilder::new().disable_recommended_fillers().connect_ws(WsConnect::new(url.clone())),
+    )
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(e)) => return Err(format!("{label}: connect failed: {}", scrub_endpoint(url, e.to_string()))),
+        Err(_) => return Err(format!("{label}: connect timed out after {connect_timeout:?}")),
+    };
+    match subscribe_scoped_logs(&provider, addrs, pool_ids, pool_manager, chunk).await {
+        Ok(stream) => {
+            tracing::info!("WS connected + subscribed via {label}");
+            Ok(WsSession { provider, stream, idx })
+        }
+        Err(e) => Err(format!("{label}: subscribe failed: {}", scrub_endpoint(url, e.to_string()))),
+    }
+}
+
+/// Reconnect after a disconnect, rotating endpoints: each failure advances
+/// the cursor so the next try hits the *next* endpoint (never re-hammering
+/// the one that just died), with exponential backoff between tries. Loops
+/// until a session is established; `ws_active` stays false throughout, so
+/// ticks keep polling. On success the cursor sits past the live endpoint,
+/// so the NEXT disconnect starts from its successor.
+#[allow(clippy::too_many_arguments)]
+async fn reconnect_ws_rotating(
+    urls: &[String],
+    rotation: &mut crate::WsEndpointRotation,
+    addrs: &[Address],
+    pool_ids: &[B256],
+    pool_manager: Address,
+    chunk: usize,
+    connect_timeout: Duration,
+    backoff_secs: &mut u64,
+) -> WsSession {
+    loop {
+        let idx = rotation.next_index();
+        match try_ws_endpoint(idx, urls, addrs, pool_ids, pool_manager, chunk, connect_timeout).await {
+            Ok(session) => {
+                rotation.advance_past(idx);
+                tracing::info!(
+                    "WS reconnected via endpoint {}/{} {}; catching up",
+                    idx + 1,
+                    urls.len(),
+                    crate::redact_endpoint(&urls[idx])
+                );
+                return session;
+            }
+            Err(e) => {
+                tracing::warn!("WS reconnect attempt failed ({e}); retrying in {}s", backoff_secs);
+                rotation.advance_past(idx);
+                tokio::time::sleep(Duration::from_secs(*backoff_secs)).await;
+                *backoff_secs = (*backoff_secs * 2).min(60);
+            }
+        }
+    }
+}
+
 /// Apply a single Sync/Swap log to the matching pool in `pools`. Returns the
 /// updated pool's `metadata().id` (the key used by the warm-cache eviction set),
 /// or `None` if no pool matched. Shared by the polling (`refresh_via_logs`) and
@@ -1215,8 +1315,10 @@ impl<P: Provider + Clone + 'static> Engine<P> {
     }
 
     /// Spawn a **WebSocket** log subscription that keeps the cached topology
-    /// fresh in real time (push, not poll). `ws_provider` must be a pubsub-capable
-    /// provider (built with `ProviderBuilder::new().on_ws(WsConnect::new(url))`).
+    /// fresh in real time (push, not poll). `ws_urls` is the endpoint list to
+    /// rotate over (see [`crate::resolve_ws_urls`]: `WS_RPC_URLS`, else legacy
+    /// `WS_RPC_URL`, else localhost); a single-element list is the legacy
+    /// behaviour.
     ///
     /// While running, `find_best_route_async` skips its own log polling and reads
     /// the continuously-updated topology directly — the lowest-latency path.
@@ -1229,23 +1331,24 @@ impl<P: Provider + Clone + 'static> Engine<P> {
     /// ended immediately), so the scoping is load-bearing, not an optimization.
     ///
     /// On disconnect the task clears `ws_active` (ticks fall back to polling
-    /// `refresh_via_logs`), then reconnects with exponential backoff; after
-    /// resubscribing it catches up via a diff `eth_getLogs` from `last_block`
-    /// before marking `ws_active` again, so no gap is silently skipped.
+    /// `refresh_via_logs`), then reconnects with exponential backoff starting
+    /// from the *next* endpoint in rotation (each failed try advances again,
+    /// so a dead provider is never re-hammered); after resubscribing it
+    /// catches up via a diff `eth_getLogs` from `last_block` before marking
+    /// `ws_active` again, so no gap is silently skipped. A catch-up failure
+    /// alone does NOT rotate endpoints — it is an HTTP-side problem, and the
+    /// resubscribe on that path stays on the current endpoint; only if that
+    /// resubscribe also fails (a WS-layer failure) does rotation kick in.
     ///
     /// Discovers + does an initial full refresh first, then streams Sync/Swap
     /// events and applies each to the shared cache. The task aborts when the
     /// returned handle is dropped.
-    pub async fn spawn_log_subscription<W>(
+    pub async fn spawn_log_subscription(
         self: Arc<Self>,
-        ws_provider: W,
+        ws_urls: Vec<String>,
         chain: Chain,
         profit_token: TokenId,
     ) -> Result<tokio::task::JoinHandle<()>, ArlandaError>
-    where
-        // Fully-qualified `core::marker::Sync` — the bare `Sync` is shadowed by
-        // the `Sync` event struct generated by the sol! macro above.
-        W: Provider + Clone + Send + core::marker::Sync + 'static,
     {
         // Ensure topology exists + is fully refreshed before streaming deltas.
         {
@@ -1304,15 +1407,80 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             addrs.len().div_ceil(chunk) + pool_ids.len().div_ceil(chunk)
         );
 
-        // First subscribe is synchronous so a bad endpoint fails fast here,
-        // preserving the historical error surface for the caller.
-        let first_stream =
-            subscribe_scoped_logs(&ws_provider, &addrs, &pool_ids, pool_manager, chunk).await?;
+        // First connect+subscribe is synchronous so bad endpoints fail fast
+        // here, preserving the historical error surface for the caller.
+        // Endpoints are tried in rotation order; a connect failure/timeout or
+        // a subscribe failure (e.g. subscription cap) moves to the NEXT
+        // endpoint immediately — no backoff between endpoints, that would
+        // only delay failover. `WS_CONNECT_ATTEMPTS` (default 5) is the TOTAL
+        // attempt budget for this initial phase, floored at the endpoint
+        // count so every endpoint is tried at least once; the 1s→16s backoff
+        // applies only between full rounds. With one endpoint this is exactly
+        // the legacy retry loop. `WS_CONNECT_TIMEOUT_SECS` (default 30)
+        // bounds each connect (a half-dead endpoint once parked startup
+        // ~10 min, BSC/Alchemy 2026-12-15).
+        let ws_urls = if ws_urls.is_empty() {
+            vec!["ws://localhost:8545".to_string()]
+        } else {
+            ws_urls
+        };
+        let connect_timeout = Duration::from_secs(
+            std::env::var("WS_CONNECT_TIMEOUT_SECS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .filter(|&n| n > 0)
+                .unwrap_or(30),
+        );
+        let connect_attempts: u32 = std::env::var("WS_CONNECT_ATTEMPTS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(5);
+        let budget = connect_attempts.max(ws_urls.len() as u32);
+        let mut rotation = crate::WsEndpointRotation::new(ws_urls.len());
+        let order = rotation.order();
+        let mut first: Option<WsSession> = None;
+        let mut failures: Vec<String> = Vec::new();
+        let mut backoff = Duration::from_secs(1);
+        for attempt in 1..=budget {
+            let idx = order[((attempt - 1) as usize) % order.len()];
+            match try_ws_endpoint(
+                idx, &ws_urls, &addrs, &pool_ids, pool_manager, chunk, connect_timeout,
+            )
+            .await
+            {
+                Ok(session) => {
+                    rotation.advance_past(idx);
+                    first = Some(session);
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!("WS initial attempt {attempt}/{budget} failed: {e}");
+                    failures.push(e);
+                }
+            }
+            if attempt < budget && (attempt as usize) % order.len() == 0 {
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(16));
+            }
+        }
+        let first = match first {
+            Some(session) => session,
+            None => {
+                return Err(ArlandaError::RpcError(format!(
+                    "WS connect/subscribe failed on all {} endpoint(s) after {budget} attempt(s): {}",
+                    ws_urls.len(),
+                    failures.join("; ")
+                )));
+            }
+        };
 
         let engine = self.clone();
         let task = tokio::spawn(async move {
             use futures::StreamExt;
-            let mut stream = first_stream;
+            let mut ws_provider = first.provider;
+            let mut current_idx = first.idx;
+            let mut stream = first.stream;
             let mut backoff_secs: u64 = 1;
             let mut received: u64 = 0;
             let mut applied: u64 = 0;
@@ -1343,8 +1511,28 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                         {
                             Ok(s) => stream = s,
                             Err(e) => {
-                                tracing::warn!("WS resubscribe failed ({e})");
-                                continue;
+                                // The catch-up failure itself did not rotate
+                                // (HTTP-side; resubscribe above stayed on the
+                                // current endpoint). But the resubscribe
+                                // failing is a WS-layer failure — the provider
+                                // is likely dead — so reconnect rotating from
+                                // the next endpoint instead of retrying it
+                                // forever. The cursor already sits past
+                                // `current_idx` from when it connected.
+                                tracing::warn!(
+                                    "WS resubscribe on endpoint {}/{} {} failed ({e}); reconnecting via next endpoint",
+                                    current_idx + 1,
+                                    ws_urls.len(),
+                                    crate::redact_endpoint(&ws_urls[current_idx])
+                                );
+                                let session = reconnect_ws_rotating(
+                                    &ws_urls, &mut rotation, &addrs, &pool_ids,
+                                    pool_manager, chunk, connect_timeout, &mut backoff_secs,
+                                )
+                                .await;
+                                ws_provider = session.provider;
+                                current_idx = session.idx;
+                                stream = session.stream;
                             }
                         }
                         continue;
@@ -1353,7 +1541,10 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 engine.incremental.lock().await.ws_active = true;
                 backoff_secs = 1;
                 tracing::info!(
-                    "WS log subscription active (scoped: {} addrs, {} v4 ids)",
+                    "WS log subscription active via endpoint {}/{} {} (scoped: {} addrs, {} v4 ids)",
+                    current_idx + 1,
+                    ws_urls.len(),
+                    crate::redact_endpoint(&ws_urls[current_idx]),
                     addrs.len(),
                     pool_ids.len()
                 );
@@ -1412,34 +1603,26 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 // polling refresh, then reconnect with backoff.
                 engine.incremental.lock().await.ws_active = false;
                 tracing::warn!(
-                    "WS log subscription stream ended (received={} applied={});                      polling fallback active, reconnecting in {}s",
+                    "WS log subscription stream ended on endpoint {}/{} {} (received={} applied={}); polling fallback active, reconnecting in {}s via next endpoint",
+                    current_idx + 1,
+                    ws_urls.len(),
+                    crate::redact_endpoint(&ws_urls[current_idx]),
                     received, applied, backoff_secs
                 );
                 tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                 backoff_secs = (backoff_secs * 2).min(60);
-                // Resubscribe, retrying with backoff until it succeeds.
-                // ws_active stays false throughout, so ticks keep polling.
-                loop {
-                    match subscribe_scoped_logs(
-                        &ws_provider, &addrs, &pool_ids, pool_manager, chunk,
-                    )
-                    .await
-                    {
-                        Ok(s) => {
-                            stream = s;
-                            tracing::info!("WS resubscribed; catching up");
-                            break;
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                "WS resubscribe failed ({e}); retrying in {}s",
-                                backoff_secs
-                            );
-                            tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-                            backoff_secs = (backoff_secs * 2).min(60);
-                        }
-                    }
-                }
+                // Reconnect rotating: starts at the endpoint after the one
+                // that just died, each failure advances again, backoff
+                // between tries. ws_active stays false throughout, so ticks
+                // keep polling.
+                let session = reconnect_ws_rotating(
+                    &ws_urls, &mut rotation, &addrs, &pool_ids, pool_manager, chunk,
+                    connect_timeout, &mut backoff_secs,
+                )
+                .await;
+                ws_provider = session.provider;
+                current_idx = session.idx;
+                stream = session.stream;
             }
         });
 
@@ -1761,6 +1944,16 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                     .map(|v| ctx.encode_cycle_calldata(v, &pool_info, 4_000_000_000, profit_token, U256::ZERO))
                     .collect()
             };
+            if std::env::var("DEBUG_CYCLES").is_ok() {
+                for (vi, v) in variants.iter().enumerate() {
+                    let legs: Vec<String> = v.iter().map(|l| format!(
+                        "{:?} {:?}->{:?} amt_in={}",
+                        pool_info.get(&l.pool_id).map(|(d, _)| *d),
+                        l.token_in, l.token_out, l.amount_in
+                    )).collect();
+                    tracing::info!("DEBUG_CYCLES variant {vi} cycle {} legs: {}", variant_cycle[vi], legs.join(" | "));
+                }
+            }
             // `changed` (from the log poll/WS) is the exact set to evict; `None` ⇒
             // full re-warm. If the V4-spot pass above already evicted this tick,
             // pass an empty set so we don't drop freshly-warmed pools again.
