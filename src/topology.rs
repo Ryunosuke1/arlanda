@@ -55,6 +55,18 @@ pub struct GraphEdge {
     /// Max input for capped linear legs, in input-token base units.
     /// `None` = uncapped (AMM curve or unbounded mint).
     pub cap_in: Option<f64>,
+    /// Input-side depth in input-token base units: the pool's virtual
+    /// reserve of the input token (for CL pools the within-tick virtual
+    /// reserve — the quantity a leg input must be compared against, since
+    /// crossing the tick can make the real depth vanish). Capped linear
+    /// legs use their cap; uncapped linear legs are `f64::INFINITY`
+    /// (reserves there encode the rate, not depth).
+    pub depth_in: f64,
+    /// Marginal raw multiplier: output-token base units per input-token
+    /// base unit, fee included. `effective_rate` is decimals-normalized;
+    /// this is the raw-units form used to propagate leg inputs when
+    /// measuring a cycle's depth capacity.
+    pub raw_multiplier: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -72,6 +84,24 @@ pub struct CandidateCycle {
     pub hop_count: usize,
     /// True iff every leg settles atomically (flash-executable as one cycle).
     pub all_atomic: bool,
+    /// Depth capacity in source-token (profit-token) base units: the cycle
+    /// input at which the first leg's input reaches that leg's input-side
+    /// virtual reserve (leg input / virtual reserve = 1), propagated at
+    /// marginal rates. Beyond this input the spot rates the cycle was
+    /// ranked on no longer hold — for a thin CL pool the real peak profit
+    /// sits orders of magnitude below the analytic prediction
+    /// (Unichain 2026-12-16: entry virtual reserve 3.88e12 wei vs a
+    /// 0.008192 ETH seed, analytic ~118,000× the quote-measured gross).
+    pub depth_capacity: f64,
+    /// `ln(depth_capacity · (1 − 1/√multiplier)²)` — log of an upper-bound
+    /// profit proxy. For a Möbius cycle `f(x) = Px/(Qx+R)` with marginal
+    /// multiplier `m = P/R` and output asymptote `Y = P/Q`, the exact max
+    /// profit is `Y·(1 − 1/√m)²`; depth capacity stands in for `Y` (same
+    /// order, profit-token units). The proxy saturates at capacity for
+    /// degenerate multipliers, so a phantom thin-pool cycle cannot outrank
+    /// a deep cycle on spot rate alone. Log form because capacities span
+    /// dust to >1e30 base units.
+    pub depth_score_log: f64,
 }
 
 /// Effective (after-fee) rate for a directed edge, or `None` if the rate/fee is
@@ -134,6 +164,8 @@ struct ProtoEdge {
     fee_ppm: u32,
     atomic: bool,
     cap_in: Option<f64>,
+    depth_in: f64,
+    raw_multiplier: f64,
 }
 
 pub fn build_graph(
@@ -239,6 +271,13 @@ pub fn build_graph(
             let dead01 = caps.is_some_and(|(c0, _)| c0.is_zero());
             let dead10 = caps.is_some_and(|(_, c1)| c1.is_zero());
 
+            // Input-side depth per direction. Linear legs: reserves encode
+            // the rate, so depth is the cap (uncapped = unbounded). Every
+            // other curve: the input token's virtual reserve.
+            let is_linear = matches!(pool, AnyPool::Linear(_));
+            let depth01 = if is_linear { cap01.unwrap_or(f64::INFINITY) } else { r0f };
+            let depth10 = if is_linear { cap10.unwrap_or(f64::INFINITY) } else { r1f };
+
             let mut protos = Vec::with_capacity(2);
             if !dead01 && let Some(eff) = effective_rate(rate_0_to_1, fee_for_weight) {
                 protos.push(ProtoEdge {
@@ -250,6 +289,8 @@ pub fn build_graph(
                     fee_ppm: meta.fee_ppm,
                     atomic: atomics.0,
                     cap_in: cap01,
+                    depth_in: depth01,
+                    raw_multiplier: eff * 10.0f64.powi(dec1 - dec0),
                 });
             }
             if !dead10 && let Some(eff) = effective_rate(rate_1_to_0, fee_for_weight) {
@@ -262,6 +303,8 @@ pub fn build_graph(
                     fee_ppm: meta.fee_ppm,
                     atomic: atomics.1,
                     cap_in: cap10,
+                    depth_in: depth10,
+                    raw_multiplier: eff * 10.0f64.powi(dec0 - dec1),
                 });
             }
             (tokens, protos)
@@ -300,6 +343,8 @@ pub fn build_graph(
             fee_ppm: p.fee_ppm,
             atomic: p.atomic,
             cap_in: p.cap_in,
+            depth_in: p.depth_in,
+            raw_multiplier: p.raw_multiplier,
         })
         .collect();
 
@@ -360,10 +405,18 @@ pub fn discover_candidates_from(
         );
     }
 
-    // Dedup (rotation-invariant), then keep the most profitable (most negative
-    // weight) up to max_candidates. No diversity/overlap filtering: it discards
-    // genuine arbs that happen to share a pool with an already-kept cycle (e.g.
-    // two 2-hop loops through the same hot pool). The engine's on-chain Quoter
+    // Dedup (rotation-invariant), then keep the best up to max_candidates.
+    // Ranking is by DEPTH-AWARE score, not raw total_weight: weight is a
+    // marginal-spot quantity, so degenerate-spot thin CL pools (huge
+    // multiplier, dust virtual reserve) used to occupy the whole cap on
+    // chains with more candidates than the cap (Ink 739 / Berachain 663 /
+    // Soneium 471 / Monad 299 vs cap 256 on 2026-12-16), burying any real
+    // deep candidate below the truncation line. `depth_score_log` bounds
+    // the achievable profit by the cycle's depth capacity, so phantoms
+    // sink. `DEPTH_RANK=0` restores the legacy weight order (A/B runs).
+    // No diversity/overlap filtering either way: it discards genuine arbs
+    // that happen to share a pool with an already-kept cycle (e.g. two
+    // 2-hop loops through the same hot pool). The engine's on-chain Quoter
     // validates each cycle independently anyway.
     let mut deduped = dedup_cycles(out);
     let pre_truncation = deduped.len();
@@ -373,11 +426,110 @@ pub fn discover_candidates_from(
         config.max_candidates,
         pre_truncation.saturating_sub(config.max_candidates)
     );
-    deduped.sort_by(|a, b| {
-        a.total_weight.partial_cmp(&b.total_weight).unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let depth_rank = std::env::var("DEPTH_RANK").map(|v| v != "0").unwrap_or(true);
+    if depth_rank && pre_truncation > config.max_candidates {
+        // How much the kept set actually changed vs the legacy weight
+        // order — the number that says whether the cap was binding on
+        // phantoms. Pool-path sets, rotation-canonical already via dedup
+        // keys being the same cycles; compare as sorted pool paths.
+        let mut by_weight: Vec<&CandidateCycle> = deduped.iter().collect();
+        by_weight.sort_by(|a, b| {
+            a.total_weight.partial_cmp(&b.total_weight).unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let weight_kept: HashSet<Vec<Address>> = by_weight
+            .iter()
+            .take(config.max_candidates)
+            .map(|c| canonical_pool_cycle(&c.pool_path))
+            .collect();
+        rank_candidates(&mut deduped, true);
+        let overlap = deduped
+            .iter()
+            .take(config.max_candidates)
+            .filter(|c| weight_kept.contains(&canonical_pool_cycle(&c.pool_path)))
+            .count();
+        tracing::info!(
+            "topology: depth-rank kept-set overlap with weight-rank: {}/{} ({} swapped in by depth)",
+            overlap,
+            config.max_candidates,
+            config.max_candidates.saturating_sub(overlap)
+        );
+    } else {
+        rank_candidates(&mut deduped, depth_rank);
+    }
+    if std::env::var("DEBUG_CYCLES").is_ok() {
+        for (i, c) in deduped.iter().take(10).enumerate() {
+            tracing::info!(
+                "topology: rank {} mult={:.6} capacity={:.6e} depth_score_log={:.3} hops={} pools={:?}",
+                i, c.estimated_multiplier, c.depth_capacity, c.depth_score_log,
+                c.hop_count, c.pool_path
+            );
+        }
+        if let Some(c) = deduped.get(config.max_candidates) {
+            tracing::info!(
+                "topology: first dropped rank {} mult={:.6} capacity={:.6e} depth_score_log={:.3} hops={}",
+                config.max_candidates, c.estimated_multiplier, c.depth_capacity,
+                c.depth_score_log, c.hop_count
+            );
+        }
+    }
     deduped.truncate(config.max_candidates);
     deduped
+}
+
+/// Order candidates best-first. Depth ranking (default) sorts by
+/// `depth_score_log` descending with total_weight as tie-break; legacy
+/// ranking sorts by total_weight (most negative = highest spot multiplier)
+/// alone. Pure, so tests can exercise both without env races.
+fn rank_candidates(cycles: &mut [CandidateCycle], depth_rank: bool) {
+    cycles.sort_by(|a, b| {
+        let ord = if depth_rank {
+            b.depth_score_log
+                .partial_cmp(&a.depth_score_log)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        } else {
+            std::cmp::Ordering::Equal
+        };
+        ord.then_with(|| {
+            a.total_weight.partial_cmp(&b.total_weight).unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+}
+
+/// Depth capacity + score for one cycle given its edges in traversal order
+/// (starting at the source/profit token). Computed in log space: leg
+/// inputs propagate at marginal raw multipliers, and capacity is the
+/// source input at which the tightest leg's input equals its input-side
+/// virtual reserve. A leg with non-positive/non-finite depth or multiplier
+/// makes the capacity zero (score −inf: ranked last, never excluded —
+/// under the cap it still gets validated).
+fn cycle_depth(edges: &[&GraphEdge], multiplier: f64) -> (f64, f64) {
+    let mut cum_log_mult = 0.0f64;
+    let mut log_capacity = f64::INFINITY;
+    for e in edges {
+        if !(e.depth_in > 0.0) || !(e.raw_multiplier > 0.0) || !e.raw_multiplier.is_finite() {
+            return (0.0, f64::NEG_INFINITY);
+        }
+        // depth_in = +inf (uncapped linear) contributes no constraint.
+        log_capacity = log_capacity.min(e.depth_in.ln() - cum_log_mult);
+        cum_log_mult += e.raw_multiplier.ln();
+    }
+    if !log_capacity.is_finite() {
+        // Every leg uncapped: capacity unbounded; score by multiplier only
+        // via a large finite stand-in so ordering stays total.
+        let score = 700.0 + depth_profit_factor_log(multiplier);
+        return (f64::INFINITY, score);
+    }
+    let capacity = log_capacity.exp();
+    (capacity, log_capacity + depth_profit_factor_log(multiplier))
+}
+
+/// `ln((1 − 1/√m)²)` for multiplier `m > 1`; −inf at/below 1.
+fn depth_profit_factor_log(multiplier: f64) -> f64 {
+    if !(multiplier > 1.0) || !multiplier.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    let f = 1.0 - 1.0 / multiplier.sqrt();
+    2.0 * f.ln()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -423,13 +575,22 @@ fn dfs_cycles(
             if next_weight < 0.0 {
                 let all_atomic = e.atomic
                     && path_edges.iter().all(|&pei| graph.edges[pei].atomic);
+                let multiplier = (-next_weight).exp();
+                let cycle_edges: Vec<&GraphEdge> = path_edges
+                    .iter()
+                    .map(|&pei| &graph.edges[pei])
+                    .chain(std::iter::once(e))
+                    .collect();
+                let (depth_capacity, depth_score_log) = cycle_depth(&cycle_edges, multiplier);
                 out.push(CandidateCycle {
                     token_path,
                     pool_path,
                     total_weight: next_weight,
-                    estimated_multiplier: (-next_weight).exp(),
+                    estimated_multiplier: multiplier,
                     hop_count: path_edges.len() + 1,
                     all_atomic,
+                    depth_capacity,
+                    depth_score_log,
                 });
             }
             continue;
@@ -564,6 +725,56 @@ mod tests {
         assert!(!cycles.is_empty(), "expected at least one negative cycle");
         assert!(cycles.iter().all(|c| c.total_weight < 0.0));
     }
+    /// Depth ranking: a thin pool with a degenerate spot multiplier must
+    /// not crowd a deep, modest-multiplier cycle out of the candidate cap.
+    /// Weight order picks the phantom (multiplier ~1000, capacity ~1e9);
+    /// depth order picks the deep cycle (multiplier ~1.15, capacity ~1e21).
+    #[test]
+    fn test_depth_rank_demotes_thin_phantom() {
+        let deep: u128 = 1_000_000_000_000_000_000_000; // 1e21
+        let pools = vec![
+            // Deep triangle 1→2→3→1, ~1.05/hop.
+            v2(1, 1, 2, deep, deep * 105 / 100),
+            v2(2, 2, 3, deep, deep * 105 / 100),
+            v2(3, 3, 1, deep, deep * 105 / 100),
+            // Thin triangle 1→4→5→1: spot multiplier ~1000 off dust depth.
+            v2(4, 1, 4, 1_000_000_000_000, 1_000_000_000_000_000_000), // 1e12 / 1e18
+            v2(5, 4, 5, 1_000_000_000_000_000_000, 1_000_000_000_000_000_000),
+            v2(6, 5, 1, 1_000_000_000_000_000, 1_000_000_000_000), // 1e15 / 1e12
+        ];
+        let mut cfg = TopologyConfig::unfiltered();
+        cfg.max_candidates = 16;
+        let graph = build_graph(&pools, &cfg, &std::collections::HashMap::new());
+        let mut cycles =
+            discover_candidates_from(&graph, &cfg, TokenId::evm(Address::repeat_byte(1)));
+        assert!(cycles.len() >= 2, "expected both triangles, got {}", cycles.len());
+
+        // Default (depth) order: deep cycle first despite the far smaller
+        // spot multiplier, with capacity at the deep reserve scale.
+        let top = &cycles[0];
+        assert!(top.pool_path.contains(&Address::repeat_byte(1)), "top={:?}", top.pool_path);
+        assert!(top.depth_capacity > 1e20, "capacity={:e}", top.depth_capacity);
+        let phantom = cycles
+            .iter()
+            .find(|c| c.pool_path.contains(&Address::repeat_byte(4)))
+            .expect("phantom cycle present");
+        assert!(phantom.estimated_multiplier > 100.0, "mult={}", phantom.estimated_multiplier);
+        assert!(phantom.depth_capacity < 1e11, "capacity={:e}", phantom.depth_capacity);
+        assert!(phantom.depth_score_log < top.depth_score_log);
+
+        // Legacy weight order puts the phantom first — the crowding-out
+        // this ranking exists to fix.
+        rank_candidates(&mut cycles, false);
+        assert!(
+            cycles[0].pool_path.contains(&Address::repeat_byte(4)),
+            "weight-rank top={:?}",
+            cycles[0].pool_path
+        );
+        // And depth order is restored deterministically.
+        rank_candidates(&mut cycles, true);
+        assert!(cycles[0].pool_path.contains(&Address::repeat_byte(1)));
+    }
+
     /// Linear leg: spot rate comes from rate-encoding reserves (not 1:1),
     /// a zero cap suppresses only that direction, atomic flags ride along.
     #[test]
