@@ -640,6 +640,10 @@ pub(crate) fn encode_cycle_calldata(
     // V4 settle, breaking the cycle. So when ANY leg is V4, encode EVERY leg with
     // fixed amounts — consistent with the V4 leg's own fixed amount — so each
     // swap takes exactly its share and the V4 debt's reserve survives to settle.
+    // EXCEPTION: a leg with amount_in == 0 (the loop solver seeds only leg 0)
+    // must encode DYNAMIC, not fixed-0 — the router's fixed branches skip
+    // amountIn == 0, breaking the chain and reverting empty at settle.
+    // See the matching note in executor.rs::encode_cycle_calldata.
     let has_v4 = cycle.iter().any(|leg| {
         matches!(pool_info.get(&leg.pool_id), Some((DexType::UniswapV4, _)))
     });
@@ -688,7 +692,7 @@ pub(crate) fn encode_cycle_calldata(
                 }
             }
 
-            DexType::UniswapV2 if has_v4 => {
+            DexType::UniswapV2 if has_v4 && !leg.amount_in.is_zero() => {
                 // Fixed-amount: consume exactly leg.amount_in so the V4 settle
                 // reserve is preserved (see has_v4 note above).
                 let data: Vec<u8> = (
@@ -724,7 +728,7 @@ pub(crate) fn encode_cycle_calldata(
             DexType::UniswapV3 if exec.slipstream.is_some() => {
                 match exec.slipstream {
                     Some((ts, Some(router))) => {
-                        let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                        let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
                         calls.push(encode_slipstream_call(router, token_in, token_out, ts, amt, block_deadline));
                     }
                     _ => eprintln!("WARN: Slipstream (V3-typed) pool {:?} has no verified router — skipping leg", leg.pool_id),
@@ -743,7 +747,7 @@ pub(crate) fn encode_cycle_calldata(
                         v3_swap_router, token_in, token_out, fee, amt, U256::from(block_deadline),
                     ).abi_encode_params();
                     calls.push(IArbitrageRouter::Call3 { target: swap_v3_deadline_sentinel(), data: data.into() });
-                } else if has_v4 {
+                } else if has_v4 && !leg.amount_in.is_zero() {
                     let data: Vec<u8> = (
                         v3_swap_router, token_in, token_out, fee, leg.amount_in, U256::from(block_deadline),
                     ).abi_encode_params();
@@ -759,7 +763,7 @@ pub(crate) fn encode_cycle_calldata(
             DexType::Balancer => {
                 // Fixed amount when the cycle has a V4 leg (preserve the V4 settle
                 // reserve, like the V2/V3 arms); dynamic balanceOf otherwise.
-                let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
                 if exec.balancer_v3.is_some() {
                     match encode_balancer_v3_call(exec.balancer_v3, token_in, token_out, amt, block_deadline) {
                         Some(call) => calls.push(call),
@@ -774,7 +778,7 @@ pub(crate) fn encode_cycle_calldata(
             }
 
             DexType::Curve => {
-                let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
                 match exec.curve {
                     Some((tok0, idx, crypto)) => calls.push(encode_curve_swap_call(leg.pool_id, tok0, idx, crypto, token_in, amt)),
                     None => eprintln!("WARN: Curve pool {:?} missing exec info — skipping leg", leg.pool_id),
@@ -782,7 +786,7 @@ pub(crate) fn encode_cycle_calldata(
             }
 
             DexType::Sky | DexType::Linear => {
-                let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
                 match sky_exec_lookup(token_in, token_out) {
                     Some(SkyExec::Erc4626 { vault, asset, atomic }) if atomic[usize::from(token_in != vault)] => calls.push(encode_erc4626_call(vault, asset, token_in, amt)),
                     Some(SkyExec::Wrap { wrapper, underlying, atomic }) if atomic[usize::from(token_in != wrapper)] => calls.push(encode_wrap_call(wrapper, underlying, token_in, amt)),
@@ -797,14 +801,14 @@ pub(crate) fn encode_cycle_calldata(
             DexType::VelodromeSlipstream => {
                 match exec.slipstream {
                     Some((ts, Some(router))) => {
-                        let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                        let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
                         calls.push(encode_slipstream_call(router, token_in, token_out, ts, amt, block_deadline));
                     }
                     _ => eprintln!("WARN: Slipstream pool {:?} has no verified router — skipping leg", leg.pool_id),
                 }
             }
             DexType::Fluid => {
-                let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
                 match exec.fluid {
                     Some(f) => {
                         let c = arlanda::executor::enc_fluid(leg.pool_id, &f, token_in, token_out, amt);
@@ -815,7 +819,7 @@ pub(crate) fn encode_cycle_calldata(
             }
 
             DexType::PancakeInfinity => {
-                let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
                 match exec.infinity {
                     Some(p) => {
                         let c = arlanda::executor::enc_infinity(&p, token_in, amt);
