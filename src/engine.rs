@@ -385,6 +385,36 @@ fn scale_wei_by_factor(v: U256, factor: f64) -> U256 {
     }
 }
 
+/// Probe sizes for one candidate cycle in the revm size search.
+///
+/// Non-V4 cycles sweep `min_shift..=max_shift` around the solver seed.
+/// V4-containing cycles were historically probed at the seed only
+/// ("can't be resized via the TAKE seed alone"), but since the encoder
+/// dynamic-leg fix (amount_in == 0 legs encode as full-balance dynamic,
+/// PR #69) resizing leg 0 resizes the whole cycle, so they get a
+/// DOWNWARD ladder instead: the analytic optimum is a within-tick
+/// upper bound and thin CL pools peak far below the seed (Unichain
+/// 2026-12-16: seed 0.008192 ETH was 2,109× the entry pool's virtual
+/// WETH reserve; the real gross peak was ~5 orders below the analytic
+/// prediction). Shifts -16..=0 step 4 (seed/65,536 .. seed, 5 probes)
+/// bracket that peak without multiplying revm calls.
+fn cycle_probe_sizes(base: U256, has_v4: bool, min_shift: i32, max_shift: i32, step: i32) -> Vec<U256> {
+    let (lo, hi, st) = if has_v4 { (-16, 0, 4) } else { (min_shift, max_shift, step.max(1)) };
+    let mut out = Vec::new();
+    let mut k = lo;
+    while k <= hi {
+        let s = if k < 0 { base >> ((-k) as usize) } else { base << (k as usize) };
+        if !s.is_zero() {
+            out.push(s);
+        }
+        k += st;
+    }
+    if out.is_empty() && !base.is_zero() {
+        out.push(base);
+    }
+    out
+}
+
 fn passes_cl_liquidity_floor(pool: &AnyPool, min_v3: u128, min_v4: u128) -> bool {
     passes_liquidity_floor(pool, min_v3, min_v4, 0)
 }
@@ -1882,8 +1912,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             // size, not the solver's tiny fixed seed (the in-memory quote misprices
             // thin pools, so the optimum is usually far above the seed). Doublings
             // bracket the peak and revm picks it; over-sized probes (flash-take >
-            // pool depth → revert) self-prune. A cycle with a V4 leg can't be resized
-            // via the TAKE seed alone, so it's probed at the seed only.
+            // pool depth → revert) self-prune. A cycle with a V4 leg gets a
+            // downward ladder instead (see `cycle_probe_sizes`).
             //
             // The grid is COARSE by default (step 2 = 4× spacing) and capped, because
             // each large probe crosses many V3 ticks → a burst of lazy RPC fetches on
@@ -1903,18 +1933,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 if c.is_empty() || c[0].amount_in.is_zero() { continue; }
                 let has_v4 = c.iter().any(|l| matches!(pool_info.get(&l.pool_id), Some((DexType::UniswapV4, _))));
                 let base = c[0].amount_in;
-                let sizes: Vec<U256> = if has_v4 {
-                    vec![base]
-                } else {
-                    let mut out = Vec::new();
-                    let mut k = min_shift;
-                    while k <= max_shift {
-                        let s = if k < 0 { base >> ((-k) as usize) } else { base << (k as usize) };
-                        if !s.is_zero() { out.push(s); }
-                        k += step;
-                    }
-                    out
-                };
+                let sizes = cycle_probe_sizes(base, has_v4, min_shift, max_shift, step);
                 for s in sizes {
                     let mut v = c.clone();
                     v[0].amount_in = s;
@@ -2287,6 +2306,24 @@ mod tests {
     async fn test_engine_init() {
         let provider = ProviderBuilder::new().connect_http("http://localhost:8545".parse().unwrap());
         let _engine = Engine::new(provider);
+    }
+
+    #[test]
+    fn cycle_probe_sizes_v4_downward_ladder() {
+        let base = U256::from(8_192_000_000_000_000u64); // solver seed
+        // V4: seed/65,536 .. seed, 16x spacing — thin CL pools peak far
+        // below the seed, so the ladder must reach tiny sizes.
+        assert_eq!(
+            cycle_probe_sizes(base, true, -6, 16, 2),
+            vec![base >> 16, base >> 12, base >> 8, base >> 4, base]
+        );
+        // Non-V4: env sweep unchanged.
+        assert_eq!(
+            cycle_probe_sizes(base, false, -2, 2, 2),
+            vec![base >> 2, base, base << 2]
+        );
+        // Tiny base: zero sizes dropped, never empty.
+        assert_eq!(cycle_probe_sizes(U256::from(3u64), true, -6, 16, 2), vec![U256::from(3u64)]);
     }
 
     #[test]
