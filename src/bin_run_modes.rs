@@ -58,10 +58,23 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
     //    whose analytic best clears $n (so you pay the ~110 s only on a real hit).
     let full_validate = std::env::var("WS_FULL_VALIDATE").map(|v| v == "1" || v == "true").unwrap_or(false);
     let confirm_usd: f64 = std::env::var("WS_CONFIRM_USD").ok().and_then(|s| s.parse().ok()).unwrap_or(f64::INFINITY);
+    // Resident operation (WS_TICKS=0 = run until killed): analytic ticks are
+    // cheap but their best-profit figure is a within-tick upper bound, so a
+    // phantom can clear WS_CONFIRM_USD every tick. The cooldown bounds full
+    // validations triggered that way; WS_FULL_VALIDATE_EVERY_TICKS additionally
+    // forces a periodic full validation regardless of the analytic signal, so
+    // depth-ranked candidates below the analytic winner still get validated.
+    let confirm_cooldown = Duration::from_secs(
+        std::env::var("WS_CONFIRM_COOLDOWN_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(300),
+    );
+    let full_every: u64 = std::env::var("WS_FULL_VALIDATE_EVERY_TICKS")
+        .ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     println!(
-        "tick mode: {} (WS_FULL_VALIDATE={}, WS_CONFIRM_USD={})",
+        "tick mode: {} (WS_FULL_VALIDATE={}, WS_CONFIRM_USD={}, confirm_cooldown={:?}, full_every_ticks={}, ticks={})",
         if full_validate { "FULL-VALIDATE" } else { "ANALYTIC fast-tick" },
-        full_validate, if confirm_usd.is_finite() { format!("${:.0}", confirm_usd) } else { "off".into() }
+        full_validate, if confirm_usd.is_finite() { format!("${:.0}", confirm_usd) } else { "off".into() },
+        confirm_cooldown, full_every,
+        if ticks == 0 { "infinite".to_string() } else { ticks.to_string() }
     );
 
     // EraVM sidecar for exact on-hit confirmation — spawned lazily on the first
@@ -69,14 +82,38 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
     let eravm_bin = arlanda::eravm_client::EravmClient::default_bin();
     let mut eravm: Option<arlanda::eravm_client::EravmClient> = None;
 
-    for i in 1..=ticks {
+    let mut last_confirm: Option<std::time::Instant> = None;
+    let mut i: u64 = 0;
+    loop {
+        i += 1;
+        if ticks > 0 && i > ticks { break; }
         let started = std::time::Instant::now();
-        if full_validate {
+        let periodic_full = full_every > 0 && i % full_every == 0;
+        if full_validate || periodic_full {
             match engine.find_best_route_async(chain, profit_token).await {
-                Ok(report) => println!(
-                    "Tick {}: validated in {:?} (no refresh — WS-driven), cycles={}, est_profit={}",
-                    i, started.elapsed(), report.instructions.len(), report.estimated_net_profit
-                ),
+                Ok(report) => {
+                    println!(
+                        "Tick {}: validated in {:?} (no refresh — WS-driven), cycles={}, est_profit={}",
+                        i, started.elapsed(), report.instructions.len(), report.estimated_net_profit
+                    );
+                    if !report.estimated_net_profit.is_zero() {
+                        // Greppable resident-watch alert. This is a validated
+                        // net>0 candidate, NOT yet a hand-verified opportunity:
+                        // fossil/transfer-tax cycles must be excluded by hand.
+                        println!(
+                            "ALERT net_candidate chain={:?} profit_token={:?} cycles={} est_net_profit={} tick={}",
+                            chain, profit_token, report.instructions.len(),
+                            report.estimated_net_profit, i
+                        );
+                        for (ci, cycle) in report.instructions.iter().enumerate() {
+                            let legs: Vec<String> = cycle.iter()
+                                .map(|l| format!("{:?}:{:?}->{:?} in={} out={}",
+                                    l.pool_id, l.token_in, l.token_out, l.amount_in, l.amount_out))
+                                .collect();
+                            println!("ALERT cycle {} legs: {}", ci, legs.join(" | "));
+                        }
+                    }
+                }
                 Err(e) => println!("Tick {}: {} (in {:?})", i, e, started.elapsed()),
             }
         } else {
@@ -92,17 +129,30 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
                 "Tick {}: ANALYTIC best=${:.2} ({:.0} base-units @ {}dec, {}-leg) | {} cycles, {} profitable | {:?}",
                 i, usd, t.best_profit_wei, t.profit_token_decimals, t.best_cycle_len, t.n_cycles, t.n_profitable, started.elapsed()
             );
-            if usd >= confirm_usd && !t.best_cycle.is_empty() {
+            let cooldown_ok = last_confirm
+                .map(|t0| t0.elapsed() >= confirm_cooldown)
+                .unwrap_or(true);
+            if usd >= confirm_usd && !t.best_cycle.is_empty() && cooldown_ok {
+                last_confirm = Some(std::time::Instant::now());
                 let c0 = std::time::Instant::now();
                 if engine.has_revm_validator() {
                     // EVM chain (Ethereum/Arc/Base/…): confirm in-process via revm — the
                     // full revm-validated route (exact contract math, no per-leg RPC, no
                     // sidecar). This is what makes the WS fast-tick usable on Ethereum.
                     match engine.find_best_route_async(chain, profit_token).await {
-                        Ok(r) => println!(
-                            "   ↳ CONFIRM (revm in-process, ${:.0}+ analytic): validated cycles={} est_profit={} in {:?}",
-                            confirm_usd, r.instructions.len(), r.estimated_net_profit, c0.elapsed()
-                        ),
+                        Ok(r) => {
+                            println!(
+                                "   ↳ CONFIRM (revm in-process, ${:.0}+ analytic): validated cycles={} est_profit={} in {:?}",
+                                confirm_usd, r.instructions.len(), r.estimated_net_profit, c0.elapsed()
+                            );
+                            if !r.estimated_net_profit.is_zero() {
+                                println!(
+                                    "ALERT net_candidate chain={:?} profit_token={:?} cycles={} est_net_profit={} tick={} via=confirm",
+                                    chain, profit_token, r.instructions.len(),
+                                    r.estimated_net_profit, i
+                                );
+                            }
+                        }
                         Err(e) => println!("   ↳ CONFIRM (revm): {} in {:?}", e, c0.elapsed()),
                     }
                 } else {
@@ -166,13 +216,32 @@ pub(crate) async fn run_background_mode<P: Provider + Clone + Send + core::marke
         None => { println!("WARN: first snapshot didn't arrive in 300s"); return; }
     }
 
-    for i in 1..=ticks {
+    // BG_ROUTE_TICKS=0 = observe forever (resident watch). Each snapshot is a
+    // full validated route (polling refresh, no WS push), so this mode costs
+    // one full validation per interval — WS_SUB analytic ticks are cheaper.
+    let mut last_alerted_generation = 0u64;
+    let mut i: u64 = 0;
+    loop {
+        i += 1;
+        if ticks > 0 && i > ticks { break; }
         tokio::time::sleep(Duration::from_secs(interval_secs)).await;
         match finder.latest().await {
-            Some(snap) => println!(
-                "Tick {}: latest snapshot #{} (computed {:?} ago), cycles={}, est_profit={}",
-                i, snap.generation, snap.computed_at.elapsed(), snap.report.instructions.len(), snap.report.estimated_net_profit
-            ),
+            Some(snap) => {
+                println!(
+                    "Tick {}: latest snapshot #{} (computed {:?} ago), cycles={}, est_profit={}",
+                    i, snap.generation, snap.computed_at.elapsed(), snap.report.instructions.len(), snap.report.estimated_net_profit
+                );
+                if !snap.report.estimated_net_profit.is_zero()
+                    && snap.generation != last_alerted_generation
+                {
+                    last_alerted_generation = snap.generation;
+                    println!(
+                        "ALERT net_candidate chain={:?} profit_token={:?} cycles={} est_net_profit={} generation={} via=bg_route_loop",
+                        chain, profit_token, snap.report.instructions.len(),
+                        snap.report.estimated_net_profit, snap.generation
+                    );
+                }
+            }
             None => println!("Tick {}: no snapshot available", i),
         }
     }
