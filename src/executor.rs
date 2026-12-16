@@ -999,10 +999,11 @@ pub async fn submit_direct(
 /// hooks, dynamic balances) rather than a per-leg approximation.
 ///
 /// Returns `(best_in, best_out, sized_cycle)` for the most profitable size, or
-/// `None` if no probed size returns a positive profit. Cycles containing a V4 leg
-/// are fixed-amount (legs can't be resized via the TAKE seed alone), so they are
-/// validated at the solver's size only; pure V2/V3/Curve/… cycles are dynamic, so
-/// the whole cycle resizes from the TAKE seed and the size grid is swept.
+/// `None` if no probed size returns a positive profit. Since the encoder
+/// dynamic-leg fix, resizing leg 0 resizes the whole cycle even with a V4
+/// leg; V4 cycles get a downward grid (thin CL pools peak far below the
+/// solver seed — the analytic optimum is a within-tick upper bound), pure
+/// V2/V3/Curve/… cycles sweep seed/256 .. seed*2.
 pub async fn optimize_cycle_via_router<P: alloy::providers::Provider>(
     cycle: &[TradeInstruction],
     pool_info: &HashMap<Address, (DexType, u32)>,
@@ -1020,7 +1021,12 @@ pub async fn optimize_cycle_via_router<P: alloy::providers::Provider>(
     ];
     let base = cycle[0].amount_in;
     let seeds: Vec<U256> = if has_v4 {
-        vec![base]
+        // Downward ladder seed/65,536 .. seed (16× spacing), matching the
+        // revm path's `cycle_probe_sizes`.
+        [16u32, 12, 8, 4, 0].iter()
+            .map(|k| base >> (*k as usize))
+            .filter(|a| !a.is_zero())
+            .collect()
     } else {
         FACTORS.iter()
             .map(|(n, d)| base.saturating_mul(U256::from(*n)) / U256::from(*d))
