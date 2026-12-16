@@ -122,6 +122,11 @@ pub fn swap_infinity_sentinel() -> Address { sentinel(21) }
 fn swap_aave_sentinel() -> Address { sentinel(22) }
 /// Rocket Pool rETH mint (WETH→ETH→deposit pool) / burn (rETH→ETH→WETH).
 fn swap_rocket_reth_sentinel() -> Address { sentinel(23) }
+/// Original Solidly / Ramses-lineage swap (Shadow, Etherex, Equalizer,
+/// Equilibre): Route `{from,to,stable}` WITHOUT factory — a different
+/// swapExactTokensForTokens selector than Velodrome's. One sentinel,
+/// amountIn == 0 -> dynamic. Added 2026-12-16 (Batch 3 L3 wiring).
+fn swap_solidly_sentinel() -> Address { sentinel(24) }
 
 /// V4 PoolKey components needed to encode a swap, keyed by the pool's synthetic id.
 #[derive(Clone)]
@@ -212,6 +217,9 @@ pub struct PoolExec {
     pub liquidity_book: Option<LbExec>,
     pub fluid: Option<FluidExec>,
     pub infinity: Option<InfinityExec>,
+    /// Solidly execution: (router, factory, route_with_factory) for THIS
+    /// pool's fork. Router `None` inside = unknown, leg skipped.
+    pub solidly: Option<(Option<Address>, Option<Address>, bool)>,
 }
 
 fn sky_pair_key(a: Address, b: Address) -> (Address, Address) { if a <= b { (a, b) } else { (b, a) } }
@@ -284,6 +292,12 @@ pub fn build_pool_exec(pools: &[AnyPool]) -> HashMap<Address, PoolExec> {
                         ..Default::default()
                     });
                 }
+            }
+            AnyPool::VelodromeV2Volatile(p) => {
+                m.insert(p.id, PoolExec { solidly: Some((p.router, p.factory, p.route_with_factory)), ..Default::default() });
+            }
+            AnyPool::VelodromeV2Stable(p) => {
+                m.insert(p.id, PoolExec { solidly: Some((p.router, p.factory, p.route_with_factory)), ..Default::default() });
             }
             _ => {}
         }
@@ -407,6 +421,21 @@ fn enc_velo_v2(
         ),
     };
     IArbitrageRouter::Call3 { target, data: data.into() }
+}
+
+/// Original Solidly / Ramses-lineage leg (sentinel 24). Data mirrors the
+/// router's `_execSolidlySwap` decode: (router, tokenIn, tokenOut, stable,
+/// amountIn, deadline); amountIn == 0 -> dynamic full balance.
+fn enc_solidly_orig(
+    router: Address,
+    token_in: Address,
+    token_out: Address,
+    stable: bool,
+    amount_in: Option<U256>,
+    block_deadline: u64,
+) -> IArbitrageRouter::Call3 {
+    let data: Vec<u8> = (router, token_in, token_out, stable, amount_in.unwrap_or(U256::ZERO), U256::from(block_deadline)).abi_encode_params();
+    IArbitrageRouter::Call3 { target: swap_solidly_sentinel(), data: data.into() }
 }
 
 /// Velodrome Slipstream (CL) leg — keyed by `tickSpacing` (not `fee`). `amount_in
@@ -602,7 +631,10 @@ impl ExecContext {
                 // encode via the Slipstream sentinel, not the V3 one —
                 // the CL router's exactInputSingle keys by int24
                 // tickSpacing (different selector than uint24-fee V3).
-                AnyPool::UniswapV3(v) if v.slipstream_slot0 => {
+                // Ramses-lineage V3 (Shadow/Etherex) shares the Slipstream
+                // exactInputSingle shape (int24 tickSpacing + deadline),
+                // so quote_by_tick_spacing pools encode the same way.
+                AnyPool::UniswapV3(v) if v.slipstream_slot0 || v.quote_by_tick_spacing => {
                     Some((v.id, (v.quote_key as i32, v.router)))
                 }
                 _ => None,
@@ -743,12 +775,24 @@ impl ExecContext {
                 // cycle has a V4 leg, else credit-based (full balance).
                 DexType::VelodromeV2Volatile | DexType::VelodromeV2Stable => {
                     let stable = matches!(dex_type, DexType::VelodromeV2Stable);
-                    match self.velo_v2 {
-                        Some((router, factory)) => {
-                            let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
-                            calls.push(enc_velo_v2(router, factory, token_in, token_out, stable, amt, block_deadline));
+                    let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
+                    // Per-pool routing first (Sonic Shadow+Equalizer coexist);
+                    // chain-level Velodrome router is the fallback for
+                    // subgraph-discovered OP/Ink/Soneium pools.
+                    match exec.solidly {
+                        Some((Some(router), factory, true)) => match factory.or(self.velo_v2.map(|(_, f)| f)) {
+                            Some(factory) => calls.push(enc_velo_v2(router, factory, token_in, token_out, stable, amt, block_deadline)),
+                            None => tracing::debug!("encode_cycle: Solidly factory missing for {:?}", leg.pool_id),
+                        },
+                        Some((Some(router), _, false)) => {
+                            calls.push(enc_solidly_orig(router, token_in, token_out, stable, amt, block_deadline));
                         }
-                        None => tracing::debug!("encode_cycle: Velodrome V2 router not configured for chain"),
+                        _ => match self.velo_v2 {
+                            Some((router, factory)) => {
+                                calls.push(enc_velo_v2(router, factory, token_in, token_out, stable, amt, block_deadline));
+                            }
+                            None => tracing::debug!("encode_cycle: Solidly router not configured for pool {:?}", leg.pool_id),
+                        },
                     }
                 }
                 // Velodrome/Aerodrome/Aero Slipstream (CL) — keyed by
@@ -906,6 +950,22 @@ impl ExecContext {
                         Some(p) => calls.push(enc_infinity(&p, token_in, Some(leg.amount_in))),
                         None => tracing::debug!("encode_merged: Infinity missing exec"),
                     },
+                    DexType::VelodromeV2Volatile | DexType::VelodromeV2Stable => {
+                        let stable = matches!(dex_type, DexType::VelodromeV2Stable);
+                        match exec.solidly {
+                            Some((Some(router), factory, true)) => match factory.or(self.velo_v2.map(|(_, f)| f)) {
+                                Some(factory) => calls.push(enc_velo_v2(router, factory, token_in, token_out, stable, Some(leg.amount_in), block_deadline)),
+                                None => tracing::debug!("encode_merged: Solidly factory missing for {:?}", leg.pool_id),
+                            },
+                            Some((Some(router), _, false)) => {
+                                calls.push(enc_solidly_orig(router, token_in, token_out, stable, Some(leg.amount_in), block_deadline));
+                            }
+                            _ => match self.velo_v2 {
+                                Some((router, factory)) => calls.push(enc_velo_v2(router, factory, token_in, token_out, stable, Some(leg.amount_in), block_deadline)),
+                                None => tracing::debug!("encode_merged: Solidly router missing for {:?}", leg.pool_id),
+                            },
+                        }
+                    }
                     _ => tracing::debug!("encode_merged: unsupported dex for {:?}", leg.pool_id),
                 }
             }
@@ -1455,6 +1515,111 @@ mod tests {
         assert_eq!(r2.data.as_ref(), expr2.as_slice());
     }
 
+    /// Solidly legs encode per-pool: original Route (Shadow/Etherex/
+    /// Equalizer/leaf-Velodrome) -> sentinel 24, Velodrome Route with
+    /// factory -> sentinel 15/16. Chain fallback must not override the
+    /// per-pool shape (Sonic Shadow+Equalizer coexist on one chain).
+    #[test]
+    fn solidly_legs_encode_per_pool_route_shape() {
+        let (a, b) = (addr(0x01), addr(0x02));
+        let (orig_pool, velo_pool) = (addr(0x20), addr(0x21));
+        let (orig_router, velo_router, factory) = (addr(0x30), addr(0x31), addr(0x32));
+        let mut pool_exec = HashMap::new();
+        pool_exec.insert(orig_pool, PoolExec {
+            solidly: Some((Some(orig_router), Some(factory), false)), ..Default::default()
+        });
+        pool_exec.insert(velo_pool, PoolExec {
+            solidly: Some((Some(velo_router), Some(factory), true)), ..Default::default()
+        });
+        let ctx = ExecContext {
+            pool_exec,
+            sky_exec: HashMap::new(),
+            v4_keys: HashMap::new(),
+            v3_router: addr(0x77),
+            v4_pm: addr(0x99),
+            // Chain fallback present: per-pool shape must still win.
+            velo_v2: Some((addr(0x40), addr(0x41))),
+            cl_exec: HashMap::new(),
+        };
+        let pool_info = HashMap::from([
+            (orig_pool, (DexType::VelodromeV2Volatile, 0)),
+            (velo_pool, (DexType::VelodromeV2Stable, 0)),
+        ]);
+        let cycle = vec![
+            TradeInstruction { pool_id: orig_pool, token_in: TokenId::evm(a),
+                token_out: TokenId::evm(b), amount_in: U256::from(1_000u64), amount_out: U256::ZERO },
+            TradeInstruction { pool_id: velo_pool, token_in: TokenId::evm(b),
+                token_out: TokenId::evm(a), amount_in: U256::ZERO, amount_out: U256::ZERO },
+        ];
+        let cd = ctx.encode_cycle_calldata(&cycle, &pool_info, 4_000_000_000, TokenId::evm(a), U256::ZERO);
+        let decoded = IArbitrageRouter::multicallCall::abi_decode(&cd).unwrap();
+        let targets: Vec<Address> = decoded.calls.iter().map(|c| c.target).collect();
+        // TAKE seed, sentinel 24 (original), sentinel 15 (velo dynamic).
+        assert_eq!(targets, vec![take_sentinel(), sentinel(24), sentinel(15)]);
+        let exp: Vec<u8> = (orig_router, a, b, false, U256::ZERO, U256::from(4_000_000_000u64)).abi_encode_params();
+        assert_eq!(decoded.calls[1].data.as_ref(), exp.as_slice());
+    }
+
+    /// Dragon kind assignment for Batch-3 leg types: Curve=10,
+    /// Balancer=11, V3Router02=12 (no-deadline), Slipstream/Ramses=13,
+    /// Solidly original=3, SolidlyVelo=9. Unknown Solidly router fails
+    /// closed (None), never a sibling fork's router.
+    #[test]
+    fn dragon_kinds_for_batch3_legs() {
+        use crate::pools::curve::CurvePool;
+        use crate::pools::balancer::BalancerPool;
+        use crate::pools::uniswap_v3::UniswapV3Pool;
+        use crate::pools::velodrome_v2_volatile::VelodromeV2VolatilePool;
+        let (a, b) = (addr(0x01), addr(0x02));
+        let mk_cycle = |pool_id: Address| vec![
+            TradeInstruction { pool_id, token_in: TokenId::evm(a),
+                token_out: TokenId::evm(b), amount_in: U256::from(1_000u64), amount_out: U256::ZERO },
+            TradeInstruction { pool_id, token_in: TokenId::evm(b),
+                token_out: TokenId::evm(a), amount_in: U256::ZERO, amount_out: U256::ZERO },
+        ];
+        let kind_of = |pools: &[AnyPool]| -> u8 {
+            let cd = encode_dragon_cycle_calldata(
+                &mk_cycle(pools[0].metadata().id), pools, Chain::Sonic,
+                TokenId::evm(a), 4_000_000_000).expect("dragon encode");
+            let decoded = IDragonArbExecutor::executeCyclePrefundedCall::abi_decode(&cd).unwrap();
+            decoded.legs[0].kind
+        };
+        // Curve
+        let curve = AnyPool::Curve(CurvePool::new(
+            Chain::Monad, addr(0x50), a, b, 18, 18, U256::ZERO, U256::ZERO, 100, 0));
+        assert_eq!(kind_of(&[curve]), 10);
+        // Balancer
+        let bal = AnyPool::Balancer(BalancerPool::new(
+            Chain::Sonic, addr(0x52), alloy::primitives::B256::ZERO, addr(0x51),
+            a, b, 18, 18, U256::ZERO, U256::ZERO, U256::ZERO, U256::ZERO, U256::ZERO));
+        assert_eq!(kind_of(&[bal]), 11);
+        // V3 SwapRouter02 (per-pool router, not deadline-listed)
+        let v3 = AnyPool::UniswapV3(UniswapV3Pool::new(
+            Chain::Ink, addr(0x53), a, b, 18, 18, U256::ZERO, 0, 0, 3000)
+            .with_router(addr(0x60)));
+        assert_eq!(kind_of(&[v3]), 12);
+        // Ramses-lineage V3 (tickSpacing quoter + router)
+        let ramses = AnyPool::UniswapV3(UniswapV3Pool::new(
+            Chain::Sonic, addr(0x54), a, b, 18, 18, U256::ZERO, 0, 0, 3000)
+            .with_quote_key(50).with_quote_by_tick_spacing().with_router(addr(0x61)));
+        assert_eq!(kind_of(&[ramses]), 13);
+        // Solidly original vs Velodrome shape
+        let orig = AnyPool::VelodromeV2Volatile(VelodromeV2VolatilePool::new(
+            Chain::Sonic, addr(0x55), a, b, 18, 18, U256::ZERO, U256::ZERO, 3000)
+            .with_exec(Some(addr(0x62)), Some(addr(0x63)), false));
+        assert_eq!(kind_of(&[orig]), 3);
+        let velo = AnyPool::VelodromeV2Volatile(VelodromeV2VolatilePool::new(
+            Chain::Base, addr(0x56), a, b, 18, 18, U256::ZERO, U256::ZERO, 3000)
+            .with_exec(Some(addr(0x64)), Some(addr(0x65)), true));
+        assert_eq!(kind_of(&[velo]), 9);
+        // Unknown Solidly router on Sonic: fail closed.
+        let unknown = AnyPool::VelodromeV2Volatile(VelodromeV2VolatilePool::new(
+            Chain::Sonic, addr(0x57), a, b, 18, 18, U256::ZERO, U256::ZERO, 3000));
+        assert!(encode_dragon_cycle_calldata(
+            &mk_cycle(addr(0x57)), &[unknown], Chain::Sonic,
+            TokenId::evm(a), 4_000_000_000).is_none());
+    }
+
     /// Regression (sized-execution 0 on V4 chains): the loop solver seeds
     /// only leg 0, so a has_v4 cycle's later non-V4 legs carry
     /// amount_in == 0. They must encode DYNAMIC (sentinel 3), not
@@ -1589,9 +1754,12 @@ pub fn dragon_init_code_from_artifact(artifact_path: &str, chain: Chain) -> Resu
 
 /// Encode a cycle as DragonArbExecutor `executeCyclePrefunded` calldata.
 /// Returns None if any leg kind has no Dragon branch (fail closed).
-/// Kinds: 0 V2, 1 V3, 2 KlaySwap, 3 Solidly, 4 LiquidityBook, 5 Fluid,
-/// 6 InfinityCLAMM, 7 Aave, 8 RocketRETH. Kinds 5-8 carry the same
-/// sentinel payload bytes as the ArbitrageRouter legs (dynamic amount).
+/// Kinds: 0 V2, 1 V3 (deadline params, Pancake-style), 2 KlaySwap,
+/// 3 Solidly (original Route), 4 LiquidityBook, 5 Fluid, 6 InfinityCLAMM,
+/// 7 Aave, 8 RocketRETH, 9 SolidlyVelo (Velodrome Route, data=factory),
+/// 10 Curve, 11 Balancer, 12 V3Router02 (no-deadline params). Kinds 5-8
+/// and 10-11 carry the same sentinel payload bytes as the
+/// ArbitrageRouter legs (dynamic amount).
 pub fn encode_dragon_cycle_calldata(
     cycle: &[TradeInstruction],
     pools: &[AnyPool],
@@ -1616,13 +1784,39 @@ pub fn encode_dragon_cycle_calldata(
                     .unwrap_or_else(|| constants::uniswap_v2_router(chain)),
                 tokenIn: token_in, tokenOut: token_out, fee: zero24, data: Bytes::new(),
             },
-            DexType::UniswapV3 => IDragonArbExecutor::DragonLeg {
-                kind: 1,
-                router: pool_exec.get(&leg.pool_id).and_then(|e| e.router)
-                    .unwrap_or_else(|| constants::uniswap_v3_router(chain)),
-                tokenIn: token_in, tokenOut: token_out,
-                fee: alloy::primitives::Uint::<24, 1>::from(meta.fee_ppm), data: Bytes::new(),
-            },
+            DexType::UniswapV3 if matches!(pool, AnyPool::UniswapV3(v) if v.quote_by_tick_spacing) => {
+                // Ramses-lineage: tickSpacing-keyed router (kind 13).
+                // Router unknown -> fail closed.
+                let AnyPool::UniswapV3(v) = pool else { return None };
+                IDragonArbExecutor::DragonLeg {
+                    kind: 13,
+                    router: v.router?,
+                    tokenIn: token_in, tokenOut: token_out,
+                    fee: alloy::primitives::Uint::<24, 1>::from(v.quote_key),
+                    data: Bytes::new(),
+                }
+            }
+            DexType::UniswapV3 => {
+                let router = pool_exec.get(&leg.pool_id).and_then(|e| e.router)
+                    .unwrap_or_else(|| constants::uniswap_v3_router(chain));
+                // Deadline-params routers (Pancake SmartRouter lineage) use
+                // kind 1; SwapRouter02 (no deadline) uses kind 12. The two
+                // exactInputSingle selectors differ — encoding the wrong
+                // form reverts. Chain-default routers with no per-pool
+                // override: Kaia/Kairos (DragonSwap) and BSC testnet
+                // (Pancake) are deadline-form; the rest are SwapRouter02.
+                let deadline_form = if pool_exec.get(&leg.pool_id).and_then(|e| e.router).is_some() {
+                    constants::is_deadline_v3_router(router)
+                } else {
+                    matches!(chain, Chain::Kaia | Chain::KaiaKairos | Chain::BscTestnet)
+                };
+                IDragonArbExecutor::DragonLeg {
+                    kind: if deadline_form { 1 } else { 12 },
+                    router,
+                    tokenIn: token_in, tokenOut: token_out,
+                    fee: alloy::primitives::Uint::<24, 1>::from(meta.fee_ppm), data: Bytes::new(),
+                }
+            }
             DexType::KlaySwap => {
                 let AnyPool::KlaySwap(ks) = pool else { return None };
                 IDragonArbExecutor::DragonLeg {
@@ -1634,11 +1828,57 @@ pub fn encode_dragon_cycle_calldata(
             }
             DexType::VelodromeV2Volatile | DexType::VelodromeV2Stable => {
                 let stable = matches!(meta.dex_type, DexType::VelodromeV2Stable);
+                let fee = alloy::primitives::Uint::<24, 1>::from(if stable { 1u32 } else { 0u32 });
+                // Per-pool routing first (Sonic Shadow+Equalizer coexist);
+                // chain fallbacks: solidly_router (Kava Equilibre, original
+                // Route) and velodrome_v2_router (OP/Ink/Soneium, factory
+                // Route) for subgraph-discovered pools.
+                match pool_exec.get(&leg.pool_id).and_then(|e| e.solidly) {
+                    Some((Some(router), factory, true)) => {
+                        let factory = factory.or_else(|| constants::velodrome_v2_router(chain).map(|(_, f)| f))?;
+                        IDragonArbExecutor::DragonLeg {
+                            kind: 9, router, tokenIn: token_in, tokenOut: token_out, fee,
+                            data: (factory,).abi_encode_params().into(),
+                        }
+                    }
+                    Some((Some(router), _, false)) => IDragonArbExecutor::DragonLeg {
+                        kind: 3, router, tokenIn: token_in, tokenOut: token_out, fee,
+                        data: Bytes::new(),
+                    },
+                    _ => {
+                        if let Some(router) = constants::solidly_router(chain) {
+                            IDragonArbExecutor::DragonLeg {
+                                kind: 3, router, tokenIn: token_in, tokenOut: token_out, fee,
+                                data: Bytes::new(),
+                            }
+                        } else if let Some((router, factory)) = constants::velodrome_v2_router(chain) {
+                            IDragonArbExecutor::DragonLeg {
+                                kind: 9, router, tokenIn: token_in, tokenOut: token_out, fee,
+                                data: (factory,).abi_encode_params().into(),
+                            }
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+            }
+            DexType::Curve => {
+                let (tok0, idx, crypto) = pool_exec.get(&leg.pool_id).and_then(|e| e.curve)?;
+                let call = enc_curve(leg.pool_id, tok0, idx, crypto, token_in, None);
                 IDragonArbExecutor::DragonLeg {
-                    kind: 3, router: constants::solidly_router(chain)?,
-                    tokenIn: token_in, tokenOut: token_out,
-                    fee: alloy::primitives::Uint::<24, 1>::from(if stable { 1u32 } else { 0u32 }),
-                    data: Bytes::new(),
+                    kind: 10, router: leg.pool_id, tokenIn: token_in, tokenOut: token_out,
+                    fee: alloy::primitives::Uint::<24, 1>::from(if crypto { 1u32 } else { 0u32 }),
+                    data: call.data,
+                }
+            }
+            DexType::Balancer => {
+                // Balancer V3 (Permit2 router) has no Dragon branch yet.
+                let exec = pool_exec.get(&leg.pool_id)?;
+                if exec.balancer_v3.is_some() { return None; }
+                let call = enc_balancer(exec.balancer, token_in, token_out, None, deadline)?;
+                IDragonArbExecutor::DragonLeg {
+                    kind: 11, router: exec.balancer.map(|(v, _)| v).unwrap_or(Address::ZERO),
+                    tokenIn: token_in, tokenOut: token_out, fee: zero24, data: call.data,
                 }
             }
             DexType::LiquidityBook => {
