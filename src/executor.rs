@@ -636,6 +636,19 @@ impl ExecContext {
         };
         let mut calls: Vec<IArbitrageRouter::Call3> = Vec::new();
         let has_v4 = cycle.iter().any(|leg| matches!(pool_info.get(&leg.pool_id), Some((DexType::UniswapV4, _))));
+        // Fixed-amount legs only where the leg actually carries an amount.
+        // The loop solver seeds ONLY leg 0 (`seed_size`); later legs have
+        // amount_in == 0, and encoding those as fixed-0 made the router
+        // SKIP the leg (`if (amountIn == 0) return;` in the V2/V3/Velo/
+        // Slipstream fixed branches), so every has_v4 cycle with a non-V4
+        // leg after leg 0 broke mid-chain and reverted empty at the final
+        // WETH settle transfer (balance < owed). A zero amount therefore
+        // encodes DYNAMIC (full current balance — the previous leg's
+        // output), matching the 0 = dynamic convention of the other
+        // sentinels and the V4 leg's own credit sentinel. Safe for the
+        // settle reserve in a simple cycle (topology `visited` set: each
+        // token is token_in of exactly one leg, so no later dynamic leg
+        // can spend a currency reserved for settle).
 
         if !cycle.is_empty() && !cycle_starts_with_v4(cycle, pool_info) {
             let first = &cycle[0];
@@ -664,7 +677,7 @@ impl ExecContext {
                     Some(key) => calls.push(enc_v4(key, token_in, leg.amount_in, self.v4_pm)),
                     None => tracing::debug!("encode_cycle: V4 pool {:?} missing PoolKey", leg.pool_id),
                 },
-                DexType::UniswapV2 if has_v4 => {
+                DexType::UniswapV2 if has_v4 && !leg.amount_in.is_zero() => {
                     let data: Vec<u8> = (v2_router, token_in, token_out, leg.amount_in, U256::from(block_deadline)).abi_encode_params();
                     calls.push(IArbitrageRouter::Call3 { target: swap_v2_fixed_sentinel(), data: data.into() });
                 }
@@ -676,7 +689,7 @@ impl ExecContext {
                     // Slipstream CL pool in UniswapV3 clothing (Ink/Soneium).
                     match self.cl_exec.get(&leg.pool_id) {
                         Some(&(ts, Some(router))) => {
-                            let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                            let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
                             calls.push(enc_slipstream(router, token_in, token_out, ts, amt, block_deadline));
                         }
                         _ => tracing::debug!("encode_cycle: Slipstream (V3-typed) router missing for {:?}", leg.pool_id),
@@ -688,7 +701,7 @@ impl ExecContext {
                         let amt = if has_v4 { leg.amount_in } else { U256::ZERO };
                         let data: Vec<u8> = (v3_swap_router, token_in, token_out, fee, amt, U256::from(block_deadline)).abi_encode_params();
                         calls.push(IArbitrageRouter::Call3 { target: swap_v3_deadline_sentinel(), data: data.into() });
-                    } else if has_v4 {
+                    } else if has_v4 && !leg.amount_in.is_zero() {
                         let data: Vec<u8> = (v3_swap_router, token_in, token_out, fee, leg.amount_in, U256::from(block_deadline)).abi_encode_params();
                         calls.push(IArbitrageRouter::Call3 { target: swap_v3_fixed_sentinel(), data: data.into() });
                     } else {
@@ -697,7 +710,7 @@ impl ExecContext {
                     }
                 }
                 DexType::Balancer => {
-                    let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                    let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
                     let call = if exec.balancer_v3.is_some() {
                         enc_balancer_v3(exec.balancer_v3, token_in, token_out, amt, block_deadline)
                     } else {
@@ -706,14 +719,14 @@ impl ExecContext {
                     match call { Some(c) => calls.push(c), None => tracing::debug!("encode_cycle: Balancer pool {:?} missing exec", leg.pool_id) }
                 }
                 DexType::Curve => {
-                    let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                    let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
                     match exec.curve {
                         Some((tok0, idx, crypto)) => calls.push(enc_curve(leg.pool_id, tok0, idx, crypto, token_in, amt)),
                         None => tracing::debug!("encode_cycle: Curve pool {:?} missing exec", leg.pool_id),
                     }
                 }
                 DexType::Sky | DexType::Linear => {
-                    let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                    let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
                     match self.sky_exec(token_in, token_out) {
                         Some(SkyExec::Erc4626 { vault, asset, atomic }) if atomic[usize::from(token_in != vault)] => calls.push(enc_erc4626(vault, asset, token_in, amt)),
                         Some(SkyExec::Wrap { wrapper, underlying, atomic }) if atomic[usize::from(token_in != wrapper)] => calls.push(enc_wrap(wrapper, underlying, token_in, amt)),
@@ -732,7 +745,7 @@ impl ExecContext {
                     let stable = matches!(dex_type, DexType::VelodromeV2Stable);
                     match self.velo_v2 {
                         Some((router, factory)) => {
-                            let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                            let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
                             calls.push(enc_velo_v2(router, factory, token_in, token_out, stable, amt, block_deadline));
                         }
                         None => tracing::debug!("encode_cycle: Velodrome V2 router not configured for chain"),
@@ -745,7 +758,7 @@ impl ExecContext {
                 DexType::VelodromeSlipstream => {
                     match self.cl_exec.get(&leg.pool_id) {
                         Some(&(ts, Some(router))) => {
-                            let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                            let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
                             calls.push(enc_slipstream(router, token_in, token_out, ts, amt, block_deadline));
                         }
                         _ => tracing::debug!("encode_cycle: Slipstream router/tickSpacing missing for {:?}", leg.pool_id),
@@ -756,7 +769,7 @@ impl ExecContext {
                 // on-chain partial-fill clamp. Fixed amount when the cycle
                 // has a V4 leg, else dynamic (full balance, clamped).
                 DexType::LiquidityBook => {
-                    let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                    let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
                     match enc_liquidity_book(exec.liquidity_book, leg.pool_id, token_in, token_out, amt, block_deadline) {
                         Some(c) => calls.push(c),
                         None => tracing::debug!("encode_cycle: LiquidityBook pool {:?} missing exec (unknown factory?)", leg.pool_id),
@@ -766,7 +779,7 @@ impl ExecContext {
                 // the cycle has a V4 leg (preserve the V4 settle reserve),
                 // else dynamic full-balance.
                 DexType::Fluid => {
-                    let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                    let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
                     match exec.fluid {
                         Some(f) => calls.push(enc_fluid(leg.pool_id, &f, token_in, token_out, amt)),
                         None => tracing::debug!("encode_cycle: Fluid pool {:?} missing exec", leg.pool_id),
@@ -775,7 +788,7 @@ impl ExecContext {
                 // PancakeSwap Infinity CL — Vault lock + CLPoolManager.swap
                 // (sentinel 21), same fixed/dynamic rule as Fluid.
                 DexType::PancakeInfinity => {
-                    let amt = if has_v4 { Some(leg.amount_in) } else { None };
+                    let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
                     match exec.infinity {
                         Some(p) => calls.push(enc_infinity(&p, token_in, amt)),
                         None => tracing::debug!("encode_cycle: Infinity pool {:?} missing exec (no Vault for chain?)", leg.pool_id),
@@ -1434,6 +1447,50 @@ mod tests {
         let r2 = enc_rocket_reth(reth, weth, dp, reth, None);
         let expr2: Vec<u8> = (reth, weth, dp, reth, U256::ZERO).abi_encode_params();
         assert_eq!(r2.data.as_ref(), expr2.as_slice());
+    }
+
+    /// Regression (sized-execution 0 on V4 chains): the loop solver seeds
+    /// only leg 0, so a has_v4 cycle's later non-V4 legs carry
+    /// amount_in == 0. They must encode DYNAMIC (sentinel 3), not
+    /// fixed-0 (sentinel 5) — the router skips fixed amountIn == 0,
+    /// breaking the chain and reverting empty at the WETH settle.
+    #[test]
+    fn v4_cycle_zero_amount_leg_encodes_dynamic_not_fixed_zero() {
+        let (weth, alt) = (addr(0x01), addr(0x02));
+        let (v4_pool, v3_pool, pm) = (addr(0x10), addr(0x11), addr(0x99));
+        let ctx = ExecContext {
+            pool_exec: HashMap::new(),
+            sky_exec: HashMap::new(),
+            v4_keys: HashMap::from([(v4_pool, V4Key {
+                currency0: weth, currency1: alt, fee: 3000,
+                tick_spacing: 60, hooks: Address::ZERO,
+            })]),
+            v3_router: addr(0x77),
+            v4_pm: pm,
+            velo_v2: None,
+            cl_exec: HashMap::new(),
+        };
+        let pool_info = HashMap::from([
+            (v4_pool, (DexType::UniswapV4, 0)),
+            (v3_pool, (DexType::UniswapV3, 3000)),
+        ]);
+        let cycle = vec![
+            TradeInstruction {
+                pool_id: v4_pool, token_in: TokenId::evm(weth),
+                token_out: TokenId::evm(alt),
+                amount_in: U256::from(1_000u64), amount_out: U256::ZERO,
+            },
+            TradeInstruction {
+                pool_id: v3_pool, token_in: TokenId::evm(alt),
+                token_out: TokenId::evm(weth),
+                amount_in: U256::ZERO, amount_out: U256::ZERO,
+            },
+        ];
+        let cd = ctx.encode_cycle_calldata(
+            &cycle, &pool_info, 4_000_000_000, TokenId::evm(weth), U256::ZERO);
+        let decoded = IArbitrageRouter::multicallCall::abi_decode(&cd).unwrap();
+        let targets: Vec<Address> = decoded.calls.iter().map(|c| c.target).collect();
+        assert_eq!(targets, vec![pm, swap_v3_sentinel()]);
     }
 
     /// build_sky_exec maps AaveAToken/RocketReth to executable variants and
