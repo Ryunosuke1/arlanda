@@ -24,59 +24,25 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
 ) {
     use std::sync::Arc;
     use std::time::Duration;
-    use alloy::providers::{ProviderBuilder, WsConnect};
 
-    let ws_url = std::env::var("WS_RPC_URL").unwrap_or_else(|_| "ws://localhost:8545".to_string());
+    // Endpoint list: WS_RPC_URLS (comma-separated) rotates on (re)connect;
+    // legacy WS_RPC_URL / localhost default preserved. Connect + subscribe
+    // (with failover) happens inside spawn_log_subscription, which owns the
+    // list so reconnects can switch providers.
+    let ws_urls = arlanda::resolve_ws_urls();
     let ticks: u64 = std::env::var("WS_TICKS").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
     let tick_secs: u64 = std::env::var("WS_TICK_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
 
     // Log scheme+host only: WS URLs routinely embed the API key in the path.
-    let ws_host = arlanda::redact_endpoint(&ws_url);
-    println!("\n=== WebSocket log-subscription mode: {} ===", ws_host);
-
-    // Bound + retry the connect: a half-dead endpoint left `connect_ws`
-    // pending ~10 min before reset (BSC/Alchemy, 2026-12-15), which parked
-    // resident startup with no error and no fallback. Defaults: 30s per
-    // attempt, 5 attempts, backoff 1s→16s. Tunable via
-    // WS_CONNECT_TIMEOUT_SECS / WS_CONNECT_ATTEMPTS.
-    let connect_timeout = Duration::from_secs(
-        std::env::var("WS_CONNECT_TIMEOUT_SECS").ok().and_then(|s| s.parse().ok())
-            .filter(|&n| n > 0).unwrap_or(30),
-    );
-    let connect_attempts: u32 = std::env::var("WS_CONNECT_ATTEMPTS").ok()
-        .and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(5);
-    let mut ws = None;
-    let mut backoff = Duration::from_secs(1);
-    for attempt in 1..=connect_attempts {
-        match tokio::time::timeout(
-            connect_timeout,
-            ProviderBuilder::new().connect_ws(WsConnect::new(ws_url.clone())),
-        )
-        .await
-        {
-            Ok(Ok(p)) => { ws = Some(p); break; }
-            Ok(Err(e)) => eprintln!(
-                "WS connect attempt {attempt}/{connect_attempts} to {ws_host} failed: {e}"
-            ),
-            Err(_) => eprintln!(
-                "WS connect attempt {attempt}/{connect_attempts} to {ws_host} timed out after {connect_timeout:?}"
-            ),
-        }
-        if attempt < connect_attempts {
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(Duration::from_secs(16));
-        }
-    }
-    let ws = match ws {
-        Some(p) => p,
-        None => {
-            eprintln!("failed to connect WS provider at {ws_host} after {connect_attempts} attempts");
-            return;
-        }
-    };
+    let ws_hosts: Vec<String> = ws_urls
+        .iter()
+        .enumerate()
+        .map(|(i, u)| format!("{}/{} {}", i + 1, ws_urls.len(), arlanda::redact_endpoint(u)))
+        .collect();
+    println!("\n=== WebSocket log-subscription mode: {} ===", ws_hosts.join(", "));
 
     let engine = Arc::new(engine);
-    let _sub = match engine.clone().spawn_log_subscription(ws, chain, profit_token).await {
+    let _sub = match engine.clone().spawn_log_subscription(ws_urls, chain, profit_token).await {
         Ok(handle) => handle,
         Err(e) => { eprintln!("spawn_log_subscription failed: {}", e); return; }
     };
