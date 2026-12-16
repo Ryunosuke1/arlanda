@@ -73,6 +73,18 @@ pub const ELYSIUM_AERO_CL_FACTORY: Address = address!("efd7a089d3057f05189b05f74
 /// velodrome-finance/superchain-slipstream; 0 pools on Unichain at
 /// verification — wired so future pools are picked up).
 pub const UNICHAIN_VELODROME_CL_FACTORY: Address = address!("718E46d0962A66942E233760a8bd6038Ce54EdCD");
+/// Curve factories on Unichain (official deployments; verified 2026-12-16).
+pub const UNICHAIN_CURVE_STABLE_FACTORY: Address = address!("604388Bb1159AFd21eB5191cE22b4DeCdEE2Ae22");
+pub const UNICHAIN_CURVE_TWOCRYPTO_FACTORY: Address = address!("c9Fe0C63Af9A39402e8a5514f9c43Af0322b665F");
+pub const UNICHAIN_CURVE_TRICRYPTO_FACTORY: Address = address!("5702BDB1Ec244704E3cBBaAE11a0275aE5b07499");
+/// Velodrome V2 leaf PoolFactory on Unichain (superchain deterministic,
+/// same as Ink; verified 2026-12-16: allPoolsLength=17).
+pub const UNICHAIN_VELODROME_V2_FACTORY: Address = address!("31832f2a97Fd20664D76Cc421207669b55CE4BC0");
+/// Velodrome leaf router (superchain deterministic; same address on
+/// Unichain/Ink/Soneium). Route is {from,to,stable} WITHOUT factory
+/// (verified 2026-12-16: getAmountsOut route3 succeeds, route4 reverts;
+/// factory() == leaf factory, weth() == WETH predeploy).
+pub const VELODROME_LEAF_ROUTER: Address = address!("3a63171DD9BebF4D07BC782FECC7eb0b890C2A45");
 /// Aero Slipstream SwapRouter — same deterministic address on Ethereum /
 /// Arbitrum / Base / Robinhood (official dromos-labs/metadex-slipstream-
 /// public `deployment-addresses/cl-{ethereum,arbitrum,base,robinhood}.json`;
@@ -326,7 +338,7 @@ pub const BASE_CONFIG: ChainConfig = ChainConfig {
         // PoolFactory on-chain. ~28k pools: SOLIDLY_MAX_POOLS caps the scan to the
         // most-recent N (where meme pairs live). This is where most Base meme
         // liquidity actually sits (the CL subgraph above is blue-chip).
-        DexEntry::onchain_solidly("aerodrome_v2", AERODROME_POOL_FACTORY),
+        DexEntry::onchain_solidly("aerodrome_v2", AERODROME_POOL_FACTORY).with_solidly_route_factory(),
         // Uniswap V4 via The Graph (`uniswap-v4-base` subgraph).
         // Uniswap V4 via on-chain PoolManager `Initialize` scan (moved
         // on-chain 2026-12-08 — the subgraph deployment HNCFA9Ty… is correctly
@@ -563,6 +575,27 @@ pub const MONAD_PANCAKE_V3_FACTORY: Address = address!("0BFbCF9fa4F9c56B0F40a671
 pub const MONAD_OCTOSWAP_V3_FACTORY: Address = address!("30Db57a29acf3641dfC3885af2e5F1f5a408d9CB");
 pub const MONAD_SWYRL_V3_FACTORY: Address = address!("02a898F85a6984213Ac6d2577ff3406394172abf");
 pub const MONAD_PANGOLIN_V3_FACTORY: Address = address!("44805F92db5bb31B54632A55fC4b2b7E885B0e0e");
+// Curve on Monad (official docs.curve.finance deployments; verified
+// on-chain 2026-12-16: stableswap pool_count=34, twocrypto=13 with a live
+// WMON/USDC get_dy, tricrypto=1 whose get_dy reverts — unseeded, the
+// discovery get_dy gate skips it). Factory enumeration needs no getLogs,
+// which matters on Monad (public RPC caps eth_getLogs at 100 blocks).
+pub const MONAD_CURVE_STABLE_FACTORY: Address = address!("8271e06E5887FE5ba05234f5315c19f3Ec90E8aD");
+pub const MONAD_CURVE_TWOCRYPTO_FACTORY: Address = address!("e7FBd704B938cB8fe26313C3464D4b7B7348c88C");
+pub const MONAD_CURVE_TRICRYPTO_FACTORY: Address = address!("6E28493348446503db04A49621d8e6C9A40015FB");
+// OctoSwap Classic (V2) on Monad (official docs.octo.exchange; verified
+// 2026-12-16: allPairsLength=67, router.factory() matches, WMON/USDC
+// reserves live).
+pub const MONAD_OCTOSWAP_V2_FACTORY: Address = address!("Ce104732685B9D7b2F07A09d828F6b19786cdA32");
+pub const MONAD_OCTOSWAP_V2_ROUTER: Address = address!("60fd5Aa15Debd5ffdEfB5129FD9FD8A34d80d608");
+// LFJ (Trader Joe) V1 on Monad (official docs.lfj.gg; verified 2026-12-16:
+// allPairsLength=16, WMON/USDC pair with reserves). LB factory has 78
+// pairs but the LBQuoter's official mainnet listing is unconfirmed, so LB
+// stays unwired until the quoter source is verified.
+pub const MONAD_LFJ_V1_FACTORY: Address = address!("e32D45C2B1c17a0fE0De76f1ebFA7c44B7810034");
+/// LFJ V1 router on Monad (developers.lfj.gg; factory()/wNative()
+/// verified on-chain 2026-12-16). Standard V2 path router.
+pub const MONAD_LFJ_V1_ROUTER: Address = address!("4faCe5b0EF2757Ceb9151D14C036A1135931C70E");
 
 pub const MONAD_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Monad,
@@ -600,6 +633,13 @@ pub const MONAD_CONFIG: ChainConfig = ChainConfig {
         // verified quoter is wired here.
         DexEntry::geckoterminal_v3("swyrl_v3", "monad/swyrl-cl", MONAD_SWYRL_V3_FACTORY, None),
         DexEntry::geckoterminal_v3("pangolin_v3", "monad/pangolin-v3-monad", MONAD_PANGOLIN_V3_FACTORY, None),
+        // Curve factories (enumeration, no getLogs) + V2 forks. Added
+        // 2026-12-16 coverage batch; see address comments above.
+        DexEntry::curve_onchain("curve_stableswap_ng", MONAD_CURVE_STABLE_FACTORY),
+        DexEntry::curve_twocrypto_onchain("curve_twocrypto_ng", MONAD_CURVE_TWOCRYPTO_FACTORY),
+        DexEntry::curve_crypto_onchain("curve_tricrypto_ng", MONAD_CURVE_TRICRYPTO_FACTORY),
+        DexEntry::onchain_v2("octoswap_v2", MONAD_OCTOSWAP_V2_FACTORY).with_router(MONAD_OCTOSWAP_V2_ROUTER),
+        DexEntry::onchain_v2("lfj_v1", MONAD_LFJ_V1_FACTORY).with_router(MONAD_LFJ_V1_ROUTER),
     ],
 };
 
@@ -667,6 +707,18 @@ pub const UNICHAIN_CONFIG: ChainConfig = ChainConfig {
         // nothing to simulate against — wire it only after a `factory()`
         // match + swap simulation on a live pool.
         DexEntry::aero_slipstream("velodrome_slipstream", UNICHAIN_VELODROME_CL_FACTORY),
+        // Curve on Unichain (official docs.curve.finance deployments;
+        // verified on-chain 2026-12-16: stableswap pool_count=30,
+        // twocrypto=12, tricrypto=32, live get_dy on sampled pools; empty
+        // pools are dropped by the discovery get_dy gate).
+        DexEntry::curve_onchain("curve_stableswap_ng", UNICHAIN_CURVE_STABLE_FACTORY),
+        DexEntry::curve_twocrypto_onchain("curve_twocrypto_ng", UNICHAIN_CURVE_TWOCRYPTO_FACTORY),
+        DexEntry::curve_crypto_onchain("curve_tricrypto_ng", UNICHAIN_CURVE_TRICRYPTO_FACTORY),
+        // Velodrome V2 leaf PoolFactory (superchain deterministic address,
+        // same as Ink; verified 2026-12-16: allPoolsLength=17,
+        // getPool(WETH,USDC,volatile) live). Router not yet verified —
+        // discovery/quote only until a factory() match + swap simulation.
+        DexEntry::onchain_solidly("velodrome_v2", UNICHAIN_VELODROME_V2_FACTORY).with_router(VELODROME_LEAF_ROUTER),
     ],
 };
 
@@ -1551,6 +1603,8 @@ pub const MANTLE_CONFIG: ChainConfig = ChainConfig {
         // Merchant Moe Liquidity Book (V2.2 codebase; 198 pairs at wiring).
         DexEntry::liquidity_book("merchant_moe_lb", MERCHANT_MOE_LB_FACTORY, MERCHANT_MOE_LB_QUOTER)
             .with_router(MERCHANT_MOE_LB_ROUTER),
+        // Aave V3 aToken linear legs (10 reserves, verified 2026-12-16).
+        DexEntry::linear("linear_mint_redeem"),
     ],
 };
 
@@ -1644,6 +1698,30 @@ pub const LINEA_UNIV3_ROUTER: Address = address!("3d4e44Eb1374240CE5F1B871ab261C
 pub const LINEA_UNIV3_FROM_BLOCK: u64 = 831_440;
 pub const LINEA_PANCAKESWAP_V3_ROUTER: Address = address!("678Aa4bF4E210cf2166753e054d5b7c31cc7fa86"); // SmartRouter (Linea)
 pub const LINEA_PANCAKESWAP_V3_FROM_BLOCK: u64 = 1_468;
+// Linea venues added 2026-12-16 coverage batch (official docs + on-chain
+// verification): Etherex (docs.etherex.finance) Solidly allPairsLength=141
+// with pair fee() in ppm + Ramses-style V3 with a live WETH/USDC quote at
+// market price; SushiSwap (docs.sushi.com) V2 allPairsLength=28.
+pub const LINEA_ETHEREX_V2_FACTORY: Address = address!("C0b920f6f1d6122B8187c031554dc8194F644592");
+pub const LINEA_ETHEREX_V2_ROUTER: Address = address!("32dB39c56C171b4c96e974dDeDe8E42498929c54");
+pub const LINEA_ETHEREX_V3_FACTORY: Address = address!("Ae334f70A7FC44FCC2df9e6A37BC032497Cf80f1");
+pub const LINEA_ETHEREX_V3_QUOTER_V2: Address = address!("E660C95E17884b6C81B01445EFC24556f8ABa037");
+/// Etherex V3 SwapRouter (docs.etherex.finance; WETH9() + pool-deployer
+/// immutable verified 2026-12-16). Ramses form: exactInputSingle keys by
+/// int24 tickSpacing with deadline (selector 0xa026383e).
+pub const LINEA_ETHEREX_V3_ROUTER: Address = address!("8BE024b5c546B5d45CbB23163e1a4dca8fA5052A");
+pub const LINEA_SUSHI_V2_FACTORY: Address = address!("fbc12984689e5f15626bad03ad60160fe98b303c");
+pub const LINEA_SUSHI_V2_ROUTER: Address = address!("2abf469074dc0b54d793850807e6eb5faf2625b1");
+pub const LINEA_SUSHI_V3_FACTORY: Address = address!("c35dadb65012ec5796536bd9864ed8773abc74c4");
+pub const LINEA_SUSHI_V3_QUOTER: Address = address!("fb7ef66a7e61224dd6fcd0d7d9c3be5c8b049b9f");
+/// Sushi V3 SwapRouter on Linea (sushiswap/v3-periphery deployments;
+/// factory()/WETH9() verified 2026-12-16). Original SwapRouter form:
+/// fee-keyed exactInputSingle WITH deadline (0x414bf389).
+pub const LINEA_SUSHI_V3_ROUTER: Address = address!("b1E835Dc2785b52265711e17fCCb0fd018226a6e");
+/// Factory deploy blocks on Linea (archive eth_getCode binary search,
+/// 2026-12-16; scans start at deployment).
+pub const LINEA_ETHEREX_V3_FROM_BLOCK: u64 = 21_254_948;
+pub const LINEA_SUSHI_V3_FROM_BLOCK: u64 = 53_256;
 
 pub const LINEA_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Linea,
@@ -1669,6 +1747,12 @@ pub const LINEA_CONFIG: ChainConfig = ChainConfig {
         // Linea) + Linea SmartRouter.
         DexEntry::onchain_v3("pancakeswap_v3", PANCAKESWAP_V3_FACTORY, PANCAKESWAP_V3_QUOTER_V2, LINEA_PANCAKESWAP_V3_FROM_BLOCK)
             .with_router(LINEA_PANCAKESWAP_V3_ROUTER),
+        DexEntry::onchain_solidly("etherex_v2", LINEA_ETHEREX_V2_FACTORY).with_router(LINEA_ETHEREX_V2_ROUTER),
+        DexEntry::onchain_v3("etherex_v3", LINEA_ETHEREX_V3_FACTORY, LINEA_ETHEREX_V3_QUOTER_V2, LINEA_ETHEREX_V3_FROM_BLOCK)
+            .with_quote_by_tick_spacing()
+            .with_router(LINEA_ETHEREX_V3_ROUTER),
+        DexEntry::onchain_v2("sushiswap_v2", LINEA_SUSHI_V2_FACTORY).with_router(LINEA_SUSHI_V2_ROUTER),
+        DexEntry::onchain_v3("sushiswap_v3", LINEA_SUSHI_V3_FACTORY, LINEA_SUSHI_V3_QUOTER, LINEA_SUSHI_V3_FROM_BLOCK).with_router(LINEA_SUSHI_V3_ROUTER),
     ],
 };
 
@@ -1684,6 +1768,40 @@ pub const LINEA_CONFIG: ChainConfig = ChainConfig {
 pub const SONIC_UNISWAP_V3_FACTORY: Address = address!("cb2436774c3e191c85056d248ef4260ce5f27a9d");
 pub const SONIC_UNISWAP_V3_QUOTER_V2: Address = address!("5911cb3633e764939edc2d92b7e1ad375bb57649");
 pub const SONIC_UNISWAP_V3_FROM_BLOCK: u64 = 1_693_557;
+// Sonic venues added 2026-12-16 coverage batch (official docs + on-chain
+// verification; factory deploy blocks measured by archive eth_getCode
+// binary search on publicnode):
+// - Shadow (docs.shadow.so): Solidly PairFactory allPairsLength=18,404
+//   (pair fee() in ppm, factory getFee reverts) + Ramses-style V3
+//   (tickSpacing-keyed, live wS/USDC quote).
+// - Equalizer (docs.equalizer.exchange): Solidly factory
+//   allPairsLength=2,273, getFee in 1e18 scale.
+// - SushiSwap (docs.sushi.com): V2 allPairsLength=149, V3 standard
+//   UniV3 with live quote.
+// - Beets: Balancer V2 canonical Vault (docs.beets.fi states Sonic uses
+//   the canonical Vault; code present, deploy block 368,312).
+pub const SONIC_SHADOW_V2_FACTORY: Address = address!("2dA25E7446A70D7be65fd4c053948BEcAA6374c8");
+pub const SONIC_SHADOW_V2_ROUTER: Address = address!("1D368773735ee1E678950B7A97bcA2CafB330CDc");
+pub const SONIC_SHADOW_V3_FACTORY: Address = address!("cD2d0637c94fe77C2896BbCBB174cefFb08DE6d7");
+pub const SONIC_SHADOW_V3_QUOTER_V2: Address = address!("219b7ADebc0935a3eC889a148c6924D51A07535A");
+/// Shadow V3 SwapRouter (docs.shadow.so; WETH9() + pool-deployer
+/// immutable verified 2026-12-16). Ramses form: tickSpacing + deadline.
+pub const SONIC_SHADOW_V3_ROUTER: Address = address!("5543c6176feb9b4b179078205d7c29eea2e2d695");
+pub const SONIC_SHADOW_V3_FROM_BLOCK: u64 = 1_705_781;
+pub const SONIC_EQUALIZER_FACTORY: Address = address!("DDD9845Ba0D8f38d3045f804f67A1a8B9A528FcC");
+/// Equalizer Router v3 on Sonic (docs.equalizer.exchange; factory()/weth()
+/// verified 2026-12-16). Route {from,to,stable} without factory.
+pub const SONIC_EQUALIZER_ROUTER: Address = address!("cC6169aA1E879d3a4227536671F85afdb2d23fAD");
+pub const SONIC_SUSHI_V2_FACTORY: Address = address!("b45e53277a7e0f1d35f2a77160e91e25507f1763");
+pub const SONIC_SUSHI_V2_ROUTER: Address = address!("9b3336186a38e1b6c21955d112dbb0343ee061ee");
+pub const SONIC_SUSHI_V3_FACTORY: Address = address!("46b3fdf7b5cde91ac049936bf0bdb12c5d22202e");
+pub const SONIC_SUSHI_V3_QUOTER: Address = address!("e43ca1dee3f0fc1e2df73a0745674545f11a59f5");
+/// Sushi V3 SwapRouter on Sonic (factory()/WETH9() verified 2026-12-16;
+/// fee + deadline form).
+pub const SONIC_SUSHI_V3_ROUTER: Address = address!("1400feFD6F9b897970f00Df6237Ff2B8b27Dc82C");
+pub const SONIC_SUSHI_V3_FROM_BLOCK: u64 = 347_590;
+pub const SONIC_BEETS_VAULT: Address = address!("BA12222222228d8Ba445958a75a0704d566BF2C8");
+pub const SONIC_BEETS_FROM_BLOCK: u64 = 368_312;
 
 pub const SONIC_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Sonic,
@@ -1707,6 +1825,20 @@ pub const SONIC_CONFIG: ChainConfig = ChainConfig {
         // 82M-block history: 50k pages (publicnode cap) = ~1,650 windows
         // instead of ~8,230 at the 10k default.
         .with_block_page(50_000),
+        // Shadow Solidly (18,404 pairs; SOLIDLY_MAX_POOLS caps the scan to
+        // recent listings when set) + Ramses-style Shadow V3.
+        DexEntry::onchain_solidly("shadow_v2", SONIC_SHADOW_V2_FACTORY).with_router(SONIC_SHADOW_V2_ROUTER),
+        DexEntry::onchain_v3("shadow_v3", SONIC_SHADOW_V3_FACTORY, SONIC_SHADOW_V3_QUOTER_V2, SONIC_SHADOW_V3_FROM_BLOCK)
+            .with_quote_by_tick_spacing()
+            .with_router(SONIC_SHADOW_V3_ROUTER)
+            .with_block_page(50_000),
+        DexEntry::onchain_solidly("equalizer_v2", SONIC_EQUALIZER_FACTORY).with_router(SONIC_EQUALIZER_ROUTER),
+        DexEntry::onchain_v2("sushiswap_v2", SONIC_SUSHI_V2_FACTORY).with_router(SONIC_SUSHI_V2_ROUTER),
+        DexEntry::onchain_v3("sushiswap_v3", SONIC_SUSHI_V3_FACTORY, SONIC_SUSHI_V3_QUOTER, SONIC_SUSHI_V3_FROM_BLOCK)
+            .with_router(SONIC_SUSHI_V3_ROUTER)
+            .with_block_page(50_000),
+        DexEntry::balancer("beets_v2", SONIC_BEETS_VAULT, SONIC_BEETS_FROM_BLOCK)
+            .with_block_page(50_000),
     ],
 };
 
@@ -1722,6 +1854,19 @@ pub const SCROLL_UNISWAP_V3_QUOTER_V2: Address = address!("2566e082Cb1656d22BCbe
 pub const SCROLL_UNISWAP_V3_ROUTER: Address = address!("fc30937f5cDe93Df8d48aCAF7e6f5D8D8A31F636");
 pub const SCROLL_UNISWAP_V3_FROM_BLOCK: u64 = 1_326_628;
 pub const SCROLL_USDC_E: Address = address!("06eFdBFf2a14a7c8E15944D1F4A48F9F95F663A4");
+// SushiSwap on Scroll (official docs.sushi.com; verified 2026-12-16:
+// V2 allPairsLength=105, router.factory() matches; V3 standard UniV3,
+// quoter.factory() matches).
+pub const SCROLL_SUSHI_V2_FACTORY: Address = address!("b45e53277a7e0f1d35f2a77160e91e25507f1763");
+pub const SCROLL_SUSHI_V2_ROUTER: Address = address!("9b3336186a38e1b6c21955d112dbb0343ee061ee");
+pub const SCROLL_SUSHI_V3_FACTORY: Address = address!("46b3fdf7b5cde91ac049936bf0bdb12c5d22202e");
+pub const SCROLL_SUSHI_V3_QUOTER: Address = address!("e43ca1dee3f0fc1e2df73a0745674545f11a59f5");
+/// Sushi V3 SwapRouter on Scroll (factory()/WETH9() verified 2026-12-16;
+/// fee + deadline form).
+pub const SCROLL_SUSHI_V3_ROUTER: Address = address!("33d91116e0370970444B0281AB117e161fEbFcdD");
+/// Sushi V3 factory deploy block on Scroll (archive eth_getCode binary
+/// search, 2026-12-16; scan starts at deployment).
+pub const SCROLL_SUSHI_V3_FROM_BLOCK: u64 = 82_522;
 
 pub const SCROLL_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Scroll,
@@ -1745,6 +1890,10 @@ pub const SCROLL_CONFIG: ChainConfig = ChainConfig {
         .with_router(SCROLL_UNISWAP_V3_ROUTER)
         // 36.7M-block history: 50k pages = ~734 windows vs ~3,670 at 10k.
         .with_block_page(50_000),
+        DexEntry::onchain_v2("sushiswap_v2", SCROLL_SUSHI_V2_FACTORY).with_router(SCROLL_SUSHI_V2_ROUTER),
+        DexEntry::onchain_v3("sushiswap_v3", SCROLL_SUSHI_V3_FACTORY, SCROLL_SUSHI_V3_QUOTER, SCROLL_SUSHI_V3_FROM_BLOCK)
+            .with_router(SCROLL_SUSHI_V3_ROUTER)
+            .with_block_page(50_000),
     ],
 };
 
@@ -1786,6 +1935,18 @@ pub const INK_UNISWAP_V4_POOL_MANAGER: Address = address!("360e68faccca8ca495c1b
 pub const INK_UNISWAP_V4_FROM_BLOCK: u64 = 4_580_556;
 pub const INK_INKYSWAP_V2_FACTORY: Address = address!("458C5d5B75ccBA22651D2C5b61cB1EA1e0b0f95D");
 pub const INK_INKYSWAP_V2_ROUTER: Address = address!("A8C1C38FF57428e5C3a34E0899Be5Cb385476507");
+// Ink venues added 2026-12-16: Curve (official deployments; stableswap
+// pool_count=14, twocrypto=13, live get_dy), Uniswap V3 (official RFC;
+// quoter/router factory() match, WETH/USDC pools exist but liquidity=0 —
+// flagship pair dormant, other pairs via scan; factory deploy 284,117),
+// Uniswap V2 (allPairsLength=67, router unverified).
+pub const INK_CURVE_STABLE_FACTORY: Address = address!("046207cB759F527b6c10C2D61DBaca45513685CC");
+pub const INK_CURVE_TWOCRYPTO_FACTORY: Address = address!("d125E7a0cEddF89c6473412d85835450897be6Dc");
+pub const INK_UNISWAP_V3_FACTORY: Address = address!("640887A9ba3A9C53Ed27D0F7e8246A4F933f3424");
+pub const INK_UNISWAP_V3_QUOTER_V2: Address = address!("96b572D2d880cf2Fa2563651BD23ADE6f5516652");
+pub const INK_UNISWAP_V3_ROUTER: Address = address!("177778F19E89dD1012BdBe603F144088A95C4B53");
+pub const INK_UNISWAP_V3_FROM_BLOCK: u64 = 284_117;
+pub const INK_UNISWAP_V2_FACTORY: Address = address!("fe57A6BA1951F69aE2Ed4abe23e0f095DF500C04");
 
 pub const INK_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Ink,
@@ -1800,7 +1961,7 @@ pub const INK_CONFIG: ChainConfig = ChainConfig {
     ],
     dexes: &[
         // Velodrome V2 (Solidly) — factory enumeration (allPools).
-        DexEntry::onchain_solidly("velodrome_v2", INK_VELODROME_V2_FACTORY),
+        DexEntry::onchain_solidly("velodrome_v2", INK_VELODROME_V2_FACTORY).with_router(INK_VELODROME_V2_ROUTER),
         // Velodrome Slipstream CL — CLPoolCreated scan from factory deploy.
         // Full history is ~2,050 windows of 10k; CL_FROM_BLOCK bounds it.
         DexEntry::onchain_slipstream(
@@ -1816,6 +1977,14 @@ pub const INK_CONFIG: ChainConfig = ChainConfig {
         // InkySwap V2 — factory enumeration (allPairs).
         DexEntry::onchain_v2("inkyswap_v2", INK_INKYSWAP_V2_FACTORY)
             .with_router(INK_INKYSWAP_V2_ROUTER),
+        DexEntry::curve_onchain("curve_stableswap_ng", INK_CURVE_STABLE_FACTORY),
+        DexEntry::curve_twocrypto_onchain("curve_twocrypto_ng", INK_CURVE_TWOCRYPTO_FACTORY),
+        DexEntry::onchain_v3("uniswap_v3", INK_UNISWAP_V3_FACTORY, INK_UNISWAP_V3_QUOTER_V2, INK_UNISWAP_V3_FROM_BLOCK)
+            .with_router(INK_UNISWAP_V3_ROUTER)
+            .with_block_page(50_000),
+        DexEntry::onchain_v2("uniswap_v2", INK_UNISWAP_V2_FACTORY),
+        // Tydro (Aave V3 white-label) aToken linear legs.
+        DexEntry::linear("linear_mint_redeem"),
     ],
 };
 
@@ -1900,6 +2069,17 @@ pub const XLAYER_CONFIG: ChainConfig = ChainConfig {
 pub const SONEIUM_USDC_E: Address = address!("ba9986d2381edf1da03b0b9c1f8b00dc4aacc369");
 pub const SONEIUM_VELODROME_CL_FROM_BLOCK: u64 = 21_820_501;
 pub const SONEIUM_UNISWAP_V4_FROM_BLOCK: u64 = 2_473_300;
+// Soneium venues added 2026-12-16: Uniswap V3 (official RFC, Labs deploy;
+// quoter/router factory() match, live WETH/USDC.e quote; factory deploy
+// 3,254,740 — full scan is ~29k windows at the 1,000-block getLogs cap,
+// bound with V3_FROM_BLOCK) and Uniswap V2 (allPairsLength=19, router
+// factory/WETH match, WETH/USDC.e reserves live).
+pub const SONEIUM_UNISWAP_V3_FACTORY: Address = address!("42ae7ec7ff020412639d443e245d936429fbe717");
+pub const SONEIUM_UNISWAP_V3_QUOTER_V2: Address = address!("3e6c707d0125226ff60f291b6bd1404634f00aba");
+pub const SONEIUM_UNISWAP_V3_ROUTER: Address = address!("7e40db01736f88464e5f4e42394f3d5bbb6705b9");
+pub const SONEIUM_UNISWAP_V3_FROM_BLOCK: u64 = 3_254_740;
+pub const SONEIUM_UNISWAP_V2_FACTORY: Address = address!("97febbc2adbd5644ba22736e962564b23f5828ce");
+pub const SONEIUM_UNISWAP_V2_ROUTER: Address = address!("273f68c234fa55b550b40e563c4a488e0d334320");
 
 pub const SONEIUM_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Soneium,
@@ -1909,7 +2089,7 @@ pub const SONEIUM_CONFIG: ChainConfig = ChainConfig {
     susds: None,
     default_rpc_endpoints: &["https://rpc.soneium.org"],
     dexes: &[
-        DexEntry::onchain_solidly("velodrome_v2", INK_VELODROME_V2_FACTORY),
+        DexEntry::onchain_solidly("velodrome_v2", INK_VELODROME_V2_FACTORY).with_router(INK_VELODROME_V2_ROUTER),
         DexEntry::onchain_slipstream(
             "velodrome_cl",
             INK_VELODROME_CL_FACTORY,
@@ -1920,6 +2100,13 @@ pub const SONEIUM_CONFIG: ChainConfig = ChainConfig {
         .with_block_page(1_000),
         DexEntry::onchain_v4("uniswap_v4", INK_UNISWAP_V4_POOL_MANAGER, SONEIUM_UNISWAP_V4_FROM_BLOCK)
             .with_block_page(1_000),
+        DexEntry::onchain_v3("uniswap_v3", SONEIUM_UNISWAP_V3_FACTORY, SONEIUM_UNISWAP_V3_QUOTER_V2, SONEIUM_UNISWAP_V3_FROM_BLOCK)
+            .with_router(SONEIUM_UNISWAP_V3_ROUTER)
+            .with_block_page(1_000),
+        DexEntry::onchain_v2("uniswap_v2", SONEIUM_UNISWAP_V2_FACTORY)
+            .with_router(SONEIUM_UNISWAP_V2_ROUTER),
+        // Sake Finance (Aave fork) aToken linear legs.
+        DexEntry::linear("linear_mint_redeem"),
     ],
 };
 
@@ -2243,6 +2430,11 @@ pub fn is_deadline_v3_router(router: Address) -> bool {
         BSC_PANCAKESWAP_V3_ROUTER,
         LINEA_PANCAKESWAP_V3_ROUTER,
         ROBINHOOD_GOO_SWAP_ROUTER,
+        // Sushi V3 SwapRouters (original SwapRouter: fee + deadline,
+        // verified 2026-12-16 on Linea/Sonic/Scroll).
+        LINEA_SUSHI_V3_ROUTER,
+        SONIC_SUSHI_V3_ROUTER,
+        SCROLL_SUSHI_V3_ROUTER,
     ]
     .contains(&router)
 }
@@ -2353,6 +2545,15 @@ pub fn aave_v3_pool(chain: Chain) -> Option<Address> {
             Some(address!("794a61358D6845594F94dc1db02A252b5b4814aD"))
         }
         Chain::Base => Some(address!("A238Dd80C259a72e81d7e4664a9801593F98d1c5")),
+        // Added 2026-12-16 coverage batch (official docs + on-chain
+        // getReservesList/ReserveData layout verification):
+        // Ink = Tydro Aave V3 white-label (14 reserves), Soneium = Sake
+        // Finance Aave fork (12 reserves; canonical Aave V3 also exists
+        // with 3 reserves — multi-pool support is a follow-up), Mantle =
+        // Aave V3 (10 reserves, getMarketId "Aave V3 Mantle Market").
+        Chain::Ink => Some(address!("2816cf15F6d2A220E789aA011D5EE4eB6c47FEbA")),
+        Chain::Soneium => Some(address!("3C3987A310ee13F7B8cBBe21D97D4436ba5E4B5f")),
+        Chain::Mantle => Some(address!("458F293454fE0d67EC0655f3672301301DD51422")),
         _ => None,
     }
 }
@@ -2404,9 +2605,10 @@ pub const VELODROME_V2_FACTORY_OP: Address = address!("F1046053aa5682b4F9a81b548
 pub fn velodrome_v2_router(chain: Chain) -> Option<(Address, Address)> {
     match chain {
         Chain::Optimism => Some((VELODROME_V2_ROUTER_OP, VELODROME_V2_FACTORY_OP)),
-        // Ink leaf deployment (verified 2026-12-15: Router.weth() = WETH
-        // predeploy, factory allPoolsLength = 130).
-        Chain::Ink | Chain::Soneium => Some((INK_VELODROME_V2_ROUTER, INK_VELODROME_V2_FACTORY)),
+        // Ink/Soneium/Unichain leaf deployments are NOT here: their Route
+        // is {from,to,stable} without factory (verified 2026-12-16), so
+        // the Velodrome-style sentinel this fallback feeds would revert.
+        // Those pools carry per-pool router+shape from discovery instead.
         _ => None,
     }
 }

@@ -169,6 +169,9 @@ impl PoolDiscovery for VelodromeV2MessariDiscovery {
                         reserve1: U256::ZERO,
                         fee_ppm,
                         stale: true,
+                        router: None,
+                        factory: None,
+                        route_with_factory: true,
                     })
                 } else {
                     AnyPool::VelodromeV2Volatile(VelodromeV2VolatilePool {
@@ -181,6 +184,9 @@ impl PoolDiscovery for VelodromeV2MessariDiscovery {
                         reserve1: U256::ZERO,
                         fee_ppm,
                         stale: true,
+                        router: None,
+                        factory: None,
+                        route_with_factory: true,
                     })
                 };
                 pools.push(any);
