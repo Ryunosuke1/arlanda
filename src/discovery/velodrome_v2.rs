@@ -124,6 +124,9 @@ impl PoolDiscovery for VelodromeDiscovery {
                         reserve0: U256::ZERO,
                         reserve1: U256::ZERO,
                         stale: true,
+                        router: None,
+                        factory: None,
+                        route_with_factory: true,
                     });
 
                     pools.push(pool);
@@ -138,6 +141,9 @@ impl PoolDiscovery for VelodromeDiscovery {
                         reserve0: U256::ZERO,
                         reserve1: U256::ZERO,
                         stale: true,
+                        router: None,
+                        factory: None,
+                        route_with_factory: true,
                     });
                     
                     pools.push(pool);

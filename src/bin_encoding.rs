@@ -257,6 +257,38 @@ pub(crate) fn encode_slipstream_call(router: Address, token_in: Address, token_o
 pub(crate) fn swap_aave_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 22; Address::new(b) }
 /// Rocket Pool rETH mint/burn via native-ETH value legs.
 pub(crate) fn swap_rocket_reth_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 23; Address::new(b) }
+pub(crate) fn swap_velo_v2_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 15; Address::new(b) }
+pub(crate) fn swap_velo_v2_fixed_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 16; Address::new(b) }
+/// Original Solidly / Ramses-lineage (Route without factory), sentinel 24.
+pub(crate) fn swap_solidly_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 24; Address::new(b) }
+
+/// Solidly leg encoder (mirrors executor.rs): Velodrome-style Route when
+/// `route_with_factory`, else original Solidly sentinel 24. Returns None
+/// when the router (or Velodrome factory) is unknown — fail closed.
+pub(crate) fn encode_solidly_call(
+    solidly: Option<(Option<Address>, Option<Address>, bool)>,
+    token_in: Address,
+    token_out: Address,
+    stable: bool,
+    amount_in: Option<U256>,
+    block_deadline: u64,
+) -> Option<IArbitrageRouter::Call3> {
+    let (router, factory, route_with_factory) = solidly?;
+    let router = router?;
+    if route_with_factory {
+        let factory = factory?;
+        let (target, data) = match amount_in {
+            Some(amt) => (swap_velo_v2_fixed_sentinel(),
+                (router, token_in, token_out, stable, factory, amt, U256::from(block_deadline)).abi_encode_params()),
+            None => (swap_velo_v2_sentinel(),
+                (router, token_in, token_out, stable, factory, U256::from(block_deadline)).abi_encode_params()),
+        };
+        Some(IArbitrageRouter::Call3 { target, data: data.into() })
+    } else {
+        let data: Vec<u8> = (router, token_in, token_out, stable, amount_in.unwrap_or(U256::ZERO), U256::from(block_deadline)).abi_encode_params();
+        Some(IArbitrageRouter::Call3 { target: swap_solidly_sentinel(), data: data.into() })
+    }
+}
 
 /// Encode a Balancer V3 swap leg (Router-based, Permit2-funded). `amount_in =
 /// None` → dynamic. Returns None if the pool carries no (router, pool).
@@ -420,6 +452,8 @@ pub(crate) struct PoolExec {
     pub(crate) fluid: Option<arlanda::executor::FluidExec>,
     /// PancakeSwap Infinity CL leg metadata (sentinel 21).
     pub(crate) infinity: Option<arlanda::executor::InfinityExec>,
+    /// Solidly execution: (router, factory, route_with_factory) per pool.
+    pub(crate) solidly: Option<(Option<Address>, Option<Address>, bool)>,
 }
 
 /// Build a `pool_id → PoolExec` lookup from the route's pool snapshots.
@@ -433,7 +467,7 @@ pub(crate) fn build_pool_exec(pools: &[arlanda::pool::AnyPool]) -> HashMap<Addre
             // slipstream_slot0 set: quote_key = tickSpacing, router = CL
             // SwapRouter — encode via the Slipstream sentinel (int24
             // tickSpacing ABI), not the V3 fee sentinel.
-            AnyPool::UniswapV3(u) if u.slipstream_slot0 => {
+            AnyPool::UniswapV3(u) if u.slipstream_slot0 || u.quote_by_tick_spacing => {
                 m.insert(u.id, PoolExec { router: u.router, slipstream: Some((u.quote_key as i32, u.router)), ..Default::default() });
             }
             AnyPool::UniswapV3(u) => { m.insert(u.id, PoolExec { router: u.router, ..Default::default() }); }
@@ -473,6 +507,12 @@ pub(crate) fn build_pool_exec(pools: &[arlanda::pool::AnyPool]) -> HashMap<Addre
                         ..Default::default()
                     });
                 }
+            }
+            AnyPool::VelodromeV2Volatile(p) => {
+                m.insert(p.id, PoolExec { solidly: Some((p.router, p.factory, p.route_with_factory)), ..Default::default() });
+            }
+            AnyPool::VelodromeV2Stable(p) => {
+                m.insert(p.id, PoolExec { solidly: Some((p.router, p.factory, p.route_with_factory)), ..Default::default() });
             }
             _ => {}
         }
@@ -829,6 +869,14 @@ pub(crate) fn encode_cycle_calldata(
                 }
             }
 
+            DexType::VelodromeV2Volatile | DexType::VelodromeV2Stable => {
+                let stable = matches!(dex_type, DexType::VelodromeV2Stable);
+                let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
+                match encode_solidly_call(exec.solidly, token_in, token_out, stable, amt, block_deadline) {
+                    Some(c) => calls.push(c),
+                    None => eprintln!("WARN: Solidly pool {:?} missing router/factory — skipping leg", leg.pool_id),
+                }
+            }
             _ => {
                 let swap_data: Vec<u8> = (
                     token_in,
