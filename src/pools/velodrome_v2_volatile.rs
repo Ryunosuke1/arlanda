@@ -25,12 +25,32 @@ pub struct VelodromeV2VolatilePool {
     pub reserve1: U256,
     pub fee_ppm: u32,
     pub stale: bool,
+    /// Execution router for THIS pool's factory (per-pool: a chain can run
+    /// several Solidly forks — Sonic Shadow + Equalizer — each with its own
+    /// router). `None` = unknown; encoder falls back to the chain-level
+    /// Velodrome router or skips the leg (fail closed).
+    pub router: Option<Address>,
+    /// Factory that created this pool (Velodrome-style Route carries it).
+    pub factory: Option<Address>,
+    /// Route struct shape: true = Velodrome/Aerodrome `{from,to,stable,
+    /// factory}`, false = original Solidly/Ramses `{from,to,stable}`.
+    /// The two have different swapExactTokensForTokens selectors.
+    pub route_with_factory: bool,
 }
 
 impl VelodromeV2VolatilePool {
     #[allow(clippy::too_many_arguments)] // pool constructor needs all fields; a builder would add indirection without clarity gain
     pub fn new(chain: Chain, id: Address, token0: Address, token1: Address, token0_decimals: u8, token1_decimals: u8, reserve0: U256, reserve1: U256, fee_ppm: u32) -> Self {
-        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, fee_ppm, stale: false }
+        Self { chain, id, tokens: [token0, token1], token0_decimals, token1_decimals, reserve0, reserve1, fee_ppm, stale: false, router: None, factory: None, route_with_factory: false }
+    }
+
+    /// Attach execution routing (router + factory + Route shape) discovered
+    /// alongside the pool. See the field docs.
+    pub fn with_exec(mut self, router: Option<Address>, factory: Option<Address>, route_with_factory: bool) -> Self {
+        self.router = router;
+        self.factory = factory;
+        self.route_with_factory = route_with_factory;
+        self
     }
 
     pub async fn refresh<P: Provider>(&mut self, provider: &P) -> Result<(), ArlandaError> {
@@ -137,6 +157,9 @@ mod tests {
             reserve0: U256::ZERO,
             reserve1: U256::ZERO,
             stale: false,
+            router: None,
+            factory: None,
+            route_with_factory: false,
         };
         assert_eq!(pool.metadata().fee_ppm, 3000, "VelodromeV2Volatile with 30bps fee should report 3000 ppm");
     }

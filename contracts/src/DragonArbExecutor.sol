@@ -165,6 +165,81 @@ interface IInfinityCLPoolManager {
 }
 
 
+/// Velodrome/Aerodrome V2 router: Route carries the factory (different
+/// selector than the original Solidly router above).
+interface IVelodromeRouter {
+    struct Route { address from; address to; bool stable; address factory; }
+    function swapExactTokensForTokens(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        Route[] calldata routes,
+        address to,
+        uint256 deadline
+    ) external returns (uint256[] memory amounts);
+}
+
+/// Uniswap V3 SwapRouter02: exactInputSingle params have NO deadline field
+/// (unlike the PancakeV3 fork router in IV3SwapRouter above).
+interface IV3SwapRouter02 {
+    struct ExactInputSingleParams {
+        address tokenIn;
+        address tokenOut;
+        uint24 fee;
+        address recipient;
+        uint256 amountIn;
+        uint256 amountOutMinimum;
+        uint160 sqrtPriceLimitX96;
+    }
+    function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
+}
+
+/// Curve StableSwap exchange (int128 indices; NG + classic share the ABI).
+interface ICurveExchange {
+    function exchange(int128 i, int128 j, uint256 dx, uint256 minDy) external returns (uint256);
+}
+
+/// Curve CryptoSwap/Tricrypto exchange (uint256 indices).
+interface ICurveCryptoExchange {
+    function exchange(uint256 i, uint256 j, uint256 dx, uint256 minDy) external returns (uint256);
+}
+
+/// Balancer V2 Vault single-pool swap.
+interface IBalancerVault {
+    enum SwapKind { GIVEN_IN, GIVEN_OUT }
+    struct SingleSwap {
+        bytes32 poolId;
+        SwapKind kind;
+        address assetIn;
+        address assetOut;
+        uint256 amount;
+        bytes userData;
+    }
+    struct FundManagement {
+        address sender;
+        bool fromInternalBalance;
+        address payable recipient;
+        bool toInternalBalance;
+    }
+    function swap(SingleSwap memory singleSwap, FundManagement memory funds, uint256 limit, uint256 deadline)
+        external payable returns (uint256 amountCalculated);
+}
+
+/// Slipstream / Ramses V3 SwapRouter: exactInputSingle keys by int24
+/// tickSpacing (not uint24 fee) and keeps the deadline field.
+interface ISlipstreamRouter {
+    struct ExactInputSingleParams {
+        address tokenIn;
+        address tokenOut;
+        int24 tickSpacing;
+        address recipient;
+        uint256 deadline;
+        uint256 amountIn;
+        uint256 amountOutMinimum;
+        uint160 sqrtPriceLimitX96;
+    }
+    function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
+}
+
 /// @title  DragonArbExecutor
 /// @notice Atomic V2/V3 cycle executor for chains WITHOUT a Uniswap V4
 ///         PoolManager (e.g. Kaia / DragonSwap). It is deliberately separate
@@ -193,7 +268,12 @@ contract DragonArbExecutor is LiquidityBookLeg {
         Fluid,       // 5: data = ArbitrageRouter sentinel-20 payload
         InfinityCLAMM, // 6: data = sentinel-21 payload (Vault lock)
         Aave,        // 7: data = sentinel-22 payload (supply/withdraw)
-        RocketRETH   // 8: data = sentinel-23 payload (mint/burn)
+        RocketRETH,  // 8: data = sentinel-23 payload (mint/burn)
+        SolidlyVelo, // 9: Velodrome Route w/ factory; data = abi.encode(factory)
+        Curve,       // 10: data = sentinel-14/15-style payload (pool, tokenIn, i, j, amountIn); fee != 0 = crypto indices
+        Balancer,    // 11: data = sentinel payload (vault, poolId, tokenIn, tokenOut, amountIn, deadline)
+        V3Router02,  // 12: Uniswap SwapRouter02 (no deadline in params)
+        Slipstream   // 13: tickSpacing-keyed exactInputSingle w/ deadline; fee = tickSpacing (uint24 cast)
     }
 
     /// A swap leg. For V2/V3: `router` is the DEX router, `tokenIn`/`tokenOut`
@@ -393,6 +473,8 @@ contract DragonArbExecutor is LiquidityBookLeg {
             if (leg.kind == Kind.InfinityCLAMM) { _execInfinitySwap(leg.data); continue; }
             if (leg.kind == Kind.Aave) { _execAave(leg.data); continue; }
             if (leg.kind == Kind.RocketRETH) { _execRocketReth(leg.data); continue; }
+            if (leg.kind == Kind.Curve) { _execCurve(leg.data, leg.fee != 0); continue; }
+            if (leg.kind == Kind.Balancer) { _execBalancer(leg.data); continue; }
 
             if (leg.kind == Kind.KlaySwap) {
                 // KLAYswap: call the pool (leg.router) directly. The native-KAIA
@@ -431,11 +513,42 @@ contract DragonArbExecutor is LiquidityBookLeg {
                         sqrtPriceLimitX96: 0
                     })
                 );
+            } else if (leg.kind == Kind.Slipstream) {
+                ISlipstreamRouter(leg.router).exactInputSingle(
+                    ISlipstreamRouter.ExactInputSingleParams({
+                        tokenIn: leg.tokenIn,
+                        tokenOut: leg.tokenOut,
+                        tickSpacing: int24(uint24(leg.fee)),
+                        recipient: address(this),
+                        deadline: deadline,
+                        amountIn: amountIn,
+                        amountOutMinimum: 0,
+                        sqrtPriceLimitX96: 0
+                    })
+                );
+            } else if (leg.kind == Kind.V3Router02) {
+                IV3SwapRouter02(leg.router).exactInputSingle(
+                    IV3SwapRouter02.ExactInputSingleParams({
+                        tokenIn: leg.tokenIn,
+                        tokenOut: leg.tokenOut,
+                        fee: leg.fee,
+                        recipient: address(this),
+                        amountIn: amountIn,
+                        amountOutMinimum: 0,
+                        sqrtPriceLimitX96: 0
+                    })
+                );
             } else if (leg.kind == Kind.Solidly) {
-                // Solidly/Velodrome single-hop. `fee != 0` flags a stable pool.
+                // Original Solidly single-hop. `fee != 0` flags a stable pool.
                 ISolidlyRouter.Route[] memory routes = new ISolidlyRouter.Route[](1);
                 routes[0] = ISolidlyRouter.Route({ from: leg.tokenIn, to: leg.tokenOut, stable: leg.fee != 0 });
                 ISolidlyRouter(leg.router).swapExactTokensForTokens(amountIn, 0, routes, address(this), deadline);
+            } else if (leg.kind == Kind.SolidlyVelo) {
+                // Velodrome/Aerodrome single-hop; factory rides in `data`.
+                address factory = abi.decode(leg.data, (address));
+                IVelodromeRouter.Route[] memory routes = new IVelodromeRouter.Route[](1);
+                routes[0] = IVelodromeRouter.Route({ from: leg.tokenIn, to: leg.tokenOut, stable: leg.fee != 0, factory: factory });
+                IVelodromeRouter(leg.router).swapExactTokensForTokens(amountIn, 0, routes, address(this), deadline);
             } else {
                 address[] memory path = new address[](2);
                 path[0] = leg.tokenIn;
@@ -443,6 +556,61 @@ contract DragonArbExecutor is LiquidityBookLeg {
                 IUniswapV2Router(leg.router).swapExactTokensForTokens(amountIn, 0, path, address(this), deadline);
             }
         }
+    }
+
+    /// Curve exchange. data: (pool, tokenIn, i, j, amountIn) — the same
+    /// payload as the ArbitrageRouter Curve sentinels; amountIn == 0 ->
+    /// dynamic full balance. `crypto` selects uint256 vs int128 indices.
+    function _execCurve(bytes memory data, bool crypto) internal {
+        (address pool, address tokenIn, uint256 i, uint256 j, uint256 amountIn) =
+            abi.decode(data, (address, address, uint256, uint256, uint256));
+        if (amountIn == 0) {
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IERC20(tokenIn).forceApprove(pool, amountIn);
+        if (crypto) {
+            ICurveCryptoExchange(pool).exchange(i, j, amountIn, 0);
+        } else {
+            ICurveExchange(pool).exchange(int128(int256(i)), int128(int256(j)), amountIn, 0);
+        }
+    }
+
+    /// Balancer V2 Vault swap. data: (vault, poolId, tokenIn, tokenOut,
+    /// amountIn, deadline) — ArbitrageRouter sentinel payload;
+    /// amountIn == 0 -> dynamic full balance.
+    function _execBalancer(bytes memory data) internal {
+        (
+            address vault,
+            bytes32 poolId,
+            address tokenIn,
+            address tokenOut,
+            uint256 amountIn,
+            uint256 deadline
+        ) = abi.decode(data, (address, bytes32, address, address, uint256, uint256));
+        if (amountIn == 0) {
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IERC20(tokenIn).forceApprove(vault, amountIn);
+        IBalancerVault(vault).swap(
+            IBalancerVault.SingleSwap({
+                poolId: poolId,
+                kind: IBalancerVault.SwapKind.GIVEN_IN,
+                assetIn: tokenIn,
+                assetOut: tokenOut,
+                amount: amountIn,
+                userData: ""
+            }),
+            IBalancerVault.FundManagement({
+                sender: address(this),
+                fromInternalBalance: false,
+                recipient: payable(address(this)),
+                toInternalBalance: false
+            }),
+            0,
+            deadline
+        );
     }
 
     /// Fluid DEX T1 swap. data: (pool, tokenIn, tokenOut, wrappedNative,

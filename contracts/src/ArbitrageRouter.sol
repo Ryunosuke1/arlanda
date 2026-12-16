@@ -150,6 +150,20 @@ interface IVelodromeRouter {
     ) external returns (uint256[] memory amounts);
 }
 
+/// Original Solidly / Ramses-lineage Router (Shadow, Etherex, Equalizer,
+/// Equilibre). Route has NO factory field — different selector than the
+/// Velodrome router above.
+interface ISolidlyRouter {
+    struct Route { address from; address to; bool stable; }
+    function swapExactTokensForTokens(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        Route[] calldata routes,
+        address to,
+        uint256 deadline
+    ) external returns (uint256[] memory amounts);
+}
+
 /// Velodrome/Aerodrome Slipstream (CL) SwapRouter — Uniswap-V3-SwapRouter-style,
 /// but `exactInputSingle` keys by `int24 tickSpacing` instead of `uint24 fee`.
 interface ISlipstreamRouter {
@@ -357,6 +371,11 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
     /// (rETH, WETH, depositPool, tokenIn, amountIn); amountIn == 0 → dynamic.
     /// tokenIn == WETH → mint; tokenIn == rETH → burn.
     address constant SWAP_ROCKET_RETH = address(uint160(23));
+    /// Sentinel: original Solidly / Ramses-lineage swap (Route without
+    /// factory). `data` = (router, tokenIn, tokenOut, bool stable,
+    /// amountIn, deadline); amountIn == 0 -> dynamic full balance.
+    /// Added 2026-12-16 (Batch 3 L3 wiring: Shadow/Etherex/Equalizer).
+    address constant SWAP_SOLIDLY = address(uint160(24));
     /// Transient-storage slot holding the Infinity Vault expected to call
     /// `lockAcquired` (set immediately before `vault.lock`, cleared in the
     /// callback). Authenticates the callback without a constructor arg.
@@ -485,6 +504,8 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
                 _execAave(calls[i].data);
             } else if (calls[i].target == SWAP_ROCKET_RETH) {
                 _execRocketReth(calls[i].data);
+            } else if (calls[i].target == SWAP_SOLIDLY) {
+                _execSolidlySwap(calls[i].data);
             } else if (calls[i].target == SWAP_LIQUIDITY_BOOK) {
                 _execLiquidityBookSwap(calls[i].data);
             } else {
@@ -703,6 +724,22 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
         IVelodromeRouter.Route[] memory routes = new IVelodromeRouter.Route[](1);
         routes[0] = IVelodromeRouter.Route({ from: tokenIn, to: tokenOut, stable: stable, factory: factory });
         IVelodromeRouter(router).swapExactTokensForTokens(amountIn, 0, routes, address(this), deadline);
+    }
+
+    /// Original Solidly / Ramses-lineage swap (sentinel 24). data:
+    /// (router, tokenIn, tokenOut, stable, amountIn, deadline);
+    /// amountIn == 0 -> dynamic full balance.
+    function _execSolidlySwap(bytes memory data) internal {
+        (address router, address tokenIn, address tokenOut, bool stable, uint256 amountIn, uint256 deadline) =
+            abi.decode(data, (address, address, address, bool, uint256, uint256));
+        if (amountIn == 0) {
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IERC20(tokenIn).forceApprove(router, amountIn);
+        ISolidlyRouter.Route[] memory routes = new ISolidlyRouter.Route[](1);
+        routes[0] = ISolidlyRouter.Route({ from: tokenIn, to: tokenOut, stable: stable });
+        ISolidlyRouter(router).swapExactTokensForTokens(amountIn, 0, routes, address(this), deadline);
     }
 
     /// Execute a Velodrome Slipstream (CL) swap via its SwapRouter's

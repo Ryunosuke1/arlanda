@@ -41,6 +41,10 @@ sol! {
         function token1() external view returns (address);
         function stable() external view returns (bool);
         function getReserves() external view returns (uint256 r0, uint256 r1, uint256 ts);
+        // Ramses-lineage forks (Shadow/Etherex) hold the fee on the pair in
+        // ppm (measured 2026-12-16: Shadow 10000 = 1%, Etherex 3000 = 0.3%)
+        // and their factory getFee getters revert.
+        function fee() external view returns (uint256);
     }
     #[sol(rpc)]
     interface IERC20DecS {
@@ -51,11 +55,42 @@ sol! {
 /// Discovers Solidly-fork pools by factory enumeration.
 pub struct SolidlySwapFactoryDiscovery {
     pub factory: Address,
+    /// Execution router for this fork (per-pool; see pool field docs).
+    pub router: Option<Address>,
+    /// Velodrome-style Route (carries factory) vs original Solidly Route.
+    pub route_with_factory: bool,
 }
 
 impl SolidlySwapFactoryDiscovery {
     pub fn new(factory: Address) -> Self {
-        Self { factory }
+        Self { factory, router: None, route_with_factory: false }
+    }
+
+    pub fn with_exec(mut self, router: Option<Address>, route_with_factory: bool) -> Self {
+        self.router = router;
+        self.route_with_factory = route_with_factory;
+        self
+    }
+}
+
+/// Normalize a raw Solidly fee reading to ppm. Forks disagree on units
+/// (all measured on-chain 2026-12-16):
+/// - original Solidly / Velodrome / SwapX / Lynex factory getFee: 0.01%
+///   units (30 = 0.3% = 3000 ppm) → ×100
+/// - Equalizer factory getFee: 1e18 scale (1e16 = 1%) → ÷1e12
+/// - Ramses-lineage pair fee(): ppm directly (3000/10000)
+/// The ranges do not overlap in practice: 0.01%-unit fees are ≤ ~1000
+/// (≤10%), ppm fees for these forks are ≥ 1000, 1e18-scale is ≥ 1e12.
+pub(crate) fn fee_to_ppm(raw: U256) -> u32 {
+    if raw >= U256::from(1_000_000_000_000u64) {
+        // 1e18 scale → ppm (1e16 = 1% = 10000 ppm).
+        (raw / U256::from(1_000_000_000_000u64)).try_into().unwrap_or(0)
+    } else if raw > U256::from(1000u64) {
+        // Already ppm.
+        raw.try_into().unwrap_or(0)
+    } else {
+        // 0.01% units → ppm.
+        (raw * U256::from(100u64)).try_into().unwrap_or(0)
     }
 }
 
@@ -95,8 +130,8 @@ impl PoolDiscovery for SolidlySwapFactoryDiscovery {
         let (fee_vol_ppm, fee_stb_ppm) = if use_pools {
             (0u32, 0u32)
         } else {
-            let v = factory.getFee(false).call().await.map(|f| TryInto::<u64>::try_into(f).unwrap_or(0) as u32 * 100).unwrap_or(0);
-            let s = factory.getFee(true).call().await.map(|f| TryInto::<u64>::try_into(f).unwrap_or(0) as u32 * 100).unwrap_or(0);
+            let v = factory.getFee(false).call().await.map(fee_to_ppm).unwrap_or(0);
+            let s = factory.getFee(true).call().await.map(fee_to_ppm).unwrap_or(0);
             (v, s)
         };
         tracing::info!("onchain_solidly: factory {:?} {} pools (scanning {} from index {}, use_pools={}), factory fee vol={} stb={} ppm", self.factory, count, n_scan, start, use_pools, fee_vol_ppm, fee_stb_ppm);
@@ -147,8 +182,20 @@ impl PoolDiscovery for SolidlySwapFactoryDiscovery {
                     mc_fee = mc_fee.add_dynamic(IAerodromeFactory::new(self.factory, provider).getFee(addr, sts[k]));
                 }
                 match mc_fee.aggregate().await {
-                    Ok(fs) => fs.iter().map(|f| TryInto::<u64>::try_into(*f).unwrap_or(0) as u32 * 100).collect(),
+                    Ok(fs) => fs.iter().map(|f| fee_to_ppm(*f)).collect(),
                     Err(e) => { tracing::warn!("onchain_solidly: getFee batch dropped: {}", e); continue; }
+                }
+            } else if fee_vol_ppm == 0 && fee_stb_ppm == 0 {
+                // Factory getFee reverts (Ramses-lineage Shadow/Etherex):
+                // read the per-pair fee() in ppm. Per-call failures leave
+                // that pool at fee 0 rather than dropping the batch.
+                let mut mc_fee = provider.multicall().dynamic();
+                for &addr in batch {
+                    mc_fee = mc_fee.add_dynamic(ISolidlyPair::new(addr, provider).fee());
+                }
+                match mc_fee.try_aggregate(false).await {
+                    Ok(fs) => fs.iter().map(|f| f.as_ref().map(|v| fee_to_ppm(*v)).unwrap_or(0)).collect(),
+                    Err(e) => { tracing::warn!("onchain_solidly: pair fee batch failed: {}", e); vec![0; batch.len()] }
                 }
             } else {
                 (0..batch.len()).map(|k| if sts[k] { fee_stb_ppm } else { fee_vol_ppm }).collect()
@@ -183,14 +230,36 @@ impl PoolDiscovery for SolidlySwapFactoryDiscovery {
                 continue;
             }
             let pool = if stable {
-                AnyPool::VelodromeV2Stable(VelodromeV2StablePool::new(chain, addr, t0, t1, d0, d1, r0, r1, fee_ppm))
+                AnyPool::VelodromeV2Stable(VelodromeV2StablePool::new(chain, addr, t0, t1, d0, d1, r0, r1, fee_ppm)
+                    .with_exec(self.router, Some(self.factory), self.route_with_factory))
             } else {
-                AnyPool::VelodromeV2Volatile(VelodromeV2VolatilePool::new(chain, addr, t0, t1, d0, d1, r0, r1, fee_ppm))
+                AnyPool::VelodromeV2Volatile(VelodromeV2VolatilePool::new(chain, addr, t0, t1, d0, d1, r0, r1, fee_ppm)
+                    .with_exec(self.router, Some(self.factory), self.route_with_factory))
             };
             out.push(pool);
             kept += 1;
         }
         tracing::info!("onchain_solidly: kept {} pools above dust (of {} scanned)", kept, n_scan);
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fee_units_normalize_to_ppm() {
+        // 0.01% units (Velodrome/SwapX/Lynex factory getFee).
+        assert_eq!(fee_to_ppm(U256::from(30u64)), 3000);
+        assert_eq!(fee_to_ppm(U256::from(1u64)), 100);
+        assert_eq!(fee_to_ppm(U256::from(100u64)), 10000);
+        // ppm directly (Shadow/Etherex pair fee()).
+        assert_eq!(fee_to_ppm(U256::from(3000u64)), 3000);
+        assert_eq!(fee_to_ppm(U256::from(10000u64)), 10000);
+        // 1e18 scale (Equalizer factory getFee: 2e14 = 0.02%, 1e16 = 1%).
+        assert_eq!(fee_to_ppm(U256::from(200_000_000_000_000u64)), 200);
+        assert_eq!(fee_to_ppm(U256::from(10_000_000_000_000_000u64)), 10000);
+        assert_eq!(fee_to_ppm(U256::ZERO), 0);
     }
 }
