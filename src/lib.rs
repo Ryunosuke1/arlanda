@@ -178,6 +178,22 @@ pub fn rpc_retry_layer() -> alloy::transports::layers::RetryBackoffLayer {
     alloy::transports::layers::RetryBackoffLayer::new(max, backoff, cups)
 }
 
+/// HTTP client for RPC transports with a hard per-request timeout (env
+/// `RPC_TIMEOUT_SECS`, default 20s, `0` disables). reqwest's default has NO
+/// timeout, so one half-dead endpoint could block a serial revm state fetch
+/// (and the whole scan behind it) indefinitely — the Unichain spot-pass
+/// stall. The retry layer above still retries the resulting timeout error.
+pub fn rpc_http_client() -> reqwest::Client {
+    let secs = std::env::var("RPC_TIMEOUT_SECS").ok()
+        .and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(20);
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(5));
+    if secs > 0 {
+        builder = builder.timeout(std::time::Duration::from_secs(secs));
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
 /// Resolve the RPC endpoint list: `RPC_URLS` (comma-separated) overrides, else a
 /// single `RPC_URL`, else the supplied chain defaults. Entries may be `http(s)://`
 /// or `ws(s)://` — the scheme selects the transport in [`build_rpc_client`].
@@ -277,7 +293,7 @@ async fn build_endpoint_transport(
             }
         },
         _ => {
-            let http = Http::<reqwest::Client>::new(url.clone());
+            let http = Http::with_client(rpc_http_client(), url.clone());
             Some(BlockPinLayer.layer(retry.layer(http)).boxed())
         }
     }

@@ -20,23 +20,76 @@ use revm::{
     ExecuteCommitEvm, ExecuteEvm, MainBuilder, MainContext,
 };
 use revm::inspector::{Inspector, InspectEvm};
-use revm::interpreter::{CallInputs, CallOutcome, InterpreterTypes};
+use revm::interpreter::{CallInputs, CallOutcome, InstructionResult, Interpreter, InterpreterTypes};
 use alloy_provider::ProviderBuilder;
+use std::time::{Duration, Instant};
 
-/// Diagnostic inspector: records the INNERMOST sub-call that reverted (target
-/// address and revert output). On a revert the deepest frame's `call_end` fires
-/// first, so the first recorded one is the origin — pinpoints which contract emits
-/// the router's empty `0x` revert (the V4 settle path). Only records when
-/// `enabled` (REVM_TRACE); otherwise a cheap depth counter.
+/// Per-call wall-clock budget for one revm `transact` (env
+/// `REVM_CALL_TIMEOUT_MS`, default 10s, `0` disables). A single validation /
+/// spot-quote call that runs longer is halted and reported as `None`
+/// (skipped) instead of stalling the whole batch — observed on Unichain,
+/// where the 42-call hooked-V4 spot pass never finished (900s scan timeout)
+/// while the process sat in serial cold state fetches. Note the deadline is
+/// only checked between EVM steps: a single blocking state fetch inside one
+/// instruction is bounded by the transport timeout (`RPC_TIMEOUT_SECS`),
+/// not by this.
+fn revm_call_timeout() -> Option<Duration> {
+    parse_call_timeout(std::env::var("REVM_CALL_TIMEOUT_MS").ok().as_deref())
+}
+
+fn parse_call_timeout(raw: Option<&str>) -> Option<Duration> {
+    match raw {
+        None => Some(Duration::from_millis(10_000)),
+        Some(s) => match s.trim().parse::<u64>() {
+            Ok(0) => None,
+            Ok(ms) => Some(Duration::from_millis(ms)),
+            Err(_) => Some(Duration::from_millis(10_000)),
+        },
+    }
+}
+
+/// Diagnostic + deadline inspector: records the INNERMOST sub-call that
+/// reverted (target address and revert output; only when `enabled`, i.e.
+/// REVM_TRACE) and halts execution once the per-call deadline passes
+/// (checked every 1024 steps so the clock read stays amortized).
 #[derive(Default)]
 struct RevertTracer {
     enabled: bool,
-    origin: Option<(Address, Vec<u8>)>,
+    /// (target, caller, calldata prefix, revert output) of the innermost
+    /// reverting sub-call — selector/args identify e.g. a WETH
+    /// `transfer` (settle) vs `transferFrom` (swap-router pull).
+    origin: Option<(Address, Address, Vec<u8>, Vec<u8>)>,
+    deadline: Option<Instant>,
+    steps: u64,
+    timed_out: bool,
 }
-impl<CTX, INTR: InterpreterTypes> Inspector<CTX, INTR> for RevertTracer {
-    fn call_end(&mut self, _ctx: &mut CTX, inputs: &CallInputs, outcome: &mut CallOutcome) {
+impl RevertTracer {
+    fn arm(&mut self, timeout: Option<Duration>) {
+        self.deadline = timeout.map(|d| Instant::now() + d);
+        self.steps = 0;
+        self.timed_out = false;
+        self.origin = None;
+    }
+}
+impl<CTX: revm::context_interface::ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for RevertTracer {
+    fn step(&mut self, interp: &mut Interpreter<INTR>, _ctx: &mut CTX) {
+        if let Some(deadline) = self.deadline {
+            self.steps += 1;
+            if self.steps % 1024 == 0 && Instant::now() >= deadline {
+                self.timed_out = true;
+                interp.halt(InstructionResult::OutOfGas);
+            }
+        }
+    }
+    fn call_end(&mut self, ctx: &mut CTX, inputs: &CallInputs, outcome: &mut CallOutcome) {
         if self.enabled && self.origin.is_none() && outcome.result.result.is_revert() {
-            self.origin = Some((inputs.target_address, outcome.output().to_vec()));
+            let input = inputs.input.bytes(ctx);
+            self.origin = Some((
+                inputs.target_address,
+                inputs.caller,
+                input[..input.len().min(100)].to_vec(),
+                outcome.output().to_vec(),
+            ));
         }
     }
 }
@@ -351,8 +404,15 @@ impl RevmValidator {
         // Build with a revert tracer (records the innermost reverting sub-call's
         // target+output when REVM_TRACE is set, to pinpoint the empty `0x` revert).
         let trace_on = std::env::var("REVM_TRACE").is_ok() && target.is_none();
+        let call_timeout = revm_call_timeout();
+        // Optional whole-batch budget (env REVM_BATCH_TIMEOUT_SECS, 0/unset =
+        // off): once exceeded, remaining calls are skipped as `None` so a
+        // cold-fetch-heavy batch cannot stall the scan indefinitely.
+        let batch_budget: Option<Duration> = std::env::var("REVM_BATCH_TIMEOUT_SECS").ok()
+            .and_then(|s| s.trim().parse::<u64>().ok()).filter(|&s| s > 0)
+            .map(Duration::from_secs);
         let mut evm = Context::mainnet().with_db(cache_db)
-            .build_mainnet_with_inspector(RevertTracer { enabled: trace_on, origin: None });
+            .build_mainnet_with_inspector(RevertTracer { enabled: trace_on, ..Default::default() });
 
         // Resolve the call target. `None` ⇒ deploy the router in-revm (once per
         // warm-session) and target the deployed address.
@@ -415,7 +475,8 @@ impl RevmValidator {
                         .kind(TxKind::Call(token)).data(cd.into())
                         .gas_limit(1_000_000).gas_price(0).build()
                         .map_err(|e| format!("deal probe tx: {e:?}"))?;
-                    if let Ok(r) = evm.transact(tx) {
+                    evm.inspector.arm(call_timeout);
+                    if let Ok(r) = evm.inspect_tx(tx) {
                         if let ExecutionResult::Success { output: Output::Call(b), .. } = r.result {
                             if b.len() >= 32
                                 && revm::primitives::U256::from_be_slice(&b[b.len()-32..]) == probe {
@@ -433,7 +494,20 @@ impl RevmValidator {
             None => None,
         };
         let mut out = Vec::with_capacity(calldatas.len());
+        let batch_start = Instant::now();
+        let mut timed_out_calls = 0usize;
+        let mut budget_skipped = 0usize;
         for (call_idx, data) in calldatas.iter().enumerate() {
+            if let Some(budget) = batch_budget
+                && batch_start.elapsed() >= budget {
+                    budget_skipped = calldatas.len() - call_idx;
+                    tracing::warn!(
+                        "revm batch budget {:?} exceeded at call {}/{} → skipping {} remaining call(s) as None",
+                        budget, call_idx, calldatas.len(), budget_skipped
+                    );
+                    out.resize(calldatas.len(), None);
+                    break;
+                }
             if let (Some((token, amounts)), Some(slot_key)) = (deal, deal_slot) {
                 let amt = amounts.get(call_idx).copied().unwrap_or([0u8; 32]);
                 let _ = evm.ctx.journaled_state.database.insert_account_storage(
@@ -447,8 +521,35 @@ impl RevmValidator {
                 .gas_price(0)
                 .build()
                 .map_err(|e| format!("tx build: {e:?}"))?;
-            if trace_on { evm.inspector.origin = None; }
-            let res = if trace_on { evm.inspect_tx(tx) } else { evm.transact(tx) };
+            evm.inspector.arm(call_timeout);
+            let call_start = Instant::now();
+            let res = evm.inspect_tx(tx);
+            let call_elapsed = call_start.elapsed();
+            if evm.inspector.timed_out {
+                timed_out_calls += 1;
+                tracing::warn!(
+                    "revm call {}/{} → {:?} exceeded per-call timeout {:?} (elapsed {:?}); skipped as None",
+                    call_idx, calldatas.len(), tgt,
+                    call_timeout.unwrap_or_default(), call_elapsed
+                );
+            } else if call_elapsed >= Duration::from_secs(2) {
+                tracing::info!(
+                    "revm slow call {}/{} → {:?} took {:?} (batch elapsed {:?})",
+                    call_idx, calldatas.len(), tgt, call_elapsed, batch_start.elapsed()
+                );
+            }
+            if call_idx > 0 && call_idx % 256 == 0 {
+                tracing::info!(
+                    "revm progress {}/{} calls, batch elapsed {:?}, timed_out={}",
+                    call_idx, calldatas.len(), batch_start.elapsed(), timed_out_calls
+                );
+            }
+            if evm.inspector.timed_out {
+                // The halt may have hit an inner frame the caller caught;
+                // the result is not trustworthy either way.
+                out.push(None);
+                continue;
+            }
             match res {
                 Ok(r) => {
                     let gas = r.result.tx_gas_used();
@@ -470,10 +571,12 @@ impl RevmValidator {
                                 }
                                 // Innermost reverting sub-call (the origin of an
                                 // otherwise-empty top-level revert).
-                                if let Some((tgt_addr, outp)) = evm.inspector.origin.take() {
+                                if let Some((tgt_addr, caller, input, outp)) = evm.inspector.origin.take() {
                                     tracing::warn!(
-                                        "REVM_TRACE deepest-revert target={:?} output=0x{}",
-                                        tgt_addr, alloy::hex::encode(&outp)
+                                        "REVM_TRACE deepest-revert target={:?} caller={:?} input=0x{} output=0x{}",
+                                        tgt_addr, caller,
+                                        alloy::hex::encode(&input),
+                                        alloy::hex::encode(&outp)
                                     );
                                 }
                             }
@@ -486,6 +589,12 @@ impl RevmValidator {
                     out.push(None)
                 }
             }
+        }
+        if timed_out_calls > 0 || budget_skipped > 0 {
+            tracing::warn!(
+                "revm run finished with {} timed-out call(s), {} budget-skipped, batch elapsed {:?}",
+                timed_out_calls, budget_skipped, batch_start.elapsed()
+            );
         }
         // Reclaim the (now warmer) cache for the next call.
         self.warm = Some(evm.ctx.journaled_state.database.cache);
@@ -615,4 +724,17 @@ pub async fn validate_multicalls(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn call_timeout_parsing() {
+        assert_eq!(parse_call_timeout(None), Some(Duration::from_millis(10_000)));
+        assert_eq!(parse_call_timeout(Some("0")), None);
+        assert_eq!(parse_call_timeout(Some("2500")), Some(Duration::from_millis(2_500)));
+        assert_eq!(parse_call_timeout(Some("junk")), Some(Duration::from_millis(10_000)));
+    }
 }
