@@ -15,6 +15,10 @@ pub struct TopologyConfig {
     pub max_hops: usize,
     pub search_budget: usize,
     pub allowed_tokens: Option<HashSet<TokenId>>,
+    /// Prefilter order at truncation: depth score (true) vs legacy spot
+    /// weight (false). The loop solver sets this from its rank mode; the
+    /// `DEPTH_RANK=0` env switch is resolved there, not read here.
+    pub depth_rank: bool,
 }
 
 impl TopologyConfig {
@@ -24,6 +28,7 @@ impl TopologyConfig {
             max_hops: 8,
             search_budget: 10_000,
             allowed_tokens: None,
+            depth_rank: true,
         }
     }
 }
@@ -35,6 +40,7 @@ impl Default for TopologyConfig {
             max_hops: 8,
             search_budget: 10_000,
             allowed_tokens: Some(default_ethereum_token_set()),
+            depth_rank: true,
         }
     }
 }
@@ -102,6 +108,15 @@ pub struct CandidateCycle {
     /// a deep cycle on spot rate alone. Log form because capacities span
     /// dust to >1e30 base units.
     pub depth_score_log: f64,
+    /// Analytic optimal predicted GROSS profit in profit-token base units
+    /// (`tx_decomposer::analytic_optimal_input`), filled in by the loop
+    /// solver after enumeration — topology itself has no pool access.
+    /// `None` = not scored yet, or analytic model inapplicable / not
+    /// profitable at the margin (Curve/Balancer legs without CP reserves,
+    /// zero-cap linear leg, ...). Primary ranking key when scored; see
+    /// `rank_candidates_analytic`. Gross: no gas estimate exists at this
+    /// stage, so hop count is only a tie-break.
+    pub analytic_profit: Option<f64>,
 }
 
 /// Effective (after-fee) rate for a directed edge, or `None` if the rate/fee is
@@ -406,14 +421,16 @@ pub fn discover_candidates_from(
     }
 
     // Dedup (rotation-invariant), then keep the best up to max_candidates.
-    // Ranking is by DEPTH-AWARE score, not raw total_weight: weight is a
+    // This stage ranks by DEPTH-AWARE score, not raw total_weight — it is
+    // only a prefilter when the caller scores analytic profit afterwards
+    // (loop_solver requests a multiple of its cap and re-ranks): weight is a
     // marginal-spot quantity, so degenerate-spot thin CL pools (huge
     // multiplier, dust virtual reserve) used to occupy the whole cap on
     // chains with more candidates than the cap (Ink 739 / Berachain 663 /
     // Soneium 471 / Monad 299 vs cap 256 on 2026-12-16), burying any real
     // deep candidate below the truncation line. `depth_score_log` bounds
     // the achievable profit by the cycle's depth capacity, so phantoms
-    // sink. `DEPTH_RANK=0` restores the legacy weight order (A/B runs).
+    // sink. `depth_rank=false` restores the legacy weight order (A/B runs).
     // No diversity/overlap filtering either way: it discards genuine arbs
     // that happen to share a pool with an already-kept cycle (e.g. two
     // 2-hop loops through the same hot pool). The engine's on-chain Quoter
@@ -426,7 +443,7 @@ pub fn discover_candidates_from(
         config.max_candidates,
         pre_truncation.saturating_sub(config.max_candidates)
     );
-    let depth_rank = std::env::var("DEPTH_RANK").map(|v| v != "0").unwrap_or(true);
+    let depth_rank = config.depth_rank;
     if depth_rank && pre_truncation > config.max_candidates {
         // How much the kept set actually changed vs the legacy weight
         // order — the number that says whether the cap was binding on
@@ -480,7 +497,7 @@ pub fn discover_candidates_from(
 /// `depth_score_log` descending with total_weight as tie-break; legacy
 /// ranking sorts by total_weight (most negative = highest spot multiplier)
 /// alone. Pure, so tests can exercise both without env races.
-fn rank_candidates(cycles: &mut [CandidateCycle], depth_rank: bool) {
+pub(crate) fn rank_candidates(cycles: &mut [CandidateCycle], depth_rank: bool) {
     cycles.sort_by(|a, b| {
         let ord = if depth_rank {
             b.depth_score_log
@@ -490,6 +507,40 @@ fn rank_candidates(cycles: &mut [CandidateCycle], depth_rank: bool) {
             std::cmp::Ordering::Equal
         };
         ord.then_with(|| {
+            a.total_weight.partial_cmp(&b.total_weight).unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+}
+
+/// Order candidates best-first by analytic optimal predicted gross profit
+/// (descending). The log total_weight is only the enumeration FILTER
+/// (negative-weight cycles); it no longer orders the survivors, and
+/// `depth_score_log` is demoted to a fallback: cycles the analytic model
+/// cannot score (`analytic_profit == None`, or non-finite) rank below every
+/// scored cycle, ordered among themselves by depth score then total
+/// weight. Ties on profit break toward fewer hops (gas proxy — no gas
+/// price is available at ranking time), then depth score, then weight.
+/// Pure, so tests can exercise it without env races.
+pub(crate) fn rank_candidates_analytic(cycles: &mut [CandidateCycle]) {
+    fn scored(c: &CandidateCycle) -> Option<f64> {
+        c.analytic_profit.filter(|p| p.is_finite())
+    }
+    cycles.sort_by(|a, b| {
+        match (scored(a), scored(b)) {
+            (Some(pa), Some(pb)) => pb
+                .partial_cmp(&pa)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.hop_count.cmp(&b.hop_count)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+        .then_with(|| {
+            b.depth_score_log
+                .partial_cmp(&a.depth_score_log)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .then_with(|| {
             a.total_weight.partial_cmp(&b.total_weight).unwrap_or(std::cmp::Ordering::Equal)
         })
     });
@@ -591,6 +642,7 @@ fn dfs_cycles(
                     all_atomic,
                     depth_capacity,
                     depth_score_log,
+                    analytic_profit: None,
                 });
             }
             continue;
@@ -634,7 +686,7 @@ fn dedup_cycles(cycles: Vec<CandidateCycle>) -> Vec<CandidateCycle> {
     best_by_key.into_values().collect()
 }
 
-fn canonical_pool_cycle(pool_path: &[Address]) -> Vec<Address> {
+pub(crate) fn canonical_pool_cycle(pool_path: &[Address]) -> Vec<Address> {
     if pool_path.is_empty() {
         return vec![];
     }
@@ -773,6 +825,41 @@ mod tests {
         // And depth order is restored deterministically.
         rank_candidates(&mut cycles, true);
         assert!(cycles[0].pool_path.contains(&Address::repeat_byte(1)));
+    }
+
+    fn cand(id: u8, weight: f64, depth_score: f64, profit: Option<f64>) -> CandidateCycle {
+        CandidateCycle {
+            token_path: vec![],
+            pool_path: vec![Address::repeat_byte(id)],
+            total_weight: weight,
+            estimated_multiplier: (-weight).exp(),
+            hop_count: 3,
+            all_atomic: true,
+            depth_capacity: depth_score.exp(),
+            depth_score_log: depth_score,
+            analytic_profit: profit,
+        }
+    }
+
+    /// Analytic-profit ranking: profit order wins over BOTH spot weight
+    /// and depth score when they disagree; unscored (`None`) cycles sink
+    /// below every scored one and order by depth then weight.
+    #[test]
+    fn test_analytic_rank_overrides_depth_and_weight() {
+        let mut cycles = vec![
+            // Best spot + best depth, but small analytic profit.
+            cand(1, -2.0, 50.0, Some(1.0e15)),
+            // Worse spot + worse depth, largest analytic profit -> first.
+            cand(2, -0.1, 40.0, Some(5.0e17)),
+            // Unscored: below both scored, depth order among None.
+            cand(3, -3.0, 60.0, None),
+            cand(4, -0.5, 55.0, None),
+            // Non-finite profit counts as unscored.
+            cand(5, -0.2, 70.0, Some(f64::INFINITY)),
+        ];
+        rank_candidates_analytic(&mut cycles);
+        let order: Vec<u8> = cycles.iter().map(|c| c.pool_path[0].0[0]).collect();
+        assert_eq!(order, vec![2, 1, 5, 3, 4]);
     }
 
     /// Linear leg: spot rate comes from rate-encoding reserves (not 1:1),
