@@ -483,8 +483,14 @@ pub struct RouteReport {
     pub raw_mpo_instructions: Vec<TradeInstruction>,
     /// The token in which profit is denominated.
     pub profit_token: TokenId,
-    /// The estimated net profit (amount out - amount in across the entire route).
+    /// Sum of the independently validated per-cycle net profits. Cycles can
+    /// share pools, so this total is generally NOT simultaneously realizable
+    /// and overstates what one execution could capture.
     pub estimated_net_profit: U256,
+    /// Largest single-cycle net profit among the validated cycles — the
+    /// single-cycle upper-bound figure to report/alert on (still before any
+    /// OP-stack L1 data fee, which validation does not deduct).
+    pub best_net_profit: U256,
     /// DEX type + fee_bps lookup by pool_id (for calldata encoding).
     pub pool_info: HashMap<Address, (DexType, u32)>,
     /// Full pool snapshots — needed for accurate on-chain quote refinement
@@ -2066,6 +2072,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 raw_mpo_instructions: sol.raw_instructions,
                 profit_token,
                 estimated_net_profit,
+                best_net_profit: best_net,
                 pool_info,
                 pools,
             });
@@ -2096,6 +2103,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
 
         let mut final_cycles: Vec<Vec<TradeInstruction>> = Vec::new();
         let mut estimated_net_profit = U256::ZERO;
+        let mut best_net_profit = U256::ZERO;
         // Predicted max profit at the closed-form optimum, across all candidates
         // (pure CPU, no RPC) — the analytic upper bound.
         let best_analytic_profit = sol.cycles.iter()
@@ -2164,12 +2172,13 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                     continue;
                 }
                 estimated_net_profit = estimated_net_profit.saturating_add(net);
+                if net > best_net_profit { best_net_profit = net; }
                 final_cycles.push(legs);
             }
         }
         tracing::info!(
-            "on-chain validated {} net-profitable cycles ({} gross>0, gas_price={} wei/gas, net_screen={}), est_net={} wei; best ANALYTIC optimal-size profit across candidates = {:.0} wei (~${:.4})",
-            final_cycles.len(), gross_positive, gas_price, net_screen, estimated_net_profit,
+            "on-chain validated {} net-profitable cycles ({} gross>0, gas_price={} wei/gas, net_screen={}), est_net={} wei, best_net={} wei; best ANALYTIC optimal-size profit across candidates = {:.0} wei (~${:.4})",
+            final_cycles.len(), gross_positive, gas_price, net_screen, estimated_net_profit, best_net_profit,
             best_analytic_profit, best_analytic_profit / 10f64.powi(profit_decimals as i32) * profit_usd
         );
         if final_cycles.is_empty() {
@@ -2181,6 +2190,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             raw_mpo_instructions: sol.raw_instructions,
             profit_token,
             estimated_net_profit,
+            best_net_profit,
             pool_info,
             pools,
         })
