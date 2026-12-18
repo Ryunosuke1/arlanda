@@ -41,35 +41,85 @@ use std::time::{Duration, Instant};
 ///   storage, not the pool's — those were never evicted either.
 ///
 /// So a changed pool now invalidates: its own account (V2/V3), both token
-/// accounts, the hook account (V4, if any), and — for V4 — the whole
-/// PoolManager account. Whole-PM eviction is deliberate: tick/tickBitmap
-/// entries are hashed mapping keys that cannot be attributed back to a pool,
-/// so slot-level eviction of only the fixed slots (slot0/liquidity/…) would
-/// silently keep stale tick state after a tick-crossing swap. The cost is
-/// bounded by targeted refetch: previously-cached PM slots are re-read in a
-/// few batched `extsload` calls (see `refetch_evicted`).
+/// accounts, the hook account (V4, if any), and — for V4 — only the
+/// PoolManager slots attributable to that pool (slot-attribution tracking,
+/// below). Whole-PM eviction (the first version of this) dropped ~20k
+/// prefetched slots per batch on Unichain and refetch dominated validation.
+///
+/// Slot attribution is two-layered, because neither layer alone is complete:
+/// 1. **Derivation** (StateLibrary layout, verified against v4-core):
+///    `base = keccak256(poolId ++ uint256(6))`; base+0..3 = slot0 /
+///    feeGrowthGlobal0/1 / liquidity; ticks mapping at base+4
+///    (`keccak256(int256(tick) ++ base+4)`, 3 words); tickBitmap at base+5
+///    (`keccak256(int256(word) ++ base+5)`); positions at base+6
+///    (`keccak256(positionKey ++ base+6)`, 3 words). A swap mutates
+///    base+0..3 plus feeGrowthOutside of crossed ticks; modifyLiquidity
+///    mutates base+3, both bound ticks, their bitmap words and the
+///    position; donate mutates base+1/+2. Those slot sets are derivable
+///    from the event payload alone.
+/// 2. **Access attribution**: the inspector records every SLOAD/SSTORE the
+///    PoolManager executes inside a `swap`/`modifyLiquidity`/`donate` call
+///    frame (PoolKey parsed from calldata → poolId), so slots derivation
+///    cannot name (protocolFeesAccrued, ERC6909 claims, future layout
+///    additions) are still attributed to the pool whose operation touched
+///    them in simulation. Attribution accumulates across batches in the
+///    validator; a pool never simulated yet relies on layer 1 only, which
+///    covers every slot that affects swap output (see correctness note in
+///    `v4_change_slots`).
+///
+/// Fallback: if derivation cannot bound the slot set (unknown tick spacing,
+/// absurd tick-crossing range) or `REVM_V4_WHOLE_PM_EVICT=1`, the whole
+/// PoolManager is dropped as before — bounded and rare, never silent
+/// (counted in cache stats as `whole_pm_evictions`).
 #[derive(Debug, Clone, Default)]
 pub struct CacheInvalidation {
     /// Accounts to drop whole (pool / token / hook contracts).
     pub accounts: HashSet<Address>,
-    /// V4 PoolManager singletons to drop whole + refetch via `extsload`.
+    /// V4 PoolManager singletons to drop whole + refetch via `extsload`
+    /// (fallback only; normally empty — see `v4_changes`).
     pub v4_pool_managers: HashSet<Address>,
-    /// V4 PoolIds that changed (diagnostics; the PM eviction covers them).
+    /// V4 PoolIds that changed (diagnostics).
     pub v4_pools: HashSet<B256>,
+    /// Scoped V4 pool changes: evict only attributable PM slots.
+    pub v4_changes: Vec<V4PoolChange>,
+}
+
+/// One V4 pool state change observed via PoolManager logs, carrying enough
+/// payload to derive the mutated storage slots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V4PoolChange {
+    pub pool_manager: Address,
+    pub pool_id: B256,
+    pub tick_spacing: i32,
+    pub kind: V4ChangeKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum V4ChangeKind {
+    /// Tick moved `old_tick` → `new_tick` (topology tick before/after the
+    /// log; crossed-tick set is the inclusive spacing multiples between).
+    Swap { old_tick: i32, new_tick: i32 },
+    ModifyLiquidity { tick_lower: i32, tick_upper: i32, sender: Address, salt: B256 },
+    Donate,
 }
 
 impl CacheInvalidation {
     pub fn is_empty(&self) -> bool {
-        self.accounts.is_empty() && self.v4_pool_managers.is_empty()
+        self.accounts.is_empty() && self.v4_pool_managers.is_empty() && self.v4_changes.is_empty()
     }
-    /// Total accounts this invalidation drops (diagnostics).
+    /// Total accounts this invalidation drops (diagnostics). Scoped V4
+    /// changes count their PoolManager once per distinct PM.
     pub fn account_count(&self) -> usize {
-        self.accounts.len() + self.v4_pool_managers.len()
+        let scoped_pms: HashSet<Address> = self.v4_changes.iter().map(|c| c.pool_manager).collect();
+        self.accounts.len()
+            + self.v4_pool_managers.len()
+            + scoped_pms.difference(&self.v4_pool_managers).count()
     }
     pub fn merge(&mut self, other: CacheInvalidation) {
         self.accounts.extend(other.accounts);
         self.v4_pool_managers.extend(other.v4_pool_managers);
         self.v4_pools.extend(other.v4_pools);
+        self.v4_changes.extend(other.v4_changes);
     }
 }
 
@@ -162,27 +212,232 @@ struct EvictedAccount {
     extsload: bool,
 }
 
-/// Drop every account named by `inv` from `cache`, returning what was
-/// actually present (for targeted refetch). Accounts not in the cache are
-/// not returned — they were never warm, so nothing to refetch.
-fn evict_from_cache(cache: &mut Cache, inv: &CacheInvalidation) -> Vec<EvictedAccount> {
+// ---- V4 slot derivation (StateLibrary layout, v4-core) ----
+// POOLS_SLOT=6, TICKS_OFFSET=4, TICK_BITMAP_OFFSET=5, POSITIONS_OFFSET=6.
+// Mapping slot = keccak256(key_word ++ mapping_slot_word), keys sign-extended
+// to 32 bytes for signed ints (abi.encodePacked(int256(x), slot) in
+// StateLibrary — note the int is widened to int256 first, so the packed
+// preimage is two full words).
+
+fn keccak2(a: &[u8; 32], b: &[u8; 32]) -> U256 {
+    let mut buf = [0u8; 64];
+    buf[..32].copy_from_slice(a);
+    buf[32..].copy_from_slice(b);
+    U256::from_be_bytes(revm::primitives::keccak256(buf).0)
+}
+
+fn i256_word(v: i32) -> [u8; 32] {
+    let mut w = if v < 0 { [0xffu8; 32] } else { [0u8; 32] };
+    w[28..].copy_from_slice(&v.to_be_bytes());
+    w
+}
+
+/// `pools[poolId]` base slot in the PoolManager.
+fn v4_pool_state_base(pool_id: B256) -> U256 {
+    keccak2(&pool_id.0, &U256::from(6u64).to_be_bytes::<32>())
+}
+
+/// `pools[poolId].ticks[tick]` first word (TickInfo is 3 words).
+fn v4_tick_info_slot(base: U256, tick: i32) -> U256 {
+    keccak2(&i256_word(tick), &(base + U256::from(4u64)).to_be_bytes::<32>())
+}
+
+/// `pools[poolId].tickBitmap[word]`; word = (tick / tickSpacing) >> 8
+/// (arithmetic, TickBitmap.position in v4-core).
+fn v4_tick_bitmap_slot(base: U256, tick: i32, tick_spacing: i32) -> U256 {
+    let compressed = tick.div_euclid(tick_spacing);
+    let word = compressed >> 8;
+    keccak2(&i256_word(word), &(base + U256::from(5u64)).to_be_bytes::<32>())
+}
+
+/// `pools[poolId].positions[positionKey]` first word (Position.State is
+/// 3 words). positionKey = keccak256(abi.encodePacked(owner, tickLower,
+/// tickUpper, salt)) — packed: 20 + 3 + 3 + 32 bytes (Position.sol).
+fn v4_position_slot(base: U256, sender: Address, tick_lower: i32, tick_upper: i32, salt: B256) -> U256 {
+    let mut packed = [0u8; 58];
+    packed[..20].copy_from_slice(sender.as_slice());
+    packed[20..23].copy_from_slice(&tick_lower.to_be_bytes()[1..]);
+    packed[23..26].copy_from_slice(&tick_upper.to_be_bytes()[1..]);
+    packed[26..].copy_from_slice(&salt.0);
+    let key = revm::primitives::keccak256(packed);
+    keccak2(&key.0, &(base + U256::from(6u64)).to_be_bytes::<32>())
+}
+
+/// Cap on derived crossed-tick count per swap; beyond it derivation is not
+/// trustworthy/cheap enough and the caller falls back to whole-PM eviction.
+const MAX_CROSSED_TICKS: i64 = 8192;
+
+/// Slots a V4 change may have mutated, by derivation. `None` ⇒ cannot bound
+/// (caller falls back to whole-PM eviction).
+///
+/// Correctness scope: this names every Pool.State slot the operation writes
+/// that can affect a future swap simulation's output. A swap additionally
+/// writes protocolFeesAccrued[currency] and possibly ERC6909 claim balances
+/// of the unlock caller — neither is read to compute swap output amounts
+/// (accrued fees are accounting only; third-party claims are not touched by
+/// our router), and access attribution (layer 2) evicts them anyway once
+/// the pool has been simulated. Bitmap/positions/other pools are not
+/// written by a swap. ModifyLiquidity/Donate are subscribed alongside Swap
+/// precisely so their writes do not rely on incidental whole-PM refresh.
+fn v4_change_slots(change: &V4PoolChange) -> Option<HashSet<U256>> {
+    let base = v4_pool_state_base(change.pool_id);
+    let mut slots: HashSet<U256> = (0u64..4).map(|o| base + U256::from(o)).collect();
+    match &change.kind {
+        V4ChangeKind::Swap { old_tick, new_tick } => {
+            let spacing = change.tick_spacing;
+            if spacing <= 0 {
+                return None;
+            }
+            let (lo, hi) = (*old_tick.min(new_tick) as i64, *old_tick.max(new_tick) as i64);
+            // Initialized ticks are spacing multiples; feeGrowthOutside
+            // flips for each crossed one. Inclusive range is a superset of
+            // the strict crossing set (endpoints may not flip — evicting
+            // them is harmless).
+            // First spacing multiple >= lo (ceil for possibly-negative lo).
+            let first = lo.div_euclid(spacing as i64) * spacing as i64
+                + if lo.rem_euclid(spacing as i64) == 0 { 0 } else { spacing as i64 };
+            let count = (hi - first) / spacing as i64 + 1;
+            if count > MAX_CROSSED_TICKS {
+                return None;
+            }
+            let mut t = first;
+            while t <= hi {
+                let s = v4_tick_info_slot(base, t as i32);
+                slots.insert(s);
+                slots.insert(s + U256::from(1u64));
+                slots.insert(s + U256::from(2u64));
+                t += spacing as i64;
+            }
+        }
+        V4ChangeKind::ModifyLiquidity { tick_lower, tick_upper, sender, salt } => {
+            if change.tick_spacing <= 0 {
+                return None;
+            }
+            for tick in [*tick_lower, *tick_upper] {
+                let s = v4_tick_info_slot(base, tick);
+                slots.insert(s);
+                slots.insert(s + U256::from(1u64));
+                slots.insert(s + U256::from(2u64));
+                slots.insert(v4_tick_bitmap_slot(base, tick, change.tick_spacing));
+            }
+            let p = v4_position_slot(base, *sender, *tick_lower, *tick_upper, *salt);
+            slots.insert(p);
+            slots.insert(p + U256::from(1u64));
+            slots.insert(p + U256::from(2u64));
+        }
+        V4ChangeKind::Donate => {}
+    }
+    Some(slots)
+}
+
+/// Outcome counters for one eviction pass (cache-stats instrumentation).
+#[derive(Default, Debug)]
+struct EvictionStats {
+    whole_accounts: usize,
+    whole_pm_evictions: usize,
+    scoped_pm_changes: usize,
+    scoped_slots_evicted: usize,
+    pm_slots_retained: usize,
+}
+
+/// Slot-attribution index: poolId → (account, slot) pairs observed being
+/// SLOAD/SSTOREd by the PoolManager inside that pool's operation frame
+/// during simulation. Accumulated across batches by the validator.
+type SlotAttribution = std::collections::HashMap<B256, HashSet<(Address, U256)>>;
+
+/// Drop everything named by `inv` from `cache`, returning what was actually
+/// present (for targeted refetch). Whole accounts are removed; scoped V4
+/// changes remove only derived + access-attributed slots from the
+/// PoolManager account, leaving other pools' slots warm. Accounts/slots not
+/// in the cache are not returned — they were never warm.
+fn evict_from_cache(
+    cache: &mut Cache,
+    inv: &CacheInvalidation,
+    attribution: &SlotAttribution,
+) -> (Vec<EvictedAccount>, EvictionStats) {
     let mut out = Vec::new();
-    for (addr, extsload) in inv
-        .accounts
-        .iter()
-        .map(|a| (*a, false))
-        .chain(inv.v4_pool_managers.iter().map(|a| (*a, true)))
-    {
-        if let Some(acc) = cache.accounts.remove(&addr) {
+    let mut stats = EvictionStats::default();
+    let whole_pm_env = std::env::var("REVM_V4_WHOLE_PM_EVICT").map(|v| v == "1").unwrap_or(false);
+
+    // Scoped V4 changes first: collect per-PM slot sets, or mark whole-PM
+    // fallback when derivation cannot bound a change.
+    let mut scoped: std::collections::HashMap<Address, HashSet<U256>> = Default::default();
+    let mut whole_pms: HashSet<Address> = inv.v4_pool_managers.clone();
+    for change in &inv.v4_changes {
+        if whole_pm_env {
+            whole_pms.insert(change.pool_manager);
+            continue;
+        }
+        match v4_change_slots(change) {
+            Some(mut slots) => {
+                if let Some(attributed) = attribution.get(&change.pool_id) {
+                    slots.extend(
+                        attributed
+                            .iter()
+                            .filter(|(addr, _)| *addr == change.pool_manager)
+                            .map(|(_, slot)| *slot),
+                    );
+                }
+                scoped.entry(change.pool_manager).or_default().extend(slots);
+                stats.scoped_pm_changes += 1;
+            }
+            None => {
+                whole_pms.insert(change.pool_manager);
+            }
+        }
+    }
+
+    for addr in &inv.accounts {
+        if whole_pms.contains(addr) || scoped.contains_key(addr) {
+            continue; // handled below as PM (never both in practice)
+        }
+        if let Some(acc) = cache.accounts.remove(addr) {
+            stats.whole_accounts += 1;
             out.push(EvictedAccount {
-                address: addr,
+                address: *addr,
                 info: acc.info(),
                 slots: acc.storage.keys().copied().collect(),
-                extsload,
+                extsload: false,
             });
         }
     }
-    out
+    for pm in &whole_pms {
+        if let Some(acc) = cache.accounts.remove(pm) {
+            stats.whole_pm_evictions += 1;
+            out.push(EvictedAccount {
+                address: *pm,
+                info: acc.info(),
+                slots: acc.storage.keys().copied().collect(),
+                extsload: true,
+            });
+        }
+    }
+    for (pm, slots) in scoped {
+        if whole_pms.contains(&pm) {
+            continue; // whole eviction already covered it
+        }
+        if let Some(acc) = cache.accounts.get_mut(&pm) {
+            let mut evicted_slots = Vec::new();
+            for slot in &slots {
+                if acc.storage.remove(slot).is_some() {
+                    evicted_slots.push(*slot);
+                }
+            }
+            stats.scoped_slots_evicted += evicted_slots.len();
+            stats.pm_slots_retained += acc.storage.len();
+            if !evicted_slots.is_empty() {
+                out.push(EvictedAccount {
+                    address: pm,
+                    // Retained account: info clone so refetch also refreshes
+                    // balance/nonce (native-currency swaps move PM balance).
+                    info: acc.info(),
+                    slots: evicted_slots,
+                    extsload: true,
+                });
+            }
+        }
+    }
+    (out, stats)
 }
 
 /// Refetch evicted accounts' previously-cached slots at `block`, in
@@ -392,6 +647,14 @@ struct RevertTracer {
     deadline: Option<Instant>,
     steps: u64,
     timed_out: bool,
+    /// Slot-attribution recording (default on; `REVM_NO_SLOT_ATTRIBUTION`
+    /// disables). `frames` is the call stack; each entry is
+    /// `Some((pool_id, pool_manager))` for a PM swap/modify/donate frame.
+    /// `current` caches the innermost such frame so `step` stays O(1).
+    attribution_enabled: bool,
+    frames: Vec<Option<(B256, Address)>>,
+    current: Option<(B256, Address)>,
+    attributed: SlotAttribution,
 }
 impl RevertTracer {
     fn arm(&mut self, timeout: Option<Duration>) {
@@ -399,8 +662,42 @@ impl RevertTracer {
         self.steps = 0;
         self.timed_out = false;
         self.origin = None;
+        self.frames.clear();
+        self.current = None;
+    }
+    fn refresh_current(&mut self) {
+        self.current = self.frames.iter().rev().find_map(|f| *f);
     }
 }
+
+/// Parse a PoolManager swap/modifyLiquidity/donate calldata's PoolKey and
+/// return its poolId. All three take PoolKey as first argument:
+/// `(address,address,uint24,int24,address)` = 5 words after the selector.
+fn parse_v4_pool_id(input: &[u8]) -> Option<B256> {
+    if input.len() < 4 + 160 {
+        return None;
+    }
+    let selector = &input[..4];
+    let known = [
+        "swap((address,address,uint24,int24,address),(bool,int256,uint160),bytes)",
+        "modifyLiquidity((address,address,uint24,int24,address),(int24,int24,int256,bytes32),bytes)",
+        "donate((address,address,uint24,int24,address),uint256,uint256,bytes)",
+    ]
+    .iter()
+    .any(|sig| revm::primitives::keccak256(sig.as_bytes()).0[..4] == *selector);
+    if !known {
+        return None;
+    }
+    let word = |i: usize| &input[4 + i * 32..4 + (i + 1) * 32];
+    let c0 = Address::from_slice(&word(0)[12..]);
+    let c1 = Address::from_slice(&word(1)[12..]);
+    let fee = u32::from_be_bytes([0, word(2)[29], word(2)[30], word(2)[31]]);
+    let spacing_raw = i32::from_be_bytes([0, word(3)[29], word(3)[30], word(3)[31]]);
+    let tick_spacing = if word(3)[29] & 0x80 != 0 { spacing_raw - (1 << 24) } else { spacing_raw };
+    let hooks = Address::from_slice(&word(4)[12..]);
+    Some(crate::pools::uniswap_v4::compute_pool_id(c0, c1, fee, tick_spacing, hooks))
+}
+
 impl<CTX: revm::context_interface::ContextTr, INTR: InterpreterTypes> Inspector<CTX, INTR> for RevertTracer {
     fn step(&mut self, interp: &mut Interpreter<INTR>, _ctx: &mut CTX) {
         if let Some(deadline) = self.deadline {
@@ -410,8 +707,40 @@ impl<CTX: revm::context_interface::ContextTr, INTR: InterpreterTypes> Inspector<
                 interp.halt(InstructionResult::OutOfGas);
             }
         }
+        // Slot attribution: SLOAD (0x54) / SSTORE (0x55) executed by the
+        // PoolManager inside a pool operation frame. Stack top is the slot
+        // key for both. Only PM-target slots are recorded — token/hook
+        // accounts are whole-evicted anyway.
+        if self.attribution_enabled
+            && let Some((pool_id, pm)) = self.current
+            && revm::interpreter::interpreter_types::InputsTr::target_address(&interp.input) == pm
+        {
+            let opcode = revm::interpreter::interpreter_types::Jumps::opcode(&interp.bytecode);
+            if (opcode == 0x54 || opcode == 0x55)
+                && let Some(slot) = revm::interpreter::interpreter_types::StackTr::data(&interp.stack).last()
+            {
+                self.attributed.entry(pool_id).or_default().insert((pm, *slot));
+            }
+        }
+    }
+    fn call(
+        &mut self,
+        ctx: &mut CTX,
+        inputs: &mut CallInputs,
+    ) -> Option<CallOutcome> {
+        if self.attribution_enabled {
+            let frame = parse_v4_pool_id(&inputs.input.bytes(ctx))
+                .map(|pool_id| (pool_id, inputs.target_address));
+            self.frames.push(frame);
+            self.refresh_current();
+        }
+        None
     }
     fn call_end(&mut self, ctx: &mut CTX, inputs: &CallInputs, outcome: &mut CallOutcome) {
+        if self.attribution_enabled {
+            self.frames.pop();
+            self.refresh_current();
+        }
         if self.enabled && self.origin.is_none() && outcome.result.result.is_revert() {
             let input = inputs.input.bytes(ctx);
             self.origin = Some((
@@ -420,6 +749,27 @@ impl<CTX: revm::context_interface::ContextTr, INTR: InterpreterTypes> Inspector<
                 input[..input.len().min(100)].to_vec(),
                 outcome.output().to_vec(),
             ));
+        }
+    }
+    fn create(
+        &mut self,
+        _ctx: &mut CTX,
+        _inputs: &mut revm::interpreter::CreateInputs,
+    ) -> Option<revm::interpreter::CreateOutcome> {
+        if self.attribution_enabled {
+            self.frames.push(None);
+        }
+        None
+    }
+    fn create_end(
+        &mut self,
+        _ctx: &mut CTX,
+        _inputs: &revm::interpreter::CreateInputs,
+        _outcome: &mut revm::interpreter::CreateOutcome,
+    ) {
+        if self.attribution_enabled {
+            self.frames.pop();
+            self.refresh_current();
         }
     }
 }
@@ -475,13 +825,20 @@ pub struct RevmValidator {
     /// `extsload` and seeds the cache, so the swap simulations don't each block on
     /// serial per-slot RPC fetches. Set by the engine before a V4-heavy batch.
     v4_prefetch: Option<(Address, Vec<revm::primitives::B256>)>,
+    /// Access-attributed PM slots per poolId, accumulated from simulation
+    /// inspector records across batches. Cleared with the warm cache (a
+    /// full re-warm re-attributes from scratch; derivation covers the gap).
+    slot_attribution: SlotAttribution,
 }
 
 impl RevmValidator {
     /// `init_code` is the router CREATE bytecode (creation code ++ constructor
     /// args). It is deployed inside revm on first use.
     pub fn new(rpc_url: String, init_code: Vec<u8>) -> Self {
-        Self { rpc_url, init_code, deployed: None, block: 0, warm: None, v4_prefetch: None }
+        Self {
+            rpc_url, init_code, deployed: None, block: 0, warm: None,
+            v4_prefetch: None, slot_attribution: Default::default(),
+        }
     }
 
     /// Provide the V4 PoolManager + the PoolIds the next batch will touch, so a
@@ -692,18 +1049,22 @@ impl RevmValidator {
             );
         }
         let mut evicted: Vec<EvictedAccount> = Vec::new();
+        let mut eviction_stats = EvictionStats::default();
         match evict {
             None => {
                 self.warm = None; // full refresh — re-warm everything
                 self.deployed = None; // router was in the warm cache; re-deploy
+                self.slot_attribution.clear();
             }
             Some(_) if stale_drop => {
                 self.warm = None;
                 self.deployed = None;
+                self.slot_attribution.clear();
             }
             Some(inv) => {
                 if let Some(cache) = &mut self.warm {
-                    evicted = evict_from_cache(cache, inv);
+                    (evicted, eviction_stats) =
+                        evict_from_cache(cache, inv, &self.slot_attribution);
                 }
             }
         }
@@ -826,7 +1187,11 @@ impl RevmValidator {
         }
         let counting_cache_db = CountingCacheDb { inner: cache_db, counters: access_counters.clone() };
         let mut evm = Context::mainnet().with_db(counting_cache_db)
-            .build_mainnet_with_inspector(RevertTracer { enabled: trace_on, ..Default::default() });
+            .build_mainnet_with_inspector(RevertTracer {
+                enabled: trace_on,
+                attribution_enabled: std::env::var("REVM_NO_SLOT_ATTRIBUTION").is_err(),
+                ..Default::default()
+            });
 
         // Resolve the call target. `None` ⇒ deploy the router in-revm (once per
         // warm-session) and target the deployed address.
@@ -1028,12 +1393,22 @@ impl RevmValidator {
         tracing::info!(
             "revm cache stats: block={} warm_block={} age_blocks={} calls={} elapsed={:?} \
              evicted_accounts={} evicted_slots={} refetched_slots={} refetch_failed={} refetch_elapsed={:?} \
+             scoped_pm_changes={} scoped_slots_evicted={} pm_slots_retained={} whole_pm_evictions={} \
+             attributed_pools={} attributed_slots={} \
              accesses(basic/storage/code)={}/{}/{} fetches={}/{}/{} storage_hit_rate={:.3}",
             block, warm_block, if warm_block > 0 { block.saturating_sub(warm_block) } else { 0 }, calldatas.len(), run_start.elapsed(),
             evicted_accounts, evicted_slots, refetched_slots, refetch_failed, refetch_elapsed,
+            eviction_stats.scoped_pm_changes, eviction_stats.scoped_slots_evicted,
+            eviction_stats.pm_slots_retained, eviction_stats.whole_pm_evictions,
+            self.slot_attribution.len(),
+            self.slot_attribution.values().map(|s| s.len()).sum::<usize>(),
             a_basic, a_storage, a_code, f_basic, f_storage, f_code,
             if a_storage > 0 { 1.0 - f_storage as f64 / a_storage as f64 } else { 1.0 }
         );
+        // Merge this batch's access attribution for future scoped evictions.
+        for (pool_id, slots) in std::mem::take(&mut evm.inspector.attributed) {
+            self.slot_attribution.entry(pool_id).or_default().extend(slots);
+        }
         // Reclaim the (now warmer) cache for the next call.
         self.warm = Some(evm.ctx.journaled_state.database.inner.cache);
         Ok(out)
@@ -1066,9 +1441,8 @@ where
     P: alloy_provider::Provider + Clone + Send + Sync + 'static,
 {
     use alloy::eips::BlockId;
-    use revm::primitives::{keccak256, B256, U256};
+    use revm::primitives::{B256, U256};
 
-    const POOLS_SLOT: u64 = 6;
     // Chunk so a single `extsload(bytes32[])` stays well under RPC response limits.
     let chunk_pools: usize = std::env::var("REVM_PREFETCH_CHUNK").ok()
         .and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(150);
@@ -1076,13 +1450,9 @@ where
     let provider = provider.clone();
 
     // Build the 4 fixed slots per pool, tracking the parallel slot list for seeding.
-    let slot6 = U256::from(POOLS_SLOT).to_be_bytes::<32>();
     let mut all_slots: Vec<B256> = Vec::with_capacity(pool_ids.len() * 4);
     for pid in pool_ids {
-        let mut buf = [0u8; 64];
-        buf[..32].copy_from_slice(pid.as_slice());
-        buf[32..].copy_from_slice(&slot6);
-        let base = U256::from_be_bytes(keccak256(buf).0);
+        let base = v4_pool_state_base(*pid);
         for off in 0u64..4 {
             all_slots.push(B256::from((base + U256::from(off)).to_be_bytes::<32>()));
         }
@@ -1186,7 +1556,8 @@ mod tests {
         inv.v4_pool_managers.insert(pm);
         inv.accounts.insert(token);
         inv.accounts.insert(Address::repeat_byte(0x77)); // not cached: no-op
-        let evicted = evict_from_cache(&mut cache, &inv);
+        let (evicted, stats) = evict_from_cache(&mut cache, &inv, &SlotAttribution::default());
+        assert_eq!(stats.whole_pm_evictions, 1);
         assert_eq!(evicted.len(), 2);
         assert!(!cache.accounts.contains_key(&pm));
         assert!(!cache.accounts.contains_key(&token));
@@ -1211,6 +1582,127 @@ mod tests {
         a.merge(b);
         assert_eq!(a.account_count(), 2);
         assert!(CacheInvalidation::default().is_empty());
+    }
+
+    fn v4_change(pool_id: B256, kind: V4ChangeKind) -> V4PoolChange {
+        V4PoolChange { pool_manager: Address::repeat_byte(0x44), pool_id, tick_spacing: 60, kind }
+    }
+
+    #[test]
+    fn scoped_v4_eviction_keeps_other_pools_warm() {
+        use revm::database::DbAccount;
+        let pm = Address::repeat_byte(0x44);
+        let changed = B256::repeat_byte(0xAB);
+        let other = B256::repeat_byte(0xCD);
+        let mut cache = Cache::default();
+        let mut acc = DbAccount::default();
+        // Prefetch-style fixed slots for both pools + a crossed tick slot.
+        for pid in [changed, other] {
+            let base = v4_pool_state_base(pid);
+            for o in 0u64..4 {
+                acc.storage.insert(base + U256::from(o), U256::from(1u64));
+            }
+        }
+        let tick_slot = v4_tick_info_slot(v4_pool_state_base(changed), 60);
+        acc.storage.insert(tick_slot, U256::from(1u64));
+        acc.storage.insert(tick_slot + U256::from(1u64), U256::from(1u64));
+        // Access-attributed non-derivable slot (e.g. protocolFeesAccrued).
+        let attributed_slot = U256::from(0xdead_u64);
+        acc.storage.insert(attributed_slot, U256::from(1u64));
+        cache.accounts.insert(pm, acc);
+
+        let mut attribution = SlotAttribution::default();
+        attribution.entry(changed).or_default().insert((pm, attributed_slot));
+
+        let mut inv = CacheInvalidation::default();
+        inv.v4_changes.push(v4_change(
+            changed,
+            V4ChangeKind::Swap { old_tick: 0, new_tick: 130 },
+        ));
+        let (evicted, stats) = evict_from_cache(&mut cache, &inv, &attribution);
+        assert_eq!(stats.whole_pm_evictions, 0);
+        assert_eq!(stats.scoped_pm_changes, 1);
+        // 4 fixed + 2 cached tick words + 1 attributed.
+        assert_eq!(stats.scoped_slots_evicted, 7);
+        assert_eq!(stats.pm_slots_retained, 4, "other pool's fixed slots stay warm");
+        let pm_acc = cache.accounts.get(&pm).expect("PM account retained");
+        let other_base = v4_pool_state_base(other);
+        for o in 0u64..4 {
+            assert!(pm_acc.storage.contains_key(&(other_base + U256::from(o))));
+        }
+        assert_eq!(evicted.len(), 1);
+        assert!(evicted[0].extsload);
+        assert_eq!(evicted[0].slots.len(), 7);
+    }
+
+    #[test]
+    fn v4_change_slots_derivation_and_fallback() {
+        let pid = B256::repeat_byte(0xAB);
+        let base = v4_pool_state_base(pid);
+        // Donate: fixed slots only.
+        let slots = v4_change_slots(&v4_change(pid, V4ChangeKind::Donate)).unwrap();
+        assert_eq!(slots.len(), 4);
+        assert!(slots.contains(&base));
+        // Swap crossing ticks 0 and 60 (spacing 60): 4 + 2 ticks * 3 words.
+        let slots = v4_change_slots(&v4_change(
+            pid,
+            V4ChangeKind::Swap { old_tick: -10, new_tick: 70 },
+        ))
+        .unwrap();
+        assert_eq!(slots.len(), 4 + 6);
+        assert!(slots.contains(&v4_tick_info_slot(base, 0)));
+        assert!(slots.contains(&v4_tick_info_slot(base, 60)));
+        // ModifyLiquidity: 4 fixed + 2*(3 tick + 1 bitmap) + 3 position.
+        let slots = v4_change_slots(&v4_change(
+            pid,
+            V4ChangeKind::ModifyLiquidity {
+                tick_lower: -60,
+                tick_upper: 120,
+                sender: Address::repeat_byte(9),
+                salt: B256::ZERO,
+            },
+        ))
+        .unwrap();
+        assert_eq!(slots.len(), 4 + 8 + 3);
+        // Unknown spacing / absurd crossing range ⇒ whole-PM fallback.
+        let mut bad = v4_change(pid, V4ChangeKind::Swap { old_tick: 0, new_tick: 10 });
+        bad.tick_spacing = 0;
+        assert!(v4_change_slots(&bad).is_none());
+        let huge = v4_change(
+            pid,
+            V4ChangeKind::Swap { old_tick: -800_000, new_tick: 800_000 },
+        );
+        assert!(v4_change_slots(&huge).is_none());
+    }
+
+    #[test]
+    fn parse_v4_pool_id_from_swap_calldata() {
+        let c0 = Address::repeat_byte(1);
+        let c1 = Address::repeat_byte(2);
+        let hooks = Address::ZERO;
+        let mut input = Vec::new();
+        input.extend_from_slice(
+            &revm::primitives::keccak256(
+                "swap((address,address,uint24,int24,address),(bool,int256,uint160),bytes)",
+            )
+            .0[..4],
+        );
+        let mut word = |bytes: &[u8]| {
+            let mut w = [0u8; 32];
+            w[32 - bytes.len()..].copy_from_slice(bytes);
+            input.extend_from_slice(&w);
+        };
+        word(c0.as_slice());
+        word(c1.as_slice());
+        word(&3000u32.to_be_bytes()[1..]);
+        word(&60i32.to_be_bytes()[1..]);
+        word(hooks.as_slice());
+        let expected = crate::pools::uniswap_v4::compute_pool_id(c0, c1, 3000, 60, hooks);
+        assert_eq!(parse_v4_pool_id(&input), Some(expected));
+        // Unknown selector / short input ⇒ no attribution.
+        input[0] ^= 0xff;
+        assert_eq!(parse_v4_pool_id(&input), None);
+        assert_eq!(parse_v4_pool_id(&input[..40]), None);
     }
 
     #[test]

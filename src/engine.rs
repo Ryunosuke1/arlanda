@@ -74,6 +74,24 @@ mod v4_events {
             int24 tick,
             uint24 fee
         );
+        /// Liquidity add/remove/poke. Subscribed so revm warm-cache slot
+        /// invalidation covers tick/bitmap/position writes directly,
+        /// instead of relying on incidental whole-PoolManager eviction on
+        /// the next swap (which scoped eviction removed).
+        event ModifyLiquidity(
+            bytes32 indexed id,
+            address indexed sender,
+            int24 tickLower,
+            int24 tickUpper,
+            int256 liquidityDelta,
+            bytes32 salt
+        );
+        event Donate(
+            bytes32 indexed id,
+            address indexed sender,
+            uint256 amount0,
+            uint256 amount1
+        );
     }
 }
 
@@ -596,7 +614,11 @@ where
         for batch in pool_ids.chunks(chunk) {
             let filter = Filter::new()
                 .address(pool_manager)
-                .event_signature(v4_events::Swap::SIGNATURE_HASH)
+                .event_signature(vec![
+                    v4_events::Swap::SIGNATURE_HASH,
+                    v4_events::ModifyLiquidity::SIGNATURE_HASH,
+                    v4_events::Donate::SIGNATURE_HASH,
+                ])
                 .topic1(batch.to_vec());
             let sub = subscribe(filter, "subscribe_logs(v4)").await?;
             streams.push(sub.into_stream().boxed());
@@ -737,21 +759,65 @@ fn apply_log_to_pools(
 ) -> Option<crate::revm_sim::CacheInvalidation> {
     let topic0 = log.topic0()?;
 
-    // V4: PoolManager-emitted Swap, routed by the indexed PoolId. Decode pulls
-    // `id` from topic1 plus the new sqrtPrice/liquidity/tick from the data.
-    if log.address() == pool_manager && *topic0 == v4_events::Swap::SIGNATURE_HASH {
-        let decoded = v4_events::Swap::decode_log_data(log.data()).ok()?;
-        let &i = v4_idx.get(&decoded.id)?;
-        if let AnyPool::UniswapV4(v4) = &mut pools[i] {
-            if apply {
-                v4.sqrt_price_x96 = U256::from(decoded.sqrtPriceX96);
-                v4.liquidity = decoded.liquidity;
-                v4.tick = decoded.tick.as_i32();
-                v4.stale = false;
+    // V4: PoolManager-emitted events, routed by the indexed PoolId.
+    if log.address() == pool_manager {
+        use crate::revm_sim::{V4ChangeKind, V4PoolChange};
+        // Decode pulls `id` from topic1 plus the new sqrtPrice/liquidity/tick.
+        if *topic0 == v4_events::Swap::SIGNATURE_HASH {
+            let decoded = v4_events::Swap::decode_log_data(log.data()).ok()?;
+            let &i = v4_idx.get(&decoded.id)?;
+            if let AnyPool::UniswapV4(v4) = &mut pools[i] {
+                let old_tick = v4.tick;
+                if apply {
+                    v4.sqrt_price_x96 = U256::from(decoded.sqrtPriceX96);
+                    v4.liquidity = decoded.liquidity;
+                    v4.tick = decoded.tick.as_i32();
+                    v4.stale = false;
+                }
+                let mut inv = crate::revm_sim::CacheInvalidation::default();
+                inv.v4_pools.insert(v4.pool_id);
+                inv.v4_changes.push(V4PoolChange {
+                    pool_manager,
+                    pool_id: v4.pool_id,
+                    tick_spacing: v4.tick_spacing,
+                    kind: V4ChangeKind::Swap { old_tick, new_tick: decoded.tick.as_i32() },
+                });
+                for t in v4.tokens {
+                    if !t.is_zero() { inv.accounts.insert(t); }
+                }
+                if !v4.hooks.is_zero() { inv.accounts.insert(v4.hooks); }
+                return Some(inv);
             }
+            return None;
+        }
+        // ModifyLiquidity / Donate: topology price/liquidity are not carried
+        // by these events (liquidity is refreshed by the next full refresh /
+        // swap), but the revm cache must drop the written tick/bitmap/
+        // position/fee-growth slots for this pool.
+        let (pool_id, kind) = if *topic0 == v4_events::ModifyLiquidity::SIGNATURE_HASH {
+            let d = v4_events::ModifyLiquidity::decode_log_data(log.data()).ok()?;
+            (d.id, V4ChangeKind::ModifyLiquidity {
+                tick_lower: d.tickLower.as_i32(),
+                tick_upper: d.tickUpper.as_i32(),
+                sender: d.sender,
+                salt: d.salt,
+            })
+        } else if *topic0 == v4_events::Donate::SIGNATURE_HASH {
+            let d = v4_events::Donate::decode_log_data(log.data()).ok()?;
+            (d.id, V4ChangeKind::Donate)
+        } else {
+            return None;
+        };
+        let &i = v4_idx.get(&pool_id)?;
+        if let AnyPool::UniswapV4(v4) = &pools[i] {
             let mut inv = crate::revm_sim::CacheInvalidation::default();
-            inv.v4_pool_managers.insert(pool_manager);
             inv.v4_pools.insert(v4.pool_id);
+            inv.v4_changes.push(V4PoolChange {
+                pool_manager,
+                pool_id: v4.pool_id,
+                tick_spacing: v4.tick_spacing,
+                kind,
+            });
             for t in v4.tokens {
                 if !t.is_zero() { inv.accounts.insert(t); }
             }
@@ -1337,7 +1403,11 @@ impl<P: Provider + Clone + 'static> Engine<P> {
 
         let sync_sig: B256 = Sync::SIGNATURE_HASH;
         let swap_sig: B256 = Swap::SIGNATURE_HASH;
-        let v4_swap_sig: B256 = v4_events::Swap::SIGNATURE_HASH;
+        let v4_sigs: Vec<B256> = vec![
+            v4_events::Swap::SIGNATURE_HASH,
+            v4_events::ModifyLiquidity::SIGNATURE_HASH,
+            v4_events::Donate::SIGNATURE_HASH,
+        ];
         let pool_manager = crate::constants::uniswap_v4_pool_manager(chain);
 
         // Restrict the filter to our tracked pool addresses. Public RPCs reject an
@@ -1376,7 +1446,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                     .from_block(from_block + 1)
                     .to_block(latest)
                     .address(pool_manager)
-                    .event_signature(v4_swap_sig)
+                    .event_signature(v4_sigs.clone())
                     .topic1(batch.to_vec());
                 let part = provider
                     .get_logs(&filter)
@@ -2539,10 +2609,13 @@ mod tests {
 
         let changed = apply_log_to_pools(&mut pools, &idx, &v4_idx, pm, &log, true)
             .expect("V4 swap must produce an invalidation");
-        // The invalidation must name the PoolManager singleton + both token
-        // accounts — NOT the synthesized pool id (not an account; evicting it
-        // was the old bug that left PM slots stale).
-        assert!(changed.v4_pool_managers.contains(&pm));
+        // The invalidation must carry a scoped V4 change for the PoolManager
+        // + both token accounts — NOT the synthesized pool id (not an
+        // account; evicting it was the old bug that left PM slots stale),
+        // and NOT a whole-PM eviction (slot attribution scopes it).
+        assert!(changed.v4_pool_managers.is_empty());
+        assert_eq!(changed.v4_changes.len(), 1);
+        assert_eq!(changed.v4_changes[0].pool_manager, pm);
         assert!(changed.v4_pools.contains(&pool_id));
         assert!(changed.accounts.contains(&Address::repeat_byte(1)));
         assert!(changed.accounts.contains(&Address::repeat_byte(2)));
@@ -2592,7 +2665,8 @@ mod tests {
         };
         let inv = apply_log_to_pools(&mut pools, &idx, &v4_idx, pm, &log, false)
             .expect("removed log still invalidates");
-        assert!(inv.v4_pool_managers.contains(&pm));
+        assert!(inv.v4_pool_managers.is_empty());
+        assert_eq!(inv.v4_changes.len(), 1);
         if let AnyPool::UniswapV4(v4) = &pools[0] {
             assert_eq!(v4.liquidity, 777, "orphaned payload must not be applied");
         } else { panic!("expected V4"); }
