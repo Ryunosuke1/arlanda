@@ -709,9 +709,18 @@ async fn reconnect_ws_rotating(
 }
 
 /// Apply a single Sync/Swap log to the matching pool in `pools`. Returns the
-/// updated pool's `metadata().id` (the key used by the warm-cache eviction set),
-/// or `None` if no pool matched. Shared by the polling (`refresh_via_logs`) and
-/// WS-streaming paths.
+/// revm warm-cache invalidation for everything the swap touched, or `None`
+/// if no pool matched. Shared by the polling (`refresh_via_logs`) and
+/// WS-streaming paths. With `apply=false` (a `removed`/reorg log) the
+/// topology is NOT mutated — the payload describes state that no longer
+/// exists — but the invalidation is still returned so the warm cache drops
+/// the affected accounts, and the caller forces a full refresh.
+///
+/// The invalidation is account-level, not pool-id-level: a swap moves the
+/// pool's own storage AND both tokens' balances (stored in the token
+/// contracts), and a V4 swap's state lives in the PoolManager singleton
+/// (the pool id is a synthesized address, not an account). See
+/// `revm_sim::CacheInvalidation`.
 ///
 /// Routing differs by venue:
 /// - V2 `Sync` / V3 `Swap` are emitted by the pool itself → matched via `idx`
@@ -724,7 +733,8 @@ fn apply_log_to_pools(
     v4_idx: &HashMap<B256, usize>,
     pool_manager: Address,
     log: &alloy::rpc::types::Log,
-) -> Option<Address> {
+    apply: bool,
+) -> Option<crate::revm_sim::CacheInvalidation> {
     let topic0 = log.topic0()?;
 
     // V4: PoolManager-emitted Swap, routed by the indexed PoolId. Decode pulls
@@ -733,38 +743,55 @@ fn apply_log_to_pools(
         let decoded = v4_events::Swap::decode_log_data(log.data()).ok()?;
         let &i = v4_idx.get(&decoded.id)?;
         if let AnyPool::UniswapV4(v4) = &mut pools[i] {
-            v4.sqrt_price_x96 = U256::from(decoded.sqrtPriceX96);
-            v4.liquidity = decoded.liquidity;
-            v4.tick = decoded.tick.as_i32();
-            v4.stale = false;
-            // The pool's metadata id is the first 20 bytes of its PoolId (matches
-            // `UniswapV4Pool::new`); recompute it directly to avoid borrowing the
-            // pool immutably while the mutable borrow above is still in scope.
-            return Some(Address::from_slice(&v4.pool_id.as_slice()[0..20]));
+            if apply {
+                v4.sqrt_price_x96 = U256::from(decoded.sqrtPriceX96);
+                v4.liquidity = decoded.liquidity;
+                v4.tick = decoded.tick.as_i32();
+                v4.stale = false;
+            }
+            let mut inv = crate::revm_sim::CacheInvalidation::default();
+            inv.v4_pool_managers.insert(pool_manager);
+            inv.v4_pools.insert(v4.pool_id);
+            for t in v4.tokens {
+                if !t.is_zero() { inv.accounts.insert(t); }
+            }
+            if !v4.hooks.is_zero() { inv.accounts.insert(v4.hooks); }
+            return Some(inv);
         }
         return None;
     }
 
     // V2/V3: per-pool address.
     let &i = idx.get(&log.address())?;
-    if *topic0 == Sync::SIGNATURE_HASH {
+    let matched = if *topic0 == Sync::SIGNATURE_HASH {
         if let AnyPool::UniswapV2(v2) = &mut pools[i]
             && let Ok(decoded) = Sync::decode_log_data(log.data()) {
-                v2.reserve0 = U256::from(decoded.reserve0);
-                v2.reserve1 = U256::from(decoded.reserve1);
-                v2.stale = false;
-                return Some(log.address());
-            }
-    } else if *topic0 == Swap::SIGNATURE_HASH
-        && let AnyPool::UniswapV3(v3) = &mut pools[i]
+                if apply {
+                    v2.reserve0 = U256::from(decoded.reserve0);
+                    v2.reserve1 = U256::from(decoded.reserve1);
+                    v2.stale = false;
+                }
+                true
+            } else { false }
+    } else if *topic0 == Swap::SIGNATURE_HASH {
+        if let AnyPool::UniswapV3(v3) = &mut pools[i]
             && let Ok(decoded) = Swap::decode_log_data(log.data()) {
-                v3.sqrt_price_x96 = U256::from(decoded.sqrtPriceX96);
-                v3.liquidity = decoded.liquidity;
-                v3.tick = decoded.tick.as_i32();
-                v3.stale = false;
-                return Some(log.address());
-            }
-    None
+                if apply {
+                    v3.sqrt_price_x96 = U256::from(decoded.sqrtPriceX96);
+                    v3.liquidity = decoded.liquidity;
+                    v3.tick = decoded.tick.as_i32();
+                    v3.stale = false;
+                }
+                true
+            } else { false }
+    } else { false };
+    if !matched { return None; }
+    let mut inv = crate::revm_sim::CacheInvalidation::default();
+    inv.accounts.insert(log.address());
+    for t in pools[i].metadata().tokens {
+        if !t.is_zero() { inv.accounts.insert(t); }
+    }
+    Some(inv)
 }
 
 /// Mutable state for the incremental (`find_best_route_async`) path.
@@ -778,10 +805,18 @@ struct IncrementalState {
     /// True when a WebSocket subscription is keeping `topology` fresh in real
     /// time — `find_best_route_async` then skips its own polling refresh.
     ws_active: bool,
-    /// Pools whose Sync/Swap logs the WS task applied since the last route call.
-    /// Drained each tick and handed to the revm validator as its eviction set, so
-    /// only the pools that actually traded are dropped from the warm cache.
-    changed_pools: HashSet<Address>,
+    /// Warm-cache invalidation accumulated from Sync/Swap logs the WS task
+    /// applied since the last route call. Drained each tick and handed to
+    /// the revm validator, so only accounts that actually traded (pool +
+    /// tokens + V4 PoolManager) are dropped/refetched in the warm cache.
+    changed_pools: crate::revm_sim::CacheInvalidation,
+    /// Set when a `removed` (reorg) log is seen, or a catch-up finds the
+    /// head rewound below `last_block`. The topology may carry orphaned-fork
+    /// state that a canonical log rescan cannot repair (a pool that swapped
+    /// only on the orphaned fork emits no canonical log), so the next route
+    /// call does a full per-pool refresh and a full revm re-warm instead of
+    /// trusting incremental state. Reorgs are rare; correctness wins.
+    force_full_refresh: bool,
 }
 
 /// How `route_from_topology` should obtain fresh pool reserves.
@@ -916,14 +951,15 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         }
         // 2. Snapshot cached topology + last block + WS flag, and (when WS-active)
         // atomically drain the set of pools the WS stream changed since last tick.
-        let (mut topology, last_block, ws_active, ws_changed) = {
+        let (mut topology, last_block, ws_active, ws_changed, force_full) = {
             let mut state = self.incremental.lock().await;
-            let ws_changed: Vec<Address> = if state.ws_active {
-                std::mem::take(&mut state.changed_pools).into_iter().collect()
+            let ws_changed = if state.ws_active {
+                std::mem::take(&mut state.changed_pools)
             } else {
-                Vec::new()
+                Default::default()
             };
-            (state.topology.clone().unwrap_or_default(), state.last_block, state.ws_active, ws_changed)
+            let force_full = std::mem::take(&mut state.force_full_refresh);
+            (state.topology.clone().unwrap_or_default(), state.last_block, state.ws_active, ws_changed, force_full)
         };
         if topology.is_empty() {
             return Err(ArlandaError::NoArbitrageFound);
@@ -937,12 +973,26 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         // `changed` carries the exact pools that changed this tick (from the WS
         // stream, or the incremental log poll), so the revm validator evicts ONLY
         // those from its warm cache. `None` ⇒ full refresh ⇒ re-warm everything.
-        let mut changed: Option<Vec<Address>> = if ws_active { Some(ws_changed) } else { None };
+        let mut changed: Option<crate::revm_sim::CacheInvalidation> =
+            if ws_active { Some(ws_changed) } else { None };
         // Refresh phase pin: every read in this section (full per-pool refresh
         // or the incremental log poll) observes the one common-head block
         // shared by all endpoints. Held until `route_from_topology` re-pins
         // for the validation phase.
         let _refresh_pin = crate::pin_common_head().await;
+        // Reorg (`removed` log / rewound head) since last tick: incremental
+        // state cannot be trusted (see `force_full_refresh`). Full per-pool
+        // refresh + `changed = None` (full revm re-warm).
+        if force_full {
+            tracing::warn!("reorg detected since last tick: full refresh + full revm re-warm");
+            self.enumerator.refresh_pools(&mut topology).await?;
+            changed = None;
+            let mut state = self.incremental.lock().await;
+            state.topology = Some(topology.clone());
+            if let Ok(nb) = self.enumerator.provider.get_block_number().await {
+                state.last_block = Some(nb);
+            }
+        }
         if !ws_active {
             let new_block = match last_block {
                 None => {
@@ -954,8 +1004,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                         .map_err(|e| ArlandaError::RpcError(format!("get_block_number: {}", e)))?
                 }
                 Some(b) => match self.refresh_via_logs(&mut topology, b, chain).await {
-                    Ok((nb, set)) => {
-                        changed = Some(set.into_iter().collect());
+                    Ok((nb, inv)) => {
+                        changed = Some(inv);
                         nb
                     }
                     // Some RPCs (publicnode free tier, etc.) block `eth_getLogs`.
@@ -977,7 +1027,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         }
 
         // Pools are already refreshed → RefreshMode::Skip.
-        self.route_from_topology(topology, profit_token, RefreshMode::Skip, chain, changed.as_deref()).await
+        self.route_from_topology(topology, profit_token, RefreshMode::Skip, chain, changed.as_ref()).await
     }
 
     /// Analytic-only tick: read the live (WS push-updated) topology, run the
@@ -1264,7 +1314,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         pools: &mut [AnyPool],
         from_block: u64,
         chain: Chain,
-    ) -> Result<(u64, std::collections::HashSet<Address>), ArlandaError> {
+    ) -> Result<(u64, crate::revm_sim::CacheInvalidation), ArlandaError> {
         let provider = &self.enumerator.provider;
         let latest = provider
             .get_block_number()
@@ -1278,7 +1328,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             None => latest,
         };
         if latest <= from_block {
-            return Ok((latest, std::collections::HashSet::new()));
+            return Ok((latest, Default::default()));
         }
 
         // pool address → index (V2/V3) and V4 PoolId → index (V4 swaps come from
@@ -1336,16 +1386,18 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             }
         }
 
-        let mut changed: std::collections::HashSet<Address> = std::collections::HashSet::new();
+        let mut changed = crate::revm_sim::CacheInvalidation::default();
+        let mut n_applied = 0usize;
         for log in &logs {
-            if let Some(id) = apply_log_to_pools(pools, &idx, &v4_idx, pool_manager, log) {
-                changed.insert(id); // the pool that changed (V4: its synthesized id)
+            if let Some(inv) = apply_log_to_pools(pools, &idx, &v4_idx, pool_manager, log, true) {
+                n_applied += 1;
+                changed.merge(inv);
             }
         }
 
         tracing::info!(
-            "refresh_via_logs: blocks ({}, {}] → {} logs, {} pools updated",
-            from_block, latest, logs.len(), changed.len()
+            "refresh_via_logs: blocks ({}, {}] → {} logs, {} pools updated, {} accounts invalidated",
+            from_block, latest, logs.len(), n_applied, changed.account_count()
         );
         Ok((latest, changed))
     }
@@ -1595,25 +1647,36 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                         }
                     }
                     received += batch.len() as u64;
-                    let mut batch_changed: Vec<Address> = Vec::new();
+                    let mut batch_changed = crate::revm_sim::CacheInvalidation::default();
                     let mut batch_max_block: Option<u64> = None;
+                    let mut batch_reorg = false;
                     {
                         let mut state = engine.incremental.lock().await;
                         if let Some(topo) = state.topology.as_mut() {
                             for log in &batch {
                                 if log.removed {
+                                    // Reorg: do NOT apply the orphaned payload,
+                                    // but DO invalidate the warm cache for the
+                                    // touched accounts and force a full
+                                    // refresh on the next route call.
                                     removed += 1;
+                                    batch_reorg = true;
+                                    if let Some(inv) = apply_log_to_pools(
+                                        topo, &idx, &v4_idx, pool_manager, log, false,
+                                    ) {
+                                        batch_changed.merge(inv);
+                                    }
                                     continue;
                                 }
-                                if let Some(pool) =
-                                    apply_log_to_pools(topo, &idx, &v4_idx, pool_manager, log)
+                                if let Some(inv) =
+                                    apply_log_to_pools(topo, &idx, &v4_idx, pool_manager, log, true)
                                 {
                                     applied += 1;
                                     if let Some(bn) = log.block_number {
                                         batch_max_block =
                                             Some(batch_max_block.map_or(bn, |b| b.max(bn)));
                                     }
-                                    batch_changed.push(pool);
+                                    batch_changed.merge(inv);
                                 }
                             }
                         }
@@ -1621,7 +1684,13 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                             state.last_block =
                                 Some(state.last_block.map_or(bn, |b| b.max(bn)));
                         }
-                        state.changed_pools.extend(batch_changed);
+                        if batch_reorg {
+                            state.force_full_refresh = true;
+                            tracing::warn!(
+                                "WS removed log(s): full refresh + re-warm on next route call"
+                            );
+                        }
+                        state.changed_pools.merge(batch_changed);
                     }
                     if last_stats.elapsed() >= Duration::from_secs(60) {
                         tracing::info!(
@@ -1681,7 +1750,13 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             return Ok((last_block.unwrap_or(0), last_block.unwrap_or(0), 0));
         };
         let (to, changed) = self.refresh_via_logs(topo_ref, from, chain).await?;
-        let n_changed = changed.len();
+        let n_changed = changed.account_count();
+        if to < from {
+            // Head rewound below our snapshot while disconnected: canonical
+            // state may differ anywhere. Force full refresh next route call.
+            tracing::warn!("WS catch-up: head rewound {} -> {}; forcing full refresh", from, to);
+            self.incremental.lock().await.force_full_refresh = true;
+        }
         let mut state = self.incremental.lock().await;
         // Only store if no tick advanced the cache past our snapshot meanwhile
         // (polling fallback runs while ws_active=false); never regress it.
@@ -1689,7 +1764,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             state.topology = topo;
             state.last_block = Some(to);
         }
-        state.changed_pools.extend(changed);
+        state.changed_pools.merge(changed);
         Ok((from, to, n_changed))
     }
 
@@ -1701,7 +1776,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         profit_token: TokenId,
         refresh: RefreshMode,
         chain: Chain,
-        changed: Option<&[Address]>,
+        changed: Option<&crate::revm_sim::CacheInvalidation>,
     ) -> Result<RouteReport, ArlandaError> {
         // The routing/validation/execution path here is EVM-only (revm + executor
         // calldata). Cosmos chains route elsewhere; assert the invariant so a
@@ -1982,7 +2057,9 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             // `changed` (from the log poll/WS) is the exact set to evict; `None` ⇒
             // full re-warm. If the V4-spot pass above already evicted this tick,
             // pass an empty set so we don't drop freshly-warmed pools again.
-            let evict: Option<&[Address]> = if evict_done { Some(&[]) } else { changed };
+            let empty_inv = crate::revm_sim::CacheInvalidation::default();
+            let evict: Option<&crate::revm_sim::CacheInvalidation> =
+                if evict_done { Some(&empty_inv) } else { changed };
             let results = if self.revm_dragon {
                 let amounts: Vec<[u8; 32]> = variants.iter()
                     .map(|v| v[0].amount_in.to_be_bytes::<32>()).collect();
@@ -2460,8 +2537,16 @@ mod tests {
             transaction_hash: None, transaction_index: None, log_index: None, removed: false,
         };
 
-        let changed = apply_log_to_pools(&mut pools, &idx, &v4_idx, pm, &log);
-        assert_eq!(changed, Some(pools[0].metadata().id), "V4 swap must report the pool's id");
+        let changed = apply_log_to_pools(&mut pools, &idx, &v4_idx, pm, &log, true)
+            .expect("V4 swap must produce an invalidation");
+        // The invalidation must name the PoolManager singleton + both token
+        // accounts — NOT the synthesized pool id (not an account; evicting it
+        // was the old bug that left PM slots stale).
+        assert!(changed.v4_pool_managers.contains(&pm));
+        assert!(changed.v4_pools.contains(&pool_id));
+        assert!(changed.accounts.contains(&Address::repeat_byte(1)));
+        assert!(changed.accounts.contains(&Address::repeat_byte(2)));
+        assert!(!changed.accounts.contains(&pools[0].metadata().id));
         if let AnyPool::UniswapV4(v4) = &pools[0] {
             assert_eq!(v4.liquidity, 999_000_000_000u128);
             assert_eq!(v4.tick, 42);
@@ -2475,12 +2560,41 @@ mod tests {
             block_hash: None, block_number: Some(100), block_timestamp: None,
             transaction_hash: None, transaction_index: None, log_index: None, removed: false,
         };
-        assert_eq!(apply_log_to_pools(&mut pools2, &idx, &v4_idx, pm, &log_wrong_addr), None);
+        assert!(apply_log_to_pools(&mut pools2, &idx, &v4_idx, pm, &log_wrong_addr, true).is_none());
 
         // Unknown PoolId must not match any pool.
         let mut v4_idx_other: HashMap<B256, usize> = HashMap::new();
         v4_idx_other.insert(B256::repeat_byte(0xCD), 0);
         let mut pools3 = vec![v4_with_id(pool_id, 1)];
-        assert_eq!(apply_log_to_pools(&mut pools3, &idx, &v4_idx_other, pm, &log), None);
+        assert!(apply_log_to_pools(&mut pools3, &idx, &v4_idx_other, pm, &log, true).is_none());
+    }
+    /// A `removed` (reorg) V4 log must NOT mutate the topology, but must
+    /// still invalidate the warm cache for the touched accounts.
+    #[test]
+    fn test_removed_v4_log_invalidates_without_applying() {
+        use alloy::primitives::aliases::{I24, U24, U160};
+        use alloy::sol_types::SolEvent;
+        let pool_id = B256::repeat_byte(0xAB);
+        let pm = Address::repeat_byte(0x44);
+        let mut pools = vec![v4_with_id(pool_id, 777)];
+        let idx: HashMap<Address, usize> = HashMap::new();
+        let mut v4_idx: HashMap<B256, usize> = HashMap::new();
+        v4_idx.insert(pool_id, 0);
+        let ev = v4_events::Swap {
+            id: pool_id, sender: Address::ZERO, amount0: -5i128, amount1: 7i128,
+            sqrtPriceX96: U160::from(999u64), liquidity: 1u128,
+            tick: I24::try_from(42i32).unwrap(), fee: U24::from(3000u32),
+        };
+        let log = alloy::rpc::types::Log {
+            inner: alloy::primitives::Log { address: pm, data: ev.encode_log_data() },
+            block_hash: None, block_number: Some(100), block_timestamp: None,
+            transaction_hash: None, transaction_index: None, log_index: None, removed: true,
+        };
+        let inv = apply_log_to_pools(&mut pools, &idx, &v4_idx, pm, &log, false)
+            .expect("removed log still invalidates");
+        assert!(inv.v4_pool_managers.contains(&pm));
+        if let AnyPool::UniswapV4(v4) = &pools[0] {
+            assert_eq!(v4.liquidity, 777, "orphaned payload must not be applied");
+        } else { panic!("expected V4"); }
     }
 }
