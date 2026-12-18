@@ -100,10 +100,13 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
                         // Greppable resident-watch alert. This is a validated
                         // net>0 candidate, NOT yet a hand-verified opportunity:
                         // fossil/transfer-tax cycles must be excluded by hand.
+                        // est_net_profit sums independently validated cycles that
+                        // can share pools (not simultaneously realizable); report
+                        // on best_net, the single-cycle upper bound.
                         println!(
-                            "ALERT net_candidate chain={:?} profit_token={:?} cycles={} est_net_profit={} tick={}",
+                            "ALERT net_candidate chain={:?} profit_token={:?} cycles={} est_net_profit={} best_net={} tick={}",
                             chain, profit_token, report.instructions.len(),
-                            report.estimated_net_profit, i
+                            report.estimated_net_profit, report.best_net_profit, i
                         );
                         for (ci, cycle) in report.instructions.iter().enumerate() {
                             let legs: Vec<String> = cycle.iter()
@@ -147,9 +150,9 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
                             );
                             if !r.estimated_net_profit.is_zero() {
                                 println!(
-                                    "ALERT net_candidate chain={:?} profit_token={:?} cycles={} est_net_profit={} tick={} via=confirm",
+                                    "ALERT net_candidate chain={:?} profit_token={:?} cycles={} est_net_profit={} best_net={} tick={} via=confirm",
                                     chain, profit_token, r.instructions.len(),
-                                    r.estimated_net_profit, i
+                                    r.estimated_net_profit, r.best_net_profit, i
                                 );
                             }
                         }
@@ -236,9 +239,9 @@ pub(crate) async fn run_background_mode<P: Provider + Clone + Send + core::marke
                 {
                     last_alerted_generation = snap.generation;
                     println!(
-                        "ALERT net_candidate chain={:?} profit_token={:?} cycles={} est_net_profit={} generation={} via=bg_route_loop",
+                        "ALERT net_candidate chain={:?} profit_token={:?} cycles={} est_net_profit={} best_net={} generation={} via=bg_route_loop",
                         chain, profit_token, snap.report.instructions.len(),
-                        snap.report.estimated_net_profit, snap.generation
+                        snap.report.estimated_net_profit, snap.report.best_net_profit, snap.generation
                     );
                 }
             }
