@@ -50,6 +50,24 @@ pub fn analytic_optimal_input(
     cycle: &[TradeInstruction],
     pools: &[AnyPool],
 ) -> Option<(U256, f64)> {
+    analytic_optimal_input_with(cycle, &|id| pools.iter().find(|p| p.metadata().id == id))
+}
+
+/// [`analytic_optimal_input`] with a pre-built pool-id index, for scoring
+/// many cycles against the same pool set (candidate ranking): the slice
+/// form rescans `pools` per leg, which is O(candidates × legs × pools).
+/// First pool wins on duplicate ids, matching the slice form's `find`.
+pub fn analytic_optimal_input_indexed(
+    cycle: &[TradeInstruction],
+    pools_by_id: &HashMap<Address, &AnyPool>,
+) -> Option<(U256, f64)> {
+    analytic_optimal_input_with(cycle, &|id| pools_by_id.get(&id).copied())
+}
+
+fn analytic_optimal_input_with<'a>(
+    cycle: &[TradeInstruction],
+    pool_of: &dyn Fn(Address) -> Option<&'a AnyPool>,
+) -> Option<(U256, f64)> {
     // Composite Möbius coefficients for out(x) = A·x / (B·x + C); identity start.
     let (mut a, mut b, mut c) = (1.0f64, 0.0f64, 1.0f64);
     // Cap-boundary candidates: for each capped linear leg, the cycle input x
@@ -65,7 +83,7 @@ pub fn analytic_optimal_input(
     // non-arb cycles and (b) seed the numeric search.
     let mut needs_numeric = false;
     for leg in cycle.iter() {
-        let pool = pools.iter().find(|p| p.metadata().id == leg.pool_id)?;
+        let pool = pool_of(leg.pool_id)?;
         // Capped linear leg (mint/redeem, PSM, aToken, liquidation, identity):
         // `out = rate·x` (no slippage) up to its input cap. Möbius
         // (p,q,r)=(rate,0,1) ⇒ A'=rate·A, B'=B, C'=C. The cap kink is
@@ -384,7 +402,7 @@ pub fn analytic_optimal_input(
     // boundary and the saturated output at/above it.
     let (x_star, _) = candidates
         .iter()
-        .map(|&x| (x, cycle_out_exact(cycle, pools, x) - x))
+        .map(|&x| (x, cycle_out_exact_with(cycle, pool_of, x) - x))
         .filter(|(_, p)| p.is_finite())
         .max_by(|u, v| u.1.partial_cmp(&v.1).unwrap_or(std::cmp::Ordering::Equal))?;
     if !(x_star.is_finite() && x_star > 0.0) || x_star >= 1.79e308 {
@@ -403,7 +421,7 @@ pub fn analytic_optimal_input(
     // on the upper edge, expand the window outward and re-sweep until the peak is
     // interior (or the cap / a finite-arithmetic guard stops us).
     if needs_numeric {
-        let profit_at = |x: f64| -> f64 { cycle_out_exact(cycle, pools, x) - x };
+        let profit_at = |x: f64| -> f64 { cycle_out_exact_with(cycle, pool_of, x) - x };
         let cap_upper = first_boundary.filter(|cap| *cap > 0.0);
         let lower = (x_star / 64.0).max(1.0);
         // Coarse geometric sweep to bracket the argmax; widen the upper bound and
@@ -479,7 +497,7 @@ pub fn analytic_optimal_input(
         let x_wei = U256::from(x_opt.max(1.0) as u128);
         return Some((x_wei, p_opt));
     }
-    let profit = cycle_out_exact(cycle, pools, x_star) - x_star;
+    let profit = cycle_out_exact_with(cycle, pool_of, x_star) - x_star;
     if !(profit.is_finite() && profit > 0.0) {
         return None;
     }
@@ -493,12 +511,20 @@ pub fn analytic_optimal_input(
 /// Möbius local model, which is what the analytic seed already uses. Used by the
 /// general-weight GAMM numeric fallback in [`analytic_optimal_input`].
 fn cycle_out_exact(cycle: &[TradeInstruction], pools: &[AnyPool], x: f64) -> f64 {
+    cycle_out_exact_with(cycle, &|id| pools.iter().find(|p| p.metadata().id == id), x)
+}
+
+fn cycle_out_exact_with<'a>(
+    cycle: &[TradeInstruction],
+    pool_of: &dyn Fn(Address) -> Option<&'a AnyPool>,
+    x: f64,
+) -> f64 {
     let mut amt = x;
     if !(amt.is_finite() && amt >= 0.0) {
         return 0.0;
     }
     for leg in cycle {
-        let Some(pool) = pools.iter().find(|p| p.metadata().id == leg.pool_id) else {
+        let Some(pool) = pool_of(leg.pool_id) else {
             return 0.0;
         };
         match pool {
