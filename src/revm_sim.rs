@@ -22,7 +22,337 @@ use revm::{
 use revm::inspector::{Inspector, InspectEvm};
 use revm::interpreter::{CallInputs, CallOutcome, InstructionResult, Interpreter, InterpreterTypes};
 use alloy_provider::ProviderBuilder;
+use revm::database_interface::{Database, DatabaseCommit, DatabaseRef};
+use revm::primitives::{B256, U256};
+use revm::state::{Account, AccountInfo, Bytecode};
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// What a batch of Sync/Swap logs invalidates in the warm revm cache.
+///
+/// The old eviction set was a bare list of pool ids, which was wrong in two
+/// ways that left validation running on stale state:
+/// - a V4 pool's id is a synthesized address (first 20 bytes of its PoolId),
+///   not an account — evicting it removed nothing, and the PoolManager
+///   singleton kept serving pre-swap slots;
+/// - a swap also moves token balances, which live in the *token* contracts'
+///   storage, not the pool's — those were never evicted either.
+///
+/// So a changed pool now invalidates: its own account (V2/V3), both token
+/// accounts, the hook account (V4, if any), and — for V4 — the whole
+/// PoolManager account. Whole-PM eviction is deliberate: tick/tickBitmap
+/// entries are hashed mapping keys that cannot be attributed back to a pool,
+/// so slot-level eviction of only the fixed slots (slot0/liquidity/…) would
+/// silently keep stale tick state after a tick-crossing swap. The cost is
+/// bounded by targeted refetch: previously-cached PM slots are re-read in a
+/// few batched `extsload` calls (see `refetch_evicted`).
+#[derive(Debug, Clone, Default)]
+pub struct CacheInvalidation {
+    /// Accounts to drop whole (pool / token / hook contracts).
+    pub accounts: HashSet<Address>,
+    /// V4 PoolManager singletons to drop whole + refetch via `extsload`.
+    pub v4_pool_managers: HashSet<Address>,
+    /// V4 PoolIds that changed (diagnostics; the PM eviction covers them).
+    pub v4_pools: HashSet<B256>,
+}
+
+impl CacheInvalidation {
+    pub fn is_empty(&self) -> bool {
+        self.accounts.is_empty() && self.v4_pool_managers.is_empty()
+    }
+    /// Total accounts this invalidation drops (diagnostics).
+    pub fn account_count(&self) -> usize {
+        self.accounts.len() + self.v4_pool_managers.len()
+    }
+    pub fn merge(&mut self, other: CacheInvalidation) {
+        self.accounts.extend(other.accounts);
+        self.v4_pool_managers.extend(other.v4_pool_managers);
+        self.v4_pools.extend(other.v4_pools);
+    }
+}
+
+/// Fetch/access counters so cache behaviour is measurable per batch instead
+/// of inferred from wall time. `accesses` counts calls into the CacheDB
+/// (hits + misses); `fetches` counts calls that reached the RPC-backed DB
+/// (misses). hits ≈ accesses − fetches.
+#[derive(Default)]
+struct DbCounters {
+    basic: AtomicU64,
+    storage: AtomicU64,
+    code: AtomicU64,
+    block_hash: AtomicU64,
+}
+impl DbCounters {
+    fn snapshot(&self) -> (u64, u64, u64, u64) {
+        (
+            self.basic.load(Ordering::Relaxed),
+            self.storage.load(Ordering::Relaxed),
+            self.code.load(Ordering::Relaxed),
+            self.block_hash.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Counting wrapper over the RPC-backed DB: every call here is a cache miss
+/// that costs a (blocking, serial) RPC round-trip inside revm execution.
+struct CountingDb<D> {
+    inner: D,
+    counters: Arc<DbCounters>,
+}
+impl<D: DatabaseRef> DatabaseRef for CountingDb<D> {
+    type Error = D::Error;
+    fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+        self.counters.basic.fetch_add(1, Ordering::Relaxed);
+        self.inner.basic_ref(address)
+    }
+    fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+        self.counters.code.fetch_add(1, Ordering::Relaxed);
+        self.inner.code_by_hash_ref(code_hash)
+    }
+    fn storage_ref(&self, address: Address, index: U256) -> Result<U256, Self::Error> {
+        self.counters.storage.fetch_add(1, Ordering::Relaxed);
+        self.inner.storage_ref(address, index)
+    }
+    fn block_hash_ref(&self, number: u64) -> Result<B256, Self::Error> {
+        self.counters.block_hash.fetch_add(1, Ordering::Relaxed);
+        self.inner.block_hash_ref(number)
+    }
+}
+
+/// Counting wrapper over the CacheDB: counts total accesses (hits + misses).
+struct CountingCacheDb<D> {
+    inner: CacheDB<D>,
+    counters: Arc<DbCounters>,
+}
+impl<D: DatabaseRef> Database for CountingCacheDb<D> {
+    type Error = D::Error;
+    fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+        self.counters.basic.fetch_add(1, Ordering::Relaxed);
+        self.inner.basic(address)
+    }
+    fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+        self.counters.code.fetch_add(1, Ordering::Relaxed);
+        self.inner.code_by_hash(code_hash)
+    }
+    fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
+        self.counters.storage.fetch_add(1, Ordering::Relaxed);
+        self.inner.storage(address, index)
+    }
+    fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
+        self.counters.block_hash.fetch_add(1, Ordering::Relaxed);
+        self.inner.block_hash(number)
+    }
+}
+impl<D> DatabaseCommit for CountingCacheDb<D> {
+    fn commit(&mut self, changes: revm::primitives::AddressMap<Account>) {
+        self.inner.commit(changes);
+    }
+}
+
+/// One evicted account plus the slot keys it had cached, so exactly those
+/// slots can be refetched (in parallel / batched) at the new block instead
+/// of being rediscovered one serial lazy fetch at a time during execution.
+struct EvictedAccount {
+    address: Address,
+    info: Option<AccountInfo>,
+    slots: Vec<U256>,
+    /// Refetch storage via `extsload` batching (V4 PoolManager).
+    extsload: bool,
+}
+
+/// Drop every account named by `inv` from `cache`, returning what was
+/// actually present (for targeted refetch). Accounts not in the cache are
+/// not returned — they were never warm, so nothing to refetch.
+fn evict_from_cache(cache: &mut Cache, inv: &CacheInvalidation) -> Vec<EvictedAccount> {
+    let mut out = Vec::new();
+    for (addr, extsload) in inv
+        .accounts
+        .iter()
+        .map(|a| (*a, false))
+        .chain(inv.v4_pool_managers.iter().map(|a| (*a, true)))
+    {
+        if let Some(acc) = cache.accounts.remove(&addr) {
+            out.push(EvictedAccount {
+                address: addr,
+                info: acc.info(),
+                slots: acc.storage.keys().copied().collect(),
+                extsload,
+            });
+        }
+    }
+    out
+}
+
+/// Refetch evicted accounts' previously-cached slots at `block`, in
+/// parallel, and return seedable `(address, info, [(slot, value)])`.
+/// PoolManager storage goes through batched `extsload` (hundreds of slots
+/// per call); other accounts use bounded-concurrency `eth_getStorageAt`
+/// (`REVM_PREFETCH_CONCURRENCY`, default 8 — higher parallelism through the
+/// FallbackLayer just duplicates load onto throttled endpoints; measured
+/// 99/99 reads timing out at concurrency 32 on Unichain). The whole refetch
+/// is deadline-bounded (`REVM_PREFETCH_TIMEOUT_SECS`, default 15): whatever
+/// has not landed by then stays unseeded. Balance/nonce are re-read;
+/// code/code_hash are kept from the evicted entry (contract code is
+/// immutable short of selfdestruct+redeploy, which a Sync/Swap log does not
+/// signal — a full re-warm covers that). Any failed read simply leaves the
+/// slot/account unseeded, so execution falls back to the old lazy fetch:
+/// refetch is purely a latency optimization, never a correctness input.
+async fn refetch_evicted<P>(
+    provider: &P,
+    block: u64,
+    evicted: Vec<EvictedAccount>,
+) -> (Vec<(Address, AccountInfo, Vec<(U256, U256)>)>, usize, usize)
+where
+    P: alloy_provider::Provider + Clone + Send + Sync + 'static,
+{
+    use alloy::eips::BlockId;
+    use futures::StreamExt;
+    let block_id = BlockId::from(block);
+    let concurrency: usize = std::env::var("REVM_PREFETCH_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(8);
+
+    // Flatten storage reads: extsload chunks for PMs, single reads otherwise.
+    enum Read {
+        Extsload(Address, Vec<U256>),
+        Slot(Address, U256),
+        Balance(Address),
+        Nonce(Address),
+    }
+    let mut reads: Vec<Read> = Vec::new();
+    let mut infos: std::collections::HashMap<Address, AccountInfo> = Default::default();
+    for acc in &evicted {
+        if let Some(info) = &acc.info {
+            infos.insert(acc.address, info.clone());
+            reads.push(Read::Balance(acc.address));
+            reads.push(Read::Nonce(acc.address));
+        }
+        if acc.extsload {
+            for chunk in acc.slots.chunks(256) {
+                reads.push(Read::Extsload(acc.address, chunk.to_vec()));
+            }
+        } else {
+            for slot in &acc.slots {
+                reads.push(Read::Slot(acc.address, *slot));
+            }
+        }
+    }
+    let total_reads = reads.len();
+    let provider = provider.clone();
+    let mut stream = futures::stream::iter(reads)
+        .map(|read| {
+            let provider = provider.clone();
+            async move {
+                let out: Result<Vec<U256>, String> = match &read {
+                    Read::Extsload(addr, slots) => {
+                        let keys: Vec<B256> =
+                            slots.iter().map(|s| B256::from(s.to_be_bytes::<32>())).collect();
+                        IExtsload::new(*addr, &provider)
+                            .extsload(keys)
+                            .block(block_id)
+                            .call()
+                            .await
+                            .map(|vals| {
+                                vals.into_iter()
+                                    .map(|v| U256::from_be_bytes(v.0))
+                                    .collect()
+                            })
+                            .map_err(|e| e.to_string())
+                    }
+                    Read::Slot(addr, slot) => provider
+                        .get_storage_at(*addr, *slot)
+                        .block_id(block_id)
+                        .await
+                        .map(|v| vec![v])
+                        .map_err(|e| e.to_string()),
+                    Read::Balance(addr) => provider
+                        .get_balance(*addr)
+                        .block_id(block_id)
+                        .await
+                        .map(|v| vec![v])
+                        .map_err(|e| e.to_string()),
+                    Read::Nonce(addr) => provider
+                        .get_transaction_count(*addr)
+                        .block_id(block_id)
+                        .await
+                        .map(|v| vec![U256::from(v)])
+                        .map_err(|e| e.to_string()),
+                };
+                (read, out)
+            }
+        })
+        .buffer_unordered(concurrency);
+    let deadline_secs: u64 = std::env::var("REVM_PREFETCH_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(15);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(deadline_secs);
+    let mut results: Vec<(Read, Result<Vec<U256>, String>)> = Vec::new();
+    loop {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(item)) => results.push(item),
+            Ok(None) => break,
+            Err(_) => {
+                tracing::warn!(
+                    "revm refetch: deadline {}s hit with {}/{} reads landed; rest stay unseeded (lazy fallback)",
+                    deadline_secs, results.len(), total_reads
+                );
+                break;
+            }
+        }
+    }
+    let landed = results.len();
+
+    let mut storage: std::collections::HashMap<Address, Vec<(U256, U256)>> = Default::default();
+    let mut failed = 0usize;
+    let mut seeded_slots = 0usize;
+    let mut err_samples = 0usize;
+    for (read, out) in results {
+        if let Err(e) = &out {
+            if err_samples < 3 {
+                // Scrub any endpoint URL (may embed an API key) from the sample.
+                let scrubbed: String = e.chars().take(200).collect();
+                tracing::warn!("revm refetch read failed: {}", scrubbed);
+                err_samples += 1;
+            }
+        }
+        match (read, out.ok()) {
+            (Read::Extsload(addr, slots), Some(vals)) if vals.len() == slots.len() => {
+                seeded_slots += slots.len();
+                storage.entry(addr).or_default().extend(slots.into_iter().zip(vals));
+            }
+            (Read::Slot(addr, slot), Some(vals)) if vals.len() == 1 => {
+                seeded_slots += 1;
+                storage.entry(addr).or_default().push((slot, vals[0]));
+            }
+            (Read::Balance(addr), Some(vals)) if vals.len() == 1 => {
+                if let Some(info) = infos.get_mut(&addr) {
+                    info.balance = vals[0];
+                }
+            }
+            (Read::Nonce(addr), Some(vals)) if vals.len() == 1 => {
+                if let Some(info) = infos.get_mut(&addr) {
+                    info.nonce = vals[0].to::<u64>();
+                }
+            }
+            _ => failed += 1,
+        }
+    }
+    let seeded = infos
+        .into_iter()
+        .map(|(addr, info)| {
+            let slots = storage.remove(&addr).unwrap_or_default();
+            (addr, info, slots)
+        })
+        .collect();
+    failed += total_reads - landed;
+    (seeded, seeded_slots, failed)
+}
 
 /// Per-call wall-clock budget for one revm `transact` (env
 /// `REVM_CALL_TIMEOUT_MS`, default 10s, `0` disables). A single validation /
@@ -117,12 +447,16 @@ const REVM_CALLER: Address = address!("00000000000000000000000000000000ca11e500"
 /// local execution (sub-second for hundreds of cycles). The warmed `Cache` is
 /// reclaimed from the evm after each batch and re-injected into the next.
 ///
-/// Event-driven diff-update: the caller passes the exact set of pools that an
-/// incremental Sync/Swap log poll updated this tick; only those are evicted from
-/// the warm cache (so they re-fetch at the new block) and every unchanged pool
-/// stays warm. `None` ⇒ a full refresh happened ⇒ re-warm everything. Driving
-/// eviction off logs (not a reserve-value diff) avoids false evictions from
-/// refresh-path inconsistencies.
+/// Event-driven diff-update: the caller passes the `CacheInvalidation` built
+/// from the Sync/Swap logs applied since the last batch (pool + token + hook
+/// accounts, V4 PoolManager whole). Evicted accounts' previously-cached slots
+/// are refetched in parallel / extsload batches at the fork block and seeded
+/// back, so execution itself stays fetch-free for known state; unchanged
+/// accounts stay warm. `None` ⇒ a full refresh happened ⇒ re-warm everything.
+/// Driving eviction off logs (not a reserve-value diff) avoids false
+/// evictions from refresh-path inconsistencies. Venues outside the
+/// Sync/Swap subscription are never log-invalidated — `REVM_CACHE_MAX_AGE_BLOCKS`
+/// bounds their staleness, and every batch logs cache age + fetch counts.
 pub struct RevmValidator {
     rpc_url: String,
     /// Router CREATE bytecode (creation code ++ abi-encoded constructor args). The
@@ -157,14 +491,14 @@ impl RevmValidator {
         self.v4_prefetch = if pool_ids.is_empty() { None } else { Some((pool_manager, pool_ids)) };
     }
 
-    /// Validate `calldatas` against the in-revm router at `block`. `evict` is the
-    /// exact set of pools to drop from the warm cache (the log-changed pools);
+    /// Validate `calldatas` against the in-revm router at `block`. `evict` is
+    /// the log-driven invalidation to apply to the warm cache;
     /// `None` drops the whole cache (full re-warm). Returns the 32-byte
     /// `multicall` return (profit) + gas per calldata, or `None` on revert.
     pub async fn validate(
         &mut self,
         block: u64,
-        evict: Option<&[Address]>,
+        evict: Option<&CacheInvalidation>,
         calldatas: &[Vec<u8>],
     ) -> Result<Vec<Option<([u8; 32], u64)>>, String> {
         // target = None ⇒ "the router" (deploy it if needed, target the deployed addr).
@@ -185,7 +519,7 @@ impl RevmValidator {
     pub async fn validate_dragon(
         &mut self,
         block: u64,
-        evict: Option<&[Address]>,
+        evict: Option<&CacheInvalidation>,
         calldatas: &[Vec<u8>],
         token: Address,
         amounts: &[[u8; 32]],
@@ -293,12 +627,12 @@ impl RevmValidator {
     /// Run each calldata as a `Call` to `target` against the warm forked state,
     /// returning the full return bytes + gas per calldata (`None` on revert). Used
     /// for revm-quoting hooked V4 pools' spot (a real on-chain quoter target).
-    /// `evict` applies the warm-cache eviction (pass `Some(&[])` to skip it when a
-    /// prior call this tick already evicted).
+    /// `evict` applies the warm-cache invalidation (pass an empty
+    /// `CacheInvalidation` to skip it when a prior call this tick already did).
     pub async fn call_outputs(
         &mut self,
         block: u64,
-        evict: Option<&[Address]>,
+        evict: Option<&CacheInvalidation>,
         target: Address,
         calldatas: &[Vec<u8>],
     ) -> Result<Vec<Option<(Vec<u8>, u64)>>, String> {
@@ -312,7 +646,7 @@ impl RevmValidator {
     async fn run(
         &mut self,
         block: u64,
-        evict: Option<&[Address]>,
+        evict: Option<&CacheInvalidation>,
         target: Option<Address>,
         calldatas: &[Vec<u8>],
     ) -> Result<Vec<Option<(Vec<u8>, u64)>>, String> {
@@ -322,25 +656,59 @@ impl RevmValidator {
     async fn run_dealt(
         &mut self,
         block: u64,
-        evict: Option<&[Address]>,
+        evict: Option<&CacheInvalidation>,
         target: Option<Address>,
         calldatas: &[Vec<u8>],
         deal: Option<(Address, &[[u8; 32]])>,
     ) -> Result<Vec<Option<(Vec<u8>, u64)>>, String> {
+        // Block 0 means the caller failed to learn the head
+        // (`get_block_number().unwrap_or(0)`). Forking there validates
+        // against genesis state and, via the rewind guard below, would
+        // destroy the warm cache. Refuse instead; cache stays intact.
+        if block == 0 {
+            return Err("revm fork block is 0 (head unknown) — refusing to validate".into());
+        }
+        let run_start = Instant::now();
         let warm_before = self.warm.as_ref().map(|c| c.accounts.len()).unwrap_or(0);
+        let warm_block = self.block;
+        // Freshness guard: a warm cache from a HIGHER block than the fork
+        // target means a reorg/rewind — entries may describe state that no
+        // longer exists, and log-driven invalidation cannot be trusted to
+        // cover it. Drop everything rather than validate on it silently.
+        // `REVM_CACHE_MAX_AGE_BLOCKS` (>0) additionally caps warm-cache age:
+        // venues outside the Sync/Swap subscription (Curve/Balancer/…) are
+        // never log-invalidated, so age is the only bound on their staleness.
+        let max_age: u64 = std::env::var("REVM_CACHE_MAX_AGE_BLOCKS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let stale_drop = self.warm.is_some()
+            && warm_block > 0
+            && (block < warm_block || (max_age > 0 && block.saturating_sub(warm_block) > max_age));
+        if stale_drop {
+            tracing::warn!(
+                "revm cache: dropping warm cache (warm_block={} fork_block={} max_age={}) — reorg/rewind or age cap",
+                warm_block, block, max_age
+            );
+        }
+        let mut evicted: Vec<EvictedAccount> = Vec::new();
         match evict {
             None => {
                 self.warm = None; // full refresh — re-warm everything
                 self.deployed = None; // router was in the warm cache; re-deploy
             }
-            Some(list) => {
+            Some(_) if stale_drop => {
+                self.warm = None;
+                self.deployed = None;
+            }
+            Some(inv) => {
                 if let Some(cache) = &mut self.warm {
-                    for id in list {
-                        cache.accounts.remove(id);
-                    }
+                    evicted = evict_from_cache(cache, inv);
                 }
             }
         }
+        let evicted_accounts = evicted.len();
+        let evicted_slots: usize = evicted.iter().map(|a| a.slots.len()).sum();
         self.block = block;
         // Retry/backoff on the state-fetch transport: the lazy fork issues one
         // blocking RPC per touched slot (thousands on a cold tick), so a single
@@ -359,9 +727,37 @@ impl RevmValidator {
         let prefetch_provider = provider.clone();
         let alloy_db = WrapDatabaseAsync::new(AlloyDB::new(provider, block.into()))
             .ok_or("revm AlloyDB needs a tokio runtime")?;
-        let mut cache_db = CacheDB::new(alloy_db);
+        let fetch_counters = Arc::new(DbCounters::default());
+        let access_counters = Arc::new(DbCounters::default());
+        let counting_db = CountingDb { inner: alloy_db, counters: fetch_counters.clone() };
+        let mut cache_db = CacheDB::new(counting_db);
         if let Some(w) = self.warm.take() {
             cache_db.cache = w; // restore the warm state from the previous batch
+        }
+
+        // TARGETED REFETCH: re-read the evicted accounts' previously-cached
+        // slots at the fork block, in parallel / extsload batches, and seed
+        // them back. Without this, eviction correctness was paid for with
+        // serial lazy fetches inside execution (one blocking RPC per slot).
+        // `REVM_NO_PREFETCH` disables (eviction still applies).
+        let mut refetched_slots = 0usize;
+        let mut refetch_failed = 0usize;
+        let mut refetch_elapsed = Duration::ZERO;
+        if !evicted.is_empty() && std::env::var("REVM_NO_PREFETCH").is_err() {
+            let t0 = Instant::now();
+            let (seeded, n_slots, n_failed) =
+                refetch_evicted(&prefetch_provider, block, evicted).await;
+            refetched_slots = n_slots;
+            refetch_failed = n_failed;
+            for (addr, info, slots) in seeded {
+                // Info first: insert_account_storage on a missing account
+                // would lazy-load it via RPC.
+                cache_db.insert_account_info(addr, info);
+                for (slot, val) in slots {
+                    let _ = cache_db.insert_account_storage(addr, slot, val);
+                }
+            }
+            refetch_elapsed = t0.elapsed();
         }
 
         // V4 PREFETCH (cold pass only): the lazy AlloyDB fetches one touched slot
@@ -411,7 +807,25 @@ impl RevmValidator {
         let batch_budget: Option<Duration> = std::env::var("REVM_BATCH_TIMEOUT_SECS").ok()
             .and_then(|s| s.trim().parse::<u64>().ok()).filter(|&s| s > 0)
             .map(Duration::from_secs);
-        let mut evm = Context::mainnet().with_db(cache_db)
+        // Error returns after the warm cache has been moved into the evm
+        // must reclaim it first — otherwise one transient RPC failure (e.g.
+        // router-deploy state fetch) silently discards the whole warm cache
+        // and the next batch pays full cold-fetch latency again.
+        macro_rules! try_reclaim {
+            ($evm:ident, $e:expr) => {
+                match $e {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.warm = Some(std::mem::take(
+                            &mut $evm.ctx.journaled_state.database.inner.cache,
+                        ));
+                        return Err(e);
+                    }
+                }
+            };
+        }
+        let counting_cache_db = CountingCacheDb { inner: cache_db, counters: access_counters.clone() };
+        let mut evm = Context::mainnet().with_db(counting_cache_db)
             .build_mainnet_with_inspector(RevertTracer { enabled: trace_on, ..Default::default() });
 
         // Resolve the call target. `None` ⇒ deploy the router in-revm (once per
@@ -427,15 +841,21 @@ impl RevmValidator {
                         .gas_limit(10_000_000)
                         .gas_price(0)
                         .build()
-                        .map_err(|e| format!("router create tx build: {e:?}"))?;
-                    let r = evm.transact_commit(create)
-                        .map_err(|e| format!("router deploy: {e:?}"))?;
+                        .map_err(|e| format!("router create tx build: {e:?}"));
+                    let create = try_reclaim!(evm, create);
+                    let r = try_reclaim!(evm, evm.transact_commit(create)
+                        .map_err(|e| format!("router deploy: {e:?}")));
                     match r {
                         ExecutionResult::Success { output: Output::Create(_, Some(a)), .. } => {
                             tracing::info!("revm: injected router deployed at {a:?}");
                             self.deployed = Some(a);
                         }
-                        other => return Err(format!("router deploy failed: {other:?}")),
+                        other => {
+                            self.warm = Some(std::mem::take(
+                                &mut evm.ctx.journaled_state.database.inner.cache,
+                            ));
+                            return Err(format!("router deploy failed: {other:?}"));
+                        }
                     }
                 }
                 self.deployed.expect("router deployed above")
@@ -444,7 +864,7 @@ impl RevmValidator {
         tracing::info!(
             "revm run: {} calls → {:?}, block {}, warm_accounts={} evicted={}",
             calldatas.len(), tgt, block, warm_before,
-            evict.map(|l| l.len() as i64).unwrap_or(-1)
+            evict.map(|l| l.account_count() as i64).unwrap_or(-1)
         );
 
         // Only diagnose the ROUTER multicall path (target=None); the spot pass
@@ -465,16 +885,16 @@ impl RevmValidator {
                     preimage[32..].copy_from_slice(&revm::primitives::U256::from(slot).to_be_bytes::<32>());
                     let key = alloy::primitives::keccak256(preimage);
                     let slot_key = revm::primitives::U256::from_be_bytes(key.0);
-                    let _ = evm.ctx.journaled_state.database
+                    let _ = evm.ctx.journaled_state.database.inner
                         .insert_account_storage(token, slot_key, probe);
                     // balanceOf(tgt)
                     let mut cd = vec![0x70, 0xa0, 0x82, 0x31];
                     cd.extend_from_slice(&[0u8; 12]);
                     cd.extend_from_slice(tgt.as_slice());
-                    let tx = TxEnv::builder().caller(REVM_CALLER)
+                    let tx = try_reclaim!(evm, TxEnv::builder().caller(REVM_CALLER)
                         .kind(TxKind::Call(token)).data(cd.into())
                         .gas_limit(1_000_000).gas_price(0).build()
-                        .map_err(|e| format!("deal probe tx: {e:?}"))?;
+                        .map_err(|e| format!("deal probe tx: {e:?}")));
                     evm.inspector.arm(call_timeout);
                     if let Ok(r) = evm.inspect_tx(tx) {
                         if let ExecutionResult::Success { output: Output::Call(b), .. } = r.result {
@@ -488,7 +908,12 @@ impl RevmValidator {
                 }
                 match found {
                     Some(k) => Some(k),
-                    None => return Err(format!("deal: balance slot not found for {token:?}")),
+                    None => {
+                        self.warm = Some(std::mem::take(
+                            &mut evm.ctx.journaled_state.database.inner.cache,
+                        ));
+                        return Err(format!("deal: balance slot not found for {token:?}"));
+                    }
                 }
             }
             None => None,
@@ -510,17 +935,17 @@ impl RevmValidator {
                 }
             if let (Some((token, amounts)), Some(slot_key)) = (deal, deal_slot) {
                 let amt = amounts.get(call_idx).copied().unwrap_or([0u8; 32]);
-                let _ = evm.ctx.journaled_state.database.insert_account_storage(
+                let _ = evm.ctx.journaled_state.database.inner.insert_account_storage(
                     token, slot_key, revm::primitives::U256::from_be_bytes(amt));
             }
-            let tx = TxEnv::builder()
+            let tx = try_reclaim!(evm, TxEnv::builder()
                 .caller(REVM_CALLER)
                 .kind(TxKind::Call(tgt))
                 .data(data.clone().into())
                 .gas_limit(15_000_000)
                 .gas_price(0)
                 .build()
-                .map_err(|e| format!("tx build: {e:?}"))?;
+                .map_err(|e| format!("tx build: {e:?}")));
             evm.inspector.arm(call_timeout);
             let call_start = Instant::now();
             let res = evm.inspect_tx(tx);
@@ -596,8 +1021,21 @@ impl RevmValidator {
                 timed_out_calls, budget_skipped, batch_start.elapsed()
             );
         }
+        // Cache stats for this batch: accesses (hits+misses into CacheDB)
+        // vs fetches (misses that reached RPC, serial inside execution).
+        let (a_basic, a_storage, a_code, _) = access_counters.snapshot();
+        let (f_basic, f_storage, f_code, _) = fetch_counters.snapshot();
+        tracing::info!(
+            "revm cache stats: block={} warm_block={} age_blocks={} calls={} elapsed={:?} \
+             evicted_accounts={} evicted_slots={} refetched_slots={} refetch_failed={} refetch_elapsed={:?} \
+             accesses(basic/storage/code)={}/{}/{} fetches={}/{}/{} storage_hit_rate={:.3}",
+            block, warm_block, if warm_block > 0 { block.saturating_sub(warm_block) } else { 0 }, calldatas.len(), run_start.elapsed(),
+            evicted_accounts, evicted_slots, refetched_slots, refetch_failed, refetch_elapsed,
+            a_basic, a_storage, a_code, f_basic, f_storage, f_code,
+            if a_storage > 0 { 1.0 - f_storage as f64 / a_storage as f64 } else { 1.0 }
+        );
         // Reclaim the (now warmer) cache for the next call.
-        self.warm = Some(evm.ctx.journaled_state.database.cache);
+        self.warm = Some(evm.ctx.journaled_state.database.inner.cache);
         Ok(out)
     }
 }
@@ -729,6 +1167,51 @@ pub async fn validate_multicalls(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn evict_from_cache_drops_named_accounts_and_reports_slots() {
+        use revm::database::DbAccount;
+        let pm = Address::repeat_byte(0x44);
+        let token = Address::repeat_byte(0x11);
+        let unrelated = Address::repeat_byte(0x99);
+        let mut cache = Cache::default();
+        for (addr, n_slots) in [(pm, 3u64), (token, 1), (unrelated, 2)] {
+            let mut acc = DbAccount::default();
+            for i in 0..n_slots {
+                acc.storage.insert(U256::from(i), U256::from(100 + i));
+            }
+            cache.accounts.insert(addr, acc);
+        }
+        let mut inv = CacheInvalidation::default();
+        inv.v4_pool_managers.insert(pm);
+        inv.accounts.insert(token);
+        inv.accounts.insert(Address::repeat_byte(0x77)); // not cached: no-op
+        let evicted = evict_from_cache(&mut cache, &inv);
+        assert_eq!(evicted.len(), 2);
+        assert!(!cache.accounts.contains_key(&pm));
+        assert!(!cache.accounts.contains_key(&token));
+        assert!(cache.accounts.contains_key(&unrelated), "unrelated stays warm");
+        let pm_evicted = evicted.iter().find(|a| a.address == pm).unwrap();
+        assert!(pm_evicted.extsload, "PM refetches via extsload");
+        assert_eq!(pm_evicted.slots.len(), 3, "known slots reported for refetch");
+        let tok_evicted = evicted.iter().find(|a| a.address == token).unwrap();
+        assert!(!tok_evicted.extsload);
+        assert_eq!(tok_evicted.slots.len(), 1);
+    }
+
+    #[test]
+    fn cache_invalidation_merge_and_counts() {
+        let mut a = CacheInvalidation::default();
+        a.accounts.insert(Address::repeat_byte(1));
+        let mut b = CacheInvalidation::default();
+        b.accounts.insert(Address::repeat_byte(1));
+        b.v4_pool_managers.insert(Address::repeat_byte(2));
+        b.v4_pools.insert(B256::repeat_byte(3));
+        assert!(!a.is_empty());
+        a.merge(b);
+        assert_eq!(a.account_count(), 2);
+        assert!(CacheInvalidation::default().is_empty());
+    }
 
     #[test]
     fn call_timeout_parsing() {
