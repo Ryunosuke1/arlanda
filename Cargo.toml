@@ -49,3 +49,14 @@ ipopt-sys = { path = "vendor/ipopt-sys" }
 
 
 
+
+# Resident/solver hot path is CPU-bound analytic tick + revm execution.
+# Fat LTO + single codegen unit lets LLVM inline across crate boundaries
+# (revm/alloy). panic stays unwind: revm parallel workers rely on
+# JoinHandle Err to report worker panics instead of aborting the process.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+debug = false
