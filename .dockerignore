@@ -1,0 +1,10 @@
+.git
+/target
+vendor/*/target
+contracts/cache
+contracts/zkout
+contracts/.zktest
+*.log
+test.log
+scratch.rs
+scratch_test.rs
