@@ -544,6 +544,132 @@ pub struct AnalyticTick {
 }
 
 
+/// True when an `eth_getLogs` error is the provider's per-filter
+/// address/topic cap (publicnode: HTTP 403 `-32602` "A maximum of 10
+/// addresses is allowed"; dRPC: `-32602` "exceed max addresses or topics
+/// per search position"). Such errors are recoverable by shrinking the
+/// chunk; anything else is not.
+fn is_get_logs_cap_error(msg: &str) -> bool {
+    let m = msg.to_ascii_lowercase();
+    m.contains("maximum of") && m.contains("address")
+        || m.contains("exceed max addresses")
+        || m.contains("too many addresses")
+        || m.contains("too many topics")
+}
+
+/// Parse the numeric cap out of e.g. "A maximum of 10 addresses is
+/// allowed", so the retry can jump straight to the provider's limit
+/// instead of halving blindly.
+fn parse_get_logs_cap(msg: &str) -> Option<usize> {
+    let m = msg.to_ascii_lowercase();
+    let rest = m.split("maximum of").nth(1)?;
+    rest.split_whitespace().next()?.parse().ok().filter(|&n| n > 0)
+}
+
+/// Fetch `eth_getLogs` for a filter built from slices of `items`,
+/// adapting to the provider's per-filter address/topic cap.
+///
+/// The first chunk is probed sequentially: on a cap error the chunk
+/// shrinks (to the parsed cap when the message carries one, else by
+/// halving) and retries, so a provider capping at 10 addresses
+/// (publicnode free tier) no longer fails the whole refresh just
+/// because the default chunk is 200 — previously every catch-up /
+/// polling refresh on publicnode errored, WS never marked active, and
+/// the analytic topology stayed frozen at its discovery snapshot.
+/// Remaining chunks then fetch in parallel (16 in flight) at the
+/// learned size, each still splitting adaptively on a cap error.
+async fn get_logs_chunked<P, T, F>(
+    provider: &P,
+    items: Vec<T>,
+    chunk: usize,
+    label: &'static str,
+    make_filter: F,
+) -> Result<Vec<alloy::rpc::types::Log>, ArlandaError>
+where
+    P: Provider + Clone + Send + std::marker::Sync + 'static,
+    T: Clone + Send + std::marker::Sync + 'static,
+    F: for<'a> Fn(&'a [T]) -> Filter + Clone + Send + std::marker::Sync + 'static,
+{
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Probe: learn the provider cap from the first chunk.
+    let mut size = chunk.max(1).min(items.len());
+    let mut logs = loop {
+        let filter = make_filter(&items[..size]);
+        match provider.get_logs(&filter).await {
+            Ok(part) => break part,
+            Err(e) => {
+                let msg = e.to_string();
+                if size > 1 && is_get_logs_cap_error(&msg) {
+                    let next = parse_get_logs_cap(&msg)
+                        .map(|cap| cap.min(size - 1))
+                        .unwrap_or(size / 2)
+                        .max(1);
+                    tracing::warn!(
+                        "get_logs({label}): provider cap hit at chunk {size}, retrying at {next}"
+                    );
+                    size = next;
+                    continue;
+                }
+                return Err(ArlandaError::RpcError(format!("get_logs({label}): {msg}")));
+            }
+        }
+    };
+    if size >= items.len() {
+        return Ok(logs);
+    }
+    // Rest in parallel at the learned size; a chunk that still hits a
+    // cap (cap learned from addresses may not match topics) splits.
+    let rest: Vec<T> = items[size..].to_vec();
+    let mut set = tokio::task::JoinSet::new();
+    for batch in rest.chunks(size) {
+        let batch: Vec<T> = batch.to_vec();
+        let provider = provider.clone();
+        let make_filter = make_filter.clone();
+        set.spawn(async move {
+            let mut out = Vec::new();
+            let mut stack: Vec<Vec<T>> = vec![batch];
+            while let Some(slice) = stack.pop() {
+                let filter = make_filter(&slice);
+                match provider.get_logs(&filter).await {
+                    Ok(part) => out.extend(part),
+                    Err(e) => {
+                        let msg = e.to_string();
+                        if slice.len() > 1 && is_get_logs_cap_error(&msg) {
+                            let cap = parse_get_logs_cap(&msg)
+                                .unwrap_or(slice.len() / 2)
+                                .clamp(1, slice.len() - 1);
+                            for sub in slice.chunks(cap) {
+                                stack.push(sub.to_vec());
+                            }
+                            continue;
+                        }
+                        return Err(ArlandaError::RpcError(format!(
+                            "get_logs({label}): {msg}"
+                        )));
+                    }
+                }
+            }
+            Ok(out)
+        });
+        // Bound in-flight requests; drain as they finish.
+        if set.len() >= 16 {
+            if let Some(joined) = set.join_next().await {
+                logs.extend(joined.map_err(|e| {
+                    ArlandaError::RpcError(format!("get_logs({label}) task: {e}"))
+                })??);
+            }
+        }
+    }
+    while let Some(joined) = set.join_next().await {
+        logs.extend(joined.map_err(|e| {
+            ArlandaError::RpcError(format!("get_logs({label}) task: {e}"))
+        })??);
+    }
+    Ok(logs)
+}
+
 /// Pool address → index (V2/V3, routed by emitting address) and V4 PoolId →
 /// index (routed by indexed topic1). Built once per topology; pool order is
 /// stable across refreshes, so callers must not rebuild this per log.
@@ -1422,38 +1548,34 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         // tick. GET_LOGS_ADDR_CHUNK tunes the batch size (default 200).
         let chunk: usize = std::env::var("GET_LOGS_ADDR_CHUNK").ok()
             .and_then(|s| s.parse().ok()).filter(|&n| n > 0).unwrap_or(200);
-        let mut logs = Vec::new();
-        for batch in addrs.chunks(chunk) {
-            let filter = Filter::new()
+        // Adaptive: providers cap addresses/topics per filter well below
+        // the default chunk (publicnode free: 10 addresses). Shrinking on
+        // the cap error keeps catch-up/polling refresh alive there instead
+        // of failing every time and freezing the analytic topology.
+        let mut logs = get_logs_chunked(provider, addrs, chunk, "v2v3", move |batch| {
+            Filter::new()
                 .from_block(from_block + 1)
                 .to_block(latest)
                 .address(batch.to_vec())
-                .event_signature(vec![sync_sig, swap_sig]);
-            let part = provider
-                .get_logs(&filter)
-                .await
-                .map_err(|e| ArlandaError::RpcError(format!("get_logs: {}", e)))?;
-            logs.extend(part);
-        }
+                .event_signature(vec![sync_sig, swap_sig])
+        })
+        .await?;
 
         // V4: one PoolManager-scoped query per PoolId chunk. V4 `Swap` is indexed
         // by PoolId (topic1), so filtering on topic1 keeps it to OUR pools and
         // bounds the result size the same way the V2/V3 address filter does.
         if !v4_idx.is_empty() {
             let pool_ids: Vec<B256> = v4_idx.keys().copied().collect();
-            for batch in pool_ids.chunks(chunk) {
-                let filter = Filter::new()
+            let part = get_logs_chunked(provider, pool_ids, chunk, "v4", move |batch| {
+                Filter::new()
                     .from_block(from_block + 1)
                     .to_block(latest)
                     .address(pool_manager)
                     .event_signature(v4_sigs.clone())
-                    .topic1(batch.to_vec());
-                let part = provider
-                    .get_logs(&filter)
-                    .await
-                    .map_err(|e| ArlandaError::RpcError(format!("get_logs(v4): {}", e)))?;
-                logs.extend(part);
-            }
+                    .topic1(batch.to_vec())
+            })
+            .await?;
+            logs.extend(part);
         }
 
         let mut changed = crate::revm_sim::CacheInvalidation::default();
@@ -2670,5 +2792,23 @@ mod tests {
         if let AnyPool::UniswapV4(v4) = &pools[0] {
             assert_eq!(v4.liquidity, 777, "orphaned payload must not be applied");
         } else { panic!("expected V4"); }
+    }
+
+    #[test]
+    fn test_get_logs_cap_error_detection() {
+        // publicnode free tier (observed live, Unichain 2026-12-19).
+        let publicnode = "get_logs: HTTP error 403 with body: {\"jsonrpc\":\"2.0\",\
+            \"error\":{\"code\":-32602,\"message\":\"A maximum of 10 addresses is \
+            allowed. No limit on a dedicated node\"},\"id\":194}";
+        assert!(is_get_logs_cap_error(publicnode));
+        assert_eq!(parse_get_logs_cap(publicnode), Some(10));
+        // dRPC wording.
+        assert!(is_get_logs_cap_error(
+            "-32602 exceed max addresses or topics per search position"
+        ));
+        assert_eq!(parse_get_logs_cap("exceed max addresses"), None);
+        // Unrelated errors must not trigger chunk shrinking.
+        assert!(!is_get_logs_cap_error("error sending request for url"));
+        assert!(!is_get_logs_cap_error("-32000 execution reverted"));
     }
 }
