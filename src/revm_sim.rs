@@ -497,11 +497,26 @@ where
         }
     }
     let total_reads = reads.len();
+    // Per-read timeout (`REVM_PREFETCH_READ_TIMEOUT_SECS`, default 10,
+    // 0 disables): without it one hung read (transport timeout is 20s,
+    // retry layer can stretch it further) occupies a concurrency slot
+    // for the whole refetch deadline and starves the rest — the failure
+    // mode behind refetch landing 0/N reads on Unichain. A timed-out
+    // read just stays unseeded (lazy fallback), like any failed read.
+    let read_timeout: Option<Duration> = match std::env::var("REVM_PREFETCH_READ_TIMEOUT_SECS") {
+        Ok(s) => match s.trim().parse::<u64>() {
+            Ok(0) => None,
+            Ok(n) => Some(Duration::from_secs(n)),
+            Err(_) => Some(Duration::from_secs(10)),
+        },
+        Err(_) => Some(Duration::from_secs(10)),
+    };
     let provider = provider.clone();
     let mut stream = futures::stream::iter(reads)
         .map(|read| {
             let provider = provider.clone();
             async move {
+                let fut = async {
                 let out: Result<Vec<U256>, String> = match &read {
                     Read::Extsload(addr, slots) => {
                         let keys: Vec<B256> =
@@ -536,6 +551,15 @@ where
                         .await
                         .map(|v| vec![U256::from(v)])
                         .map_err(|e| e.to_string()),
+                };
+                out
+                };
+                let out = match read_timeout {
+                    Some(t) => match tokio::time::timeout(t, fut).await {
+                        Ok(out) => out,
+                        Err(_) => Err(format!("refetch read timeout {:?}", t)),
+                    },
+                    None => fut.await,
                 };
                 (read, out)
             }
@@ -631,6 +655,265 @@ fn parse_call_timeout(raw: Option<&str>) -> Option<Duration> {
             Err(_) => Some(Duration::from_millis(10_000)),
         },
     }
+}
+
+/// Parallel validation workers (env `REVM_PARALLEL_WORKERS`, default 16,
+/// clamped 1..=32; 1 = legacy serial path). Each worker runs its share of
+/// the batch's non-committed calls against its own clone of the seeded
+/// warm cache, so cold state fetches — one blocking RPC per miss inside
+/// execution — proceed concurrently across workers instead of serially.
+/// Correctness: every worker's AlloyDB is pinned to the same fork block,
+/// calls are non-committed (no state carries between calls in the serial
+/// path either, apart from the cache itself), and worker caches are
+/// merged back by union afterwards (same block ⇒ same slot values; the
+/// one synthetic value, the Dragon deal balance slot, is excluded from
+/// the merge). Results are therefore identical to the serial path modulo
+/// per-call timeout / batch-budget cutoffs, which are wall-clock based in
+/// both paths. The cost is duplicated fetches for accounts shared across
+/// workers (e.g. WETH) — bounded by the worker count and visible in the
+/// fetch counters. Concurrency against the RPC endpoint is bounded by
+/// the worker count (one in-flight fetch per worker), which is the
+/// rate-limit knob: raise it only as far as the endpoint tolerates.
+fn parallel_workers() -> usize {
+    parse_parallel_workers(std::env::var("REVM_PARALLEL_WORKERS").ok().as_deref())
+}
+
+fn parse_parallel_workers(raw: Option<&str>) -> usize {
+    match raw {
+        None => 16,
+        Some(s) => s.trim().parse::<usize>().unwrap_or(16).clamp(1, 32),
+    }
+}
+
+/// Union-merge a worker cache into `dst`. Slot values agree by
+/// construction (same fork block); `exclude` drops the synthetic Dragon
+/// deal balance slot, whose value differs per call by design.
+fn merge_cache(dst: &mut Cache, src: Cache, exclude: Option<(Address, U256)>) {
+    for (addr, acc) in src.accounts {
+        match dst.accounts.entry(addr) {
+            revm::primitives::hash_map::Entry::Vacant(e) => {
+                let mut acc = acc;
+                if let Some((ex_addr, ex_slot)) = exclude
+                    && addr == ex_addr
+                {
+                    acc.storage.remove(&ex_slot);
+                }
+                e.insert(acc);
+            }
+            revm::primitives::hash_map::Entry::Occupied(mut e) => {
+                let dst_acc = e.get_mut();
+                // Prefer a real account over a NotExisting/default
+                // placeholder (storage-only entry).
+                let dst_placeholder = dst_acc.info().is_none_or(|i| {
+                    i.balance.is_zero() && i.nonce == 0
+                        && (i.code_hash.is_zero()
+                            || i.code_hash == revm::primitives::KECCAK_EMPTY)
+                });
+                if dst_placeholder && acc.info().is_some() {
+                    dst_acc.info = acc.info.clone();
+                    dst_acc.account_state = acc.account_state;
+                }
+                for (slot, val) in acc.storage {
+                    if exclude == Some((addr, slot)) {
+                        continue;
+                    }
+                    dst_acc.storage.insert(slot, val);
+                }
+            }
+        }
+    }
+    dst.contracts.extend(src.contracts);
+    dst.block_hashes.extend(src.block_hashes);
+    dst.logs.extend(src.logs);
+}
+
+/// Shared fetch cache under the parallel workers' CacheDBs. Without it
+/// each worker re-fetches the same cold slots (measured 6,038 storage
+/// fetches for one Unichain batch at 8 workers vs ~1-2k serial), eating
+/// most of the parallelism win. A miss here checks the shared cache
+/// first; only a shared miss reaches RPC (counted in `fetch_counters`)
+/// and is inserted for the other workers. Concurrent misses on the same
+/// slot may both fetch (no single-flight) — bounded by worker count and
+/// harmless: same fork block, same value. Seeded with the batch's base
+/// cache, so it also serves as the merged result cache.
+struct SharedFetchDb<D> {
+    inner: D,
+    shared: Arc<std::sync::Mutex<Cache>>,
+    fetch_counters: Arc<DbCounters>,
+}
+impl<D: DatabaseRef> DatabaseRef for SharedFetchDb<D> {
+    type Error = D::Error;
+    fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+        if let Some(info) = self
+            .shared
+            .lock()
+            .expect("shared cache lock poisoned")
+            .accounts
+            .get(&address)
+            .and_then(|acc| acc.info())
+        {
+            return Ok(Some(info));
+        }
+        self.fetch_counters.basic.fetch_add(1, Ordering::Relaxed);
+        let info = self.inner.basic_ref(address)?;
+        if let Some(info) = &info {
+            let mut shared = self.shared.lock().expect("shared cache lock poisoned");
+            let acc = shared.accounts.entry(address).or_default();
+            if acc.info().is_none() {
+                acc.info = info.clone();
+                acc.account_state = revm::database::AccountState::None;
+            }
+            if let Some(code) = &info.code {
+                shared.contracts.insert(info.code_hash, code.clone());
+            }
+        }
+        Ok(info)
+    }
+    fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, Self::Error> {
+        if let Some(code) = self
+            .shared
+            .lock()
+            .expect("shared cache lock poisoned")
+            .contracts
+            .get(&code_hash)
+            .cloned()
+        {
+            return Ok(code);
+        }
+        self.fetch_counters.code.fetch_add(1, Ordering::Relaxed);
+        let code = self.inner.code_by_hash_ref(code_hash)?;
+        self.shared
+            .lock()
+            .expect("shared cache lock poisoned")
+            .contracts
+            .insert(code_hash, code.clone());
+        Ok(code)
+    }
+    fn storage_ref(&self, address: Address, index: U256) -> Result<U256, Self::Error> {
+        if let Some(val) = self
+            .shared
+            .lock()
+            .expect("shared cache lock poisoned")
+            .accounts
+            .get(&address)
+            .and_then(|acc| acc.storage.get(&index).copied())
+        {
+            return Ok(val);
+        }
+        self.fetch_counters.storage.fetch_add(1, Ordering::Relaxed);
+        let val = self.inner.storage_ref(address, index)?;
+        self.shared
+            .lock()
+            .expect("shared cache lock poisoned")
+            .accounts
+            .entry(address)
+            // NotExisting placeholder if basic was never fetched: info()
+            // stays None so a later basic_ref still goes to RPC instead
+            // of serving default (zero) account info.
+            .or_insert_with(revm::database::DbAccount::new_not_existing)
+            .storage
+            .insert(index, val);
+        Ok(val)
+    }
+    fn block_hash_ref(&self, number: u64) -> Result<B256, Self::Error> {
+        self.fetch_counters.block_hash.fetch_add(1, Ordering::Relaxed);
+        self.inner.block_hash_ref(number)
+    }
+}
+
+struct WorkerOutcome {
+    results: Vec<(usize, Option<(Vec<u8>, u64)>)>,
+    cache: Cache,
+    attributed: SlotAttribution,
+    timed_out: usize,
+    budget_skipped: usize,
+}
+
+/// Run one worker's share of a validation batch on a blocking thread.
+/// See [`parallel_workers`] for the correctness argument.
+#[allow(clippy::too_many_arguments)]
+fn run_worker<P>(
+    provider: P,
+    block: u64,
+    shared: Arc<std::sync::Mutex<Cache>>,
+    tgt: Address,
+    jobs: Vec<(usize, Vec<u8>, Option<[u8; 32]>)>,
+    deal: Option<(Address, U256)>,
+    call_timeout: Option<Duration>,
+    budget_deadline: Option<Instant>,
+    attribution_enabled: bool,
+    fetch_counters: Arc<DbCounters>,
+    access_counters: Arc<DbCounters>,
+) -> Result<WorkerOutcome, String>
+where
+    P: alloy_provider::Provider + Clone + Send + Sync + 'static,
+{
+    let alloy_db = WrapDatabaseAsync::new(AlloyDB::new(provider, block.into()))
+        .ok_or("revm AlloyDB needs a tokio runtime")?;
+    let shared_db = SharedFetchDb { inner: alloy_db, shared, fetch_counters };
+    let cache_db = CacheDB::new(shared_db);
+    let counting_cache_db = CountingCacheDb { inner: cache_db, counters: access_counters };
+    let mut evm = Context::mainnet()
+        .with_db(counting_cache_db)
+        .build_mainnet_with_inspector(RevertTracer {
+            enabled: std::env::var("REVM_PARALLEL_VERIFY").is_ok(),
+            attribution_enabled,
+            ..Default::default()
+        });
+    let mut results = Vec::with_capacity(jobs.len());
+    let mut timed_out = 0usize;
+    let mut budget_skipped = 0usize;
+    for (idx, data, amount) in jobs {
+        if let Some(deadline) = budget_deadline
+            && Instant::now() >= deadline
+        {
+            budget_skipped += 1;
+            results.push((idx, None));
+            continue;
+        }
+        if let (Some((token, slot_key)), Some(amt)) = (deal, amount) {
+            let _ = evm.ctx.journaled_state.database.inner.insert_account_storage(
+                token,
+                slot_key,
+                U256::from_be_bytes(amt),
+            );
+        }
+        let tx = TxEnv::builder()
+            .caller(REVM_CALLER)
+            .kind(TxKind::Call(tgt))
+            .data(data.into())
+            .gas_limit(15_000_000)
+            .gas_price(0)
+            .build()
+            .map_err(|e| format!("tx build: {e:?}"))?;
+        evm.inspector.arm(call_timeout);
+        let res = evm.inspect_tx(tx);
+        if evm.inspector.timed_out {
+            timed_out += 1;
+            results.push((idx, None));
+            continue;
+        }
+        let out = match res {
+            Ok(r) => {
+                let gas = r.result.tx_gas_used();
+                match r.result {
+                    ExecutionResult::Success { output: Output::Call(b), .. } => {
+                        Some((b.to_vec(), gas))
+                    }
+                    _ => None,
+                }
+            }
+            Err(_) => None,
+        };
+        results.push((idx, out));
+    }
+    Ok(WorkerOutcome {
+        results,
+        cache: evm.ctx.journaled_state.database.inner.cache,
+        attributed: std::mem::take(&mut evm.inspector.attributed),
+        timed_out,
+        budget_skipped,
+    })
 }
 
 /// Diagnostic + deadline inspector: records the INNERMOST sub-call that
@@ -1283,6 +1566,182 @@ impl RevmValidator {
             }
             None => None,
         };
+        // PARALLEL PATH: split the batch round-robin across workers
+        // sharing one fetch cache (router already deployed and deal slot
+        // already probed above, so workers only execute non-committed
+        // calls). Round-robin spreads the expensive ranking head evenly;
+        // the shared fetch cache absorbs the resulting same-pool
+        // duplication (without it: 6,038 storage fetches at 8 workers;
+        // with it: 533 at 16). Contiguous chunks measured worse
+        // (48.6s vs 23.3s validation, Unichain 2026-12-19, one sample
+        // each — publicnode variance is large). See `parallel_workers`.
+        let workers = parallel_workers();
+        if workers > 1 && calldatas.len() >= workers * 2 {
+            let base_cache = std::mem::take(&mut evm.ctx.journaled_state.database.inner.cache);
+            let budget_deadline = batch_budget.map(|b| Instant::now() + b);
+            let deal_pair = match (deal, deal_slot) {
+                (Some((token, _)), Some(slot_key)) => Some((token, slot_key)),
+                _ => None,
+            };
+            let mut job_sets: Vec<Vec<(usize, Vec<u8>, Option<[u8; 32]>)>> =
+                (0..workers).map(|_| Vec::new()).collect();
+            for (idx, data) in calldatas.iter().enumerate() {
+                let amount = deal.and_then(|(_, amounts)| amounts.get(idx).copied());
+                job_sets[idx % workers].push((idx, data.clone(), amount));
+            }
+            let attribution_enabled = std::env::var("REVM_NO_SLOT_ATTRIBUTION").is_err();
+            let batch_start = Instant::now();
+            let shared = Arc::new(std::sync::Mutex::new(base_cache));
+            let mut handles = Vec::with_capacity(workers);
+            for jobs in job_sets {
+                if jobs.is_empty() {
+                    continue;
+                }
+                let provider = prefetch_provider.clone();
+                let cache_clone = shared.clone();
+                let fetch_c = fetch_counters.clone();
+                let access_c = access_counters.clone();
+                // std threads + join, not spawn_blocking: the serial
+                // path's `evm` is !Send and cannot be held across an
+                // await. Joining blocks this runtime worker for the
+                // batch duration; WS/other tasks run on other workers,
+                // and worker RPC fetches block_on the runtime from
+                // their own threads.
+                let handle = tokio::runtime::Handle::current();
+                handles.push(std::thread::spawn(move || {
+                    // Enter the runtime so WrapDatabaseAsync can block_on
+                    // the RPC fetches from this thread.
+                    let _guard = handle.enter();
+                    run_worker(
+                        provider, block, cache_clone, tgt, jobs, deal_pair, call_timeout,
+                        budget_deadline, attribution_enabled, fetch_c, access_c,
+                    )
+                }));
+            }
+            let mut out: Vec<Option<(Vec<u8>, u64)>> = vec![None; calldatas.len()];
+            let mut timed_out_calls = 0usize;
+            let mut budget_skipped = 0usize;
+            // Join ALL workers before taking the shared cache: taking it
+            // early empties the cache under still-running workers, which
+            // then re-fetch the in-revm router from RPC (nonexistent
+            // on-chain) and silently succeed with empty output.
+            let mut outcomes = Vec::with_capacity(handles.len());
+            let mut worker_error: Option<String> = None;
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(outcome)) => outcomes.push(outcome),
+                    Ok(Err(e)) => {
+                        worker_error.get_or_insert(format!("revm parallel worker: {e}"));
+                    }
+                    Err(_) => {
+                        worker_error.get_or_insert("revm parallel worker panicked".into());
+                    }
+                }
+            }
+            // The shared cache is the union of the base cache and
+            // everything fetched; worker caches merge on top (deal slot
+            // excluded).
+            let mut merged = std::mem::take(
+                &mut *shared.lock().expect("shared cache lock poisoned"),
+            );
+            for outcome in outcomes {
+                timed_out_calls += outcome.timed_out;
+                budget_skipped += outcome.budget_skipped;
+                for (idx, res) in outcome.results {
+                    out[idx] = res;
+                }
+                for (pool_id, slots) in outcome.attributed {
+                    self.slot_attribution.entry(pool_id).or_default().extend(slots);
+                }
+                merge_cache(&mut merged, outcome.cache, deal_pair);
+            }
+            if let Some(e) = worker_error {
+                self.warm = Some(merged);
+                return Err(e);
+            }
+            if timed_out_calls > 0 || budget_skipped > 0 {
+                tracing::warn!(
+                    "revm run finished with {} timed-out call(s), {} budget-skipped, batch elapsed {:?}",
+                    timed_out_calls, budget_skipped, batch_start.elapsed()
+                );
+            }
+            let (a_basic, a_storage, a_code, _) = access_counters.snapshot();
+            let (f_basic, f_storage, f_code, _) = fetch_counters.snapshot();
+            tracing::info!(
+                "revm cache stats: block={} warm_block={} age_blocks={} calls={} workers={} elapsed={:?} \
+                 evicted_accounts={} evicted_slots={} refetched_slots={} refetch_failed={} refetch_elapsed={:?} \
+                 scoped_pm_changes={} scoped_slots_evicted={} pm_slots_retained={} whole_pm_evictions={} \
+                 attributed_pools={} attributed_slots={} \
+                 accesses(basic/storage/code)={}/{}/{} fetches={}/{}/{} storage_hit_rate={:.3}",
+                block, warm_block, if warm_block > 0 { block.saturating_sub(warm_block) } else { 0 }, calldatas.len(), workers, run_start.elapsed(),
+                evicted_accounts, evicted_slots, refetched_slots, refetch_failed, refetch_elapsed,
+                eviction_stats.scoped_pm_changes, eviction_stats.scoped_slots_evicted,
+                eviction_stats.pm_slots_retained, eviction_stats.whole_pm_evictions,
+                self.slot_attribution.len(),
+                self.slot_attribution.values().map(|s| s.len()).sum::<usize>(),
+                a_basic, a_storage, a_code, f_basic, f_storage, f_code,
+                if a_storage > 0 { 1.0 - f_storage as f64 / a_storage as f64 } else { 1.0 }
+            );
+            // Optional correctness check (`REVM_PARALLEL_VERIFY=1`):
+            // re-run the whole batch serially on the merged (now warm)
+            // cache at the same fork block and compare per-call results.
+            // Mismatches where either side timed out are wall-clock
+            // artifacts, counted separately from hard mismatches.
+            if std::env::var("REVM_PARALLEL_VERIFY").is_ok() {
+                let jobs: Vec<(usize, Vec<u8>, Option<[u8; 32]>)> = calldatas
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, data)| {
+                        (idx, data.clone(), deal.and_then(|(_, a)| a.get(idx).copied()))
+                    })
+                    .collect();
+                let shared_verify =
+                    Arc::new(std::sync::Mutex::new(merged.clone()));
+                let provider = prefetch_provider.clone();
+                let fetch_c = Arc::new(DbCounters::default());
+                let access_c = Arc::new(DbCounters::default());
+                let handle = tokio::runtime::Handle::current();
+                let verify = std::thread::spawn(move || {
+                    let _guard = handle.enter();
+                    run_worker(
+                        provider, block, shared_verify, tgt, jobs, deal_pair,
+                        call_timeout, None, false, fetch_c, access_c,
+                    )
+                })
+                .join();
+                match verify {
+                    Ok(Ok(outcome)) => {
+                        let mut matches = 0usize;
+                        let mut hard_mismatch = 0usize;
+                        for (idx, serial) in &outcome.results {
+                            if &out[*idx] == serial {
+                                matches += 1;
+                            } else {
+                                hard_mismatch += 1;
+                                if hard_mismatch <= 3 {
+                                    tracing::warn!(
+                                        "revm parallel verify mismatch call {}: parallel={:?} serial={:?}",
+                                        idx,
+                                        out[*idx].as_ref().map(|(b, g)| (b.len(), *g)),
+                                        serial.as_ref().map(|(b, g)| (b.len(), *g)),
+                                    );
+                                }
+                            }
+                        }
+                        tracing::info!(
+                            "revm parallel verify: {}/{} match, {} mismatch \
+                             (parallel timed_out={}, serial timed_out={})",
+                            matches, calldatas.len(), hard_mismatch,
+                            timed_out_calls, outcome.timed_out
+                        );
+                    }
+                    Ok(Err(e)) => tracing::warn!("revm parallel verify failed: {e}"),
+                    Err(_) => tracing::warn!("revm parallel verify panicked"),
+                }
+            }
+            self.warm = Some(merged);
+            return Ok(out);
+        }
         let mut out = Vec::with_capacity(calldatas.len());
         let batch_start = Instant::now();
         let mut timed_out_calls = 0usize;
@@ -1458,12 +1917,32 @@ where
         }
     }
 
-    // extsload in bounded chunks (chunk_pools pools → chunk_pools*4 slots/call).
+    // extsload in bounded chunks (chunk_pools pools → chunk_pools*4
+    // slots/call), chunks fetched concurrently (bounded by
+    // REVM_PREFETCH_CONCURRENCY, default 8) — all pinned to `block_id`,
+    // so the seeded state is the same snapshot the serial version read.
+    use futures::StreamExt;
+    let concurrency: usize = std::env::var("REVM_PREFETCH_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(8);
+    let chunks: Vec<Vec<B256>> =
+        all_slots.chunks(chunk_pools * 4).map(|c| c.to_vec()).collect();
+    let mut stream = futures::stream::iter(chunks)
+        .map(|chunk| {
+            let provider = provider.clone();
+            async move {
+                let ext = IExtsload::new(pool_manager, &provider);
+                let res = ext.extsload(chunk.clone()).block(block_id).call().await;
+                (chunk, res)
+            }
+        })
+        .buffer_unordered(concurrency);
     let mut kv: Vec<(U256, U256)> = Vec::with_capacity(all_slots.len());
     let mut got_any = false;
-    for chunk in all_slots.chunks(chunk_pools * 4) {
-        let ext = IExtsload::new(pool_manager, &provider);
-        match ext.extsload(chunk.to_vec()).block(block_id).call().await {
+    while let Some((chunk, res)) = stream.next().await {
+        match res {
             Ok(values) => {
                 got_any = true;
                 for (slot, val) in chunk.iter().zip(values) {
@@ -1482,12 +1961,16 @@ where
         return None;
     }
 
-    // PoolManager account info (code/balance/nonce) — one fetch each; without it
-    // the storage inserts would lazy-load the account.
-    let code = provider.get_code_at(pool_manager).block_id(block_id).await.ok()
-        .map(|b| b.to_vec()).unwrap_or_default();
-    let balance = provider.get_balance(pool_manager).block_id(block_id).await.unwrap_or(U256::ZERO);
-    let nonce = provider.get_transaction_count(pool_manager).block_id(block_id).await.unwrap_or(0);
+    // PoolManager account info (code/balance/nonce) — fetched concurrently;
+    // without it the storage inserts would lazy-load the account.
+    let (code, balance, nonce) = tokio::join!(
+        async {
+            provider.get_code_at(pool_manager).block_id(block_id).await.ok()
+                .map(|b| b.to_vec()).unwrap_or_default()
+        },
+        async { provider.get_balance(pool_manager).block_id(block_id).await.unwrap_or(U256::ZERO) },
+        async { provider.get_transaction_count(pool_manager).block_id(block_id).await.unwrap_or(0) },
+    );
 
     Some((code, balance, nonce, kv))
 }
@@ -1537,6 +2020,46 @@ pub async fn validate_multicalls(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_parallel_workers_defaults_and_clamps() {
+        assert_eq!(parse_parallel_workers(None), 16);
+        assert_eq!(parse_parallel_workers(Some("1")), 1);
+        assert_eq!(parse_parallel_workers(Some("16")), 16);
+        assert_eq!(parse_parallel_workers(Some("0")), 1);
+        assert_eq!(parse_parallel_workers(Some("999")), 32);
+        assert_eq!(parse_parallel_workers(Some("junk")), 16);
+    }
+
+    #[test]
+    fn merge_cache_unions_slots_and_excludes_deal_slot() {
+        use revm::database::DbAccount;
+        let token = Address::repeat_byte(0x11);
+        let pool = Address::repeat_byte(0x22);
+        let deal_slot = U256::from(7u64);
+        let mut dst = Cache::default();
+        let mut acc = DbAccount::default();
+        acc.storage.insert(U256::from(1u64), U256::from(10u64));
+        dst.accounts.insert(token, acc);
+        // Worker cache: same token with an extra slot + synthetic deal
+        // balance, plus a pool the base cache never touched.
+        let mut src = Cache::default();
+        let mut acc = DbAccount::default();
+        acc.storage.insert(U256::from(1u64), U256::from(10u64));
+        acc.storage.insert(U256::from(2u64), U256::from(20u64));
+        acc.storage.insert(deal_slot, U256::from(999u64));
+        src.accounts.insert(token, acc);
+        let mut acc = DbAccount::default();
+        acc.storage.insert(deal_slot, U256::from(5u64));
+        src.accounts.insert(pool, acc);
+        merge_cache(&mut dst, src, Some((token, deal_slot)));
+        let tok = &dst.accounts[&token];
+        assert_eq!(tok.storage[&U256::from(1u64)], U256::from(10u64));
+        assert_eq!(tok.storage[&U256::from(2u64)], U256::from(20u64));
+        assert!(!tok.storage.contains_key(&deal_slot), "deal slot excluded");
+        // Exclusion is scoped to the deal token only.
+        assert_eq!(dst.accounts[&pool].storage[&deal_slot], U256::from(5u64));
+    }
 
     #[test]
     fn evict_from_cache_drops_named_accounts_and_reports_slots() {
