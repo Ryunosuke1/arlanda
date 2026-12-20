@@ -102,6 +102,7 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
     // analytic hit that clears WS_CONFIRM_USD, then reused (warm fork) across ticks.
     let eravm_bin = arlanda::eravm_client::EravmClient::default_bin();
     let mut eravm: Option<arlanda::eravm_client::EravmClient> = None;
+    let mut warned_no_validator = false;
 
     let mut last_confirm: Option<std::time::Instant> = None;
     // One validation at a time (confirm or periodic full). Confirm runs in a
@@ -220,6 +221,24 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
                         stats_c.completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         in_flight_c.store(false, std::sync::atomic::Ordering::SeqCst);
                     });
+                } else if chain != Chain::Zksync {
+                    // EVM chain but no revm validator configured: CONFIRM
+                    // cannot validate anything. Falling through to the EraVM
+                    // sidecar here (the old behaviour) produced a misleading
+                    // "sidecar spawn failed" on e.g. Unichain and silently
+                    // skipped every validation. Say so once, with the fix.
+                    if !warned_no_validator {
+                        warned_no_validator = true;
+                        eprintln!(
+                            "   ↳ CONFIRM skipped: no revm validator on {:?} — analytic hits are NOT being validated. \
+                             Set REVM_SIM=1 with RPC_URL set and run from the repo root \
+                             (router artifact contracts/out/ArbitrageRouter.sol/ArbitrageRouter.json must resolve); \
+                             check the startup log for \"REVM_SIM enabled\".",
+                            chain
+                        );
+                    }
+                    confirm_stats.completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    validation_in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
                 } else {
                     // ZKsync (zkEVM, no revm): confirm via the out-of-process
                     // EraVM sidecar, inline under the in-flight guard (the
