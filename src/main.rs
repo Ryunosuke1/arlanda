@@ -113,6 +113,19 @@ async fn main() {
     };
 
     let mut engine = Engine::new(provider);
+    // REVM_CACHE_PATH=<dir>: optional persistent revm/topology cache
+    // (`persistent-cache` feature). Use a per-profile directory.
+    #[cfg(feature = "persistent-cache")]
+    if let Ok(dir) = std::env::var("REVM_CACHE_PATH") {
+        let max_age = std::env::var("REVM_CACHE_MAX_AGE_BLOCKS_PERSIST")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(10_000);
+        engine.set_persistent_cache(
+            arlanda::PersistentCacheConfig::new(dir).with_max_age_blocks(max_age),
+        );
+        tracing::info!("persistent cache enabled (max_age_blocks={max_age})");
+    }
     wire_discovery(&mut engine, config, chain);
 
     // --- Lending liquidations (LIQUIDATIONS=1) ---------------------------------

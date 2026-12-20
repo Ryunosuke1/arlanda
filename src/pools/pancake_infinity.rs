@@ -98,7 +98,7 @@ pub fn parameters_has_custom_swap_math(parameters: B256) -> bool {
         | (1u64 << HOOKS_AFTER_SWAP_RETURNS_DELTA_OFFSET)) != 0
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PancakeInfinityPool {
     pub chain: Chain,
     /// Synthetic Address from the first 20 bytes of `pool_id` (codebase keying).

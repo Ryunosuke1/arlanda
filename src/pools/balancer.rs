@@ -46,7 +46,7 @@ sol! {
 }
 
 /// One tradeable pair of a Balancer V2 weighted pool.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BalancerPool {
     pub chain: Chain,
     /// Vault singleton — the swap/quote target for every Balancer pool.
