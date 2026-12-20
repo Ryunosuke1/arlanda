@@ -34,6 +34,7 @@ use crate::discovery::sky::SkyDiscovery;
 use crate::discovery::balancer::BalancerDiscovery;
 use crate::discovery::messari_v3::MessariV3Discovery;
 use crate::discovery::geckoterminal_v3::GeckoTerminalV3Discovery;
+use crate::discovery::geckoterminal_v4::GeckoTerminalV4Discovery;
 use crate::discovery::curve_factory::{CurveStableNgFactoryDiscovery, CurveTricryptoNgFactoryDiscovery, CurveTwocryptoNgFactoryDiscovery};
 use crate::discovery::fluid::FluidDiscovery;
 use crate::discovery::pancake_infinity::PancakeInfinityDiscovery;
@@ -93,6 +94,13 @@ pub enum DexFamily {
     /// For chains whose subgraphs have no allocations and whose
     /// `eth_getLogs` range cap makes a PoolCreated scan impractical (Monad).
     UniswapV3GeckoTerminal,
+    /// Uniswap V4 discovered by GeckoTerminal pool enumeration with
+    /// PoolId-hash verification of the reconstructed PoolKey.
+    /// `subgraph_id` carries the "network/dex" GeckoTerminal slugs,
+    /// `factory` the PoolManager singleton. For chains whose
+    /// `eth_getLogs` range cap makes an `Initialize` scan impractical
+    /// (Monad: 100 blocks over a ~100M-block history).
+    UniswapV4GeckoTerminal,
     /// Balancer V2 weighted pools, discovered via the Vault's `PoolRegistered`
     /// event scan; `factory` carries the Vault address, `from_block` its deploy.
     Balancer,
@@ -223,6 +231,18 @@ impl DexEntry {
         Self {
             name, family: DexFamily::UniswapV3GeckoTerminal, subgraph_id: slug, quoter,
             router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+        }
+    }
+
+    /// GeckoTerminal-enumerated V4 discovery. `slug` is "network/dex"
+    /// (e.g. "monad/uniswap-v4-monad"); candidates are admitted only when
+    /// a reconstructed PoolKey hashes to the enumerated PoolId.
+    /// `pool_manager` is carried in `factory` (identity/logging; the
+    /// engine refresh reads it via extsload).
+    pub const fn geckoterminal_v4(name: &'static str, slug: &'static str, pool_manager: Address) -> Self {
+        Self {
+            name, family: DexFamily::UniswapV4GeckoTerminal, subgraph_id: slug, quoter: None,
+            router: None, env_override: None, factory: Some(pool_manager), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
         }
     }
 
@@ -484,6 +504,19 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
             }
             continue;
         }
+        // GeckoTerminal V4 enumeration: `factory` carries the PoolManager
+        // singleton, verification is the PoolId hash — handle before the
+        // factory branch, like the V3 GeckoTerminal entries.
+        if dex.family == DexFamily::UniswapV4GeckoTerminal {
+            match (dex.factory, dex.subgraph_id.split_once('/')) {
+                (Some(pool_manager), Some((network, slug))) => {
+                    tracing::info!("registry: {} (GeckoTerminal V4 {}/{}) discovery enabled", dex.name, network, slug);
+                    out.push(AnyDiscovery::GeckoTerminalV4(GeckoTerminalV4Discovery::new(network, slug, pool_manager)));
+                }
+                _ => tracing::warn!("registry: {} (GeckoTerminal V4) skipped — bad slug/pool-manager config", dex.name),
+            }
+            continue;
+        }
         // On-chain factory enumeration takes precedence (no subgraph needed).
         if let Some(factory) = dex.factory {
             let disc = match dex.family {
@@ -722,7 +755,7 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                 continue;
             }
             DexFamily::Sky | DexFamily::Linear => unreachable!("Sky/Linear handled before the factory/subgraph split"),
-            DexFamily::UniswapV3GeckoTerminal => unreachable!("GeckoTerminal handled before the factory/subgraph split"),
+            DexFamily::UniswapV3GeckoTerminal | DexFamily::UniswapV4GeckoTerminal => unreachable!("GeckoTerminal handled before the factory/subgraph split"),
         };
         tracing::info!("registry: {} ({:?}) discovery enabled", dex.name, dex.family);
         out.push(disc);
@@ -839,12 +872,16 @@ mod tests {
     // 100-block eth_getLogs cap). Swyrl/Pangolin have no verified quoter yet
     // and are skipped, leaving Uniswap/PancakeSwap/OctoSwap. The 2026-12-16
     // coverage batch added Curve x3 + OctoSwap Classic V2 + LFJ V1
-    // (enumeration-based, no getLogs), for 8 active discoveries.
+    // (enumeration-based, no getLogs). Uniswap V4 (Batch 4) is also
+    // GeckoTerminal-enumerated: its Initialize scan at the 100-block cap
+    // is ~1M windows and stalled discovery at 0 ticks (2026-12-20/21).
     #[test]
     fn monad_config_yields_geckoterminal_v3_venues() {
         let disc = build_discoveries(crate::constants::MONAD_CONFIG.dexes, "k", Chain::Monad);
         assert_eq!(disc.len(), 9);
         assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::GeckoTerminalV3(_))).count(), 3);
+        assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::GeckoTerminalV4(_))).count(), 1);
+        assert!(!disc.iter().any(|d| matches!(d, AnyDiscovery::UniswapV4Onchain(_))));
     }
 
     // Ink: Velodrome V2 (Solidly factory) + Slipstream CL (on-chain
