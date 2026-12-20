@@ -307,6 +307,22 @@ pub struct AnalyticTick {
     /// Best analytic optimal-size profit across candidates, in profit_token wei
     /// (as f64 — same units as the `best ANALYTIC … wei` log).
     pub best_profit_wei: f64,
+    /// Best analytic profit NET of estimated execution gas (fee is already
+    /// inside the analytic Möbius composition; gas = `estimate_cycle_gas`
+    /// × cached gas price, converted to profit-token wei). This is the
+    /// confirm-trigger figure: at a $0.1 threshold the gross figure would
+    /// fire on cycles whose gas alone eats the profit. Excludes the
+    /// OP-stack L1 data fee, same as validation. Negative when every
+    /// candidate's gas exceeds its gross.
+    pub best_net_profit_wei: f64,
+    /// Estimated gas cost (profit-token wei) of the net-best cycle.
+    pub best_gas_cost_wei: f64,
+    /// Gas price (wei/gas) used for the deduction; cached up to
+    /// `ANALYTIC_GAS_TTL_SECS` (default 30) so the tick stays RPC-free,
+    /// or pinned via `ANALYTIC_GAS_PRICE_WEI`.
+    pub gas_price_wei: u128,
+    /// How many candidates are positive NET of estimated gas.
+    pub n_net_profitable: usize,
     /// The closed-form optimal input `x*` for that best cycle.
     pub best_input: U256,
     /// Number of legs in the best cycle (0 if none profitable).
@@ -315,7 +331,7 @@ pub struct AnalyticTick {
     pub n_cycles: usize,
     /// How many candidates have a positive analytic profit.
     pub n_profitable: usize,
-    /// The best cycle's legs, with `leg[0].amount_in` set to the analytic optimal
+    /// The NET-best cycle's legs, with `leg[0].amount_in` set to the analytic optimal
     /// `x*` — ready to hand to `confirm_cycle_via_sidecar` for an exact recheck.
     /// Empty if no profitable cycle.
     pub best_cycle: Vec<TradeInstruction>,
@@ -663,6 +679,10 @@ struct IncrementalState {
     /// call does a full per-pool refresh and a full revm re-warm instead of
     /// trusting incremental state. Reorgs are rare; correctness wins.
     force_full_refresh: bool,
+    /// Cached (fetched_at, wei/gas) for the analytic tick's net-of-gas
+    /// figure. Fetching per tick would put an RPC round-trip (VM egress
+    /// ~0.8 s) inside a ~40 ms tick; gas price moves slowly vs the tick.
+    gas_price_cache: Option<(std::time::Instant, u128)>,
 }
 
 /// How `route_from_topology` should obtain fresh pool reserves.
@@ -1061,26 +1081,6 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             &pools, profit_token, crate::loop_solver::LoopSolverConfig::from_env(),
         ).solve();
 
-        let pools_ref = &pools;
-        let mut best_profit_wei = 0.0f64;
-        let mut best_input = U256::ZERO;
-        let mut best_cycle_len = 0usize;
-        let mut n_profitable = 0usize;
-        let mut best_cycle: Vec<TradeInstruction> = Vec::new();
-        for c in &sol.cycles {
-            if let Some((x, p)) = tx_decomposer::analytic_optimal_input(c, pools_ref) {
-                if p > 0.0 { n_profitable += 1; }
-                if p > best_profit_wei {
-                    best_profit_wei = p;
-                    best_input = x;
-                    best_cycle_len = c.len();
-                    // Capture the winning cycle sized at the analytic optimum.
-                    let mut bc = c.clone();
-                    if let Some(first) = bc.first_mut() { first.amount_in = x; }
-                    best_cycle = bc;
-                }
-            }
-        }
         // Profit-token decimals (for a correct USD figure on non-WETH-base chains).
         let profit_token_decimals: u32 = pools.iter().find_map(|p| {
             p.tokens().iter().position(|t| *t == profit_token).map(|idx| {
@@ -1089,8 +1089,92 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             })
         }).unwrap_or(18) as u32;
 
+        // Net-of-gas analytic: DEX fees are already inside the Möbius
+        // composition; execution gas is not. Deduct the same estimate the
+        // validation net screen uses (estimate_cycle_gas x gas price,
+        // converted via gas_factor) so a low confirm threshold ($0.1)
+        // does not fire on gross-positive / net-negative cycles. Gas
+        // price is cached (ANALYTIC_GAS_TTL_SECS, default 30) or pinned
+        // (ANALYTIC_GAS_PRICE_WEI) — a per-tick RPC fetch would dominate
+        // the tick. NET_GAS_SCREEN=0 disables the deduction, matching
+        // validation. OP-stack L1 data fee excluded, as in validation.
+        let net_screen = std::env::var("NET_GAS_SCREEN").map(|v| v != "0").unwrap_or(true);
+        let gas_price_wei: u128 = if !net_screen {
+            0
+        } else if let Some(pinned) = std::env::var("ANALYTIC_GAS_PRICE_WEI")
+            .ok().and_then(|v| v.parse::<u128>().ok())
+        {
+            pinned
+        } else {
+            let ttl = std::time::Duration::from_secs(
+                std::env::var("ANALYTIC_GAS_TTL_SECS").ok()
+                    .and_then(|v| v.parse().ok()).unwrap_or(30),
+            );
+            let cached = {
+                let state = self.incremental.lock().await;
+                state.gas_price_cache
+            };
+            match cached {
+                Some((at, price)) if at.elapsed() < ttl => price,
+                _ => {
+                    let fetched = self.enumerator.provider.get_gas_price().await
+                        .unwrap_or_else(|_| cached.map(|(_, p)| p).unwrap_or(1_000_000_000));
+                    self.incremental.lock().await.gas_price_cache =
+                        Some((std::time::Instant::now(), fetched));
+                    fetched
+                }
+            }
+        };
+        let chain_config = crate::constants::get_config(chain);
+        let gas_factor: f64 = match profit_token.as_evm().ok() {
+            Some(pa) if pa == chain_config.weth => 1.0,
+            Some(pa) => gas_to_profit_factor(
+                &pools, &HashMap::new(), pa, chain_config.weth,
+                chain_config.usdc, profit_token_decimals,
+            ).unwrap_or(1.0),
+            None => 1.0,
+        };
+        let pool_info: HashMap<Address, (DexType, u32)> = pools.iter().map(|p| {
+            let meta = p.metadata();
+            (meta.id, (meta.dex_type, 0))
+        }).collect();
+
+        let pools_ref = &pools;
+        let mut best_profit_wei = 0.0f64;
+        let mut best_net_profit_wei = f64::NEG_INFINITY;
+        let mut best_gas_cost_wei = 0.0f64;
+        let mut best_input = U256::ZERO;
+        let mut best_cycle_len = 0usize;
+        let mut n_profitable = 0usize;
+        let mut n_net_profitable = 0usize;
+        let mut best_cycle: Vec<TradeInstruction> = Vec::new();
+        for c in &sol.cycles {
+            if let Some((x, p)) = tx_decomposer::analytic_optimal_input(c, pools_ref) {
+                if p > 0.0 { n_profitable += 1; }
+                let (net, gas_cost) = analytic_net_of_gas(
+                    p, tx_decomposer::estimate_cycle_gas(c, &pool_info),
+                    gas_price_wei, gas_factor,
+                );
+                if net > 0.0 { n_net_profitable += 1; }
+                if p > best_profit_wei { best_profit_wei = p; }
+                if net > best_net_profit_wei {
+                    best_net_profit_wei = net;
+                    best_gas_cost_wei = gas_cost;
+                    best_input = x;
+                    best_cycle_len = c.len();
+                    // Capture the net-winning cycle sized at the analytic optimum.
+                    let mut bc = c.clone();
+                    if let Some(first) = bc.first_mut() { first.amount_in = x; }
+                    best_cycle = bc;
+                }
+            }
+        }
+        if !best_net_profit_wei.is_finite() { best_net_profit_wei = 0.0; }
+
         AnalyticTick {
-            best_profit_wei, best_input, best_cycle_len,
+            best_profit_wei, best_net_profit_wei, best_gas_cost_wei,
+            gas_price_wei, n_net_profitable,
+            best_input, best_cycle_len,
             n_cycles: sol.cycles.len(), n_profitable, best_cycle, profit_token_decimals,
         }
     }
@@ -2392,6 +2476,20 @@ mod tests {
     use super::*;
     use crate::engine::get_logs::{is_get_logs_cap_error, parse_get_logs_cap};
     use alloy::providers::ProviderBuilder;
+
+    #[test]
+    fn analytic_net_of_gas_deducts_execution_gas() {
+        // 500k gas x 1 gwei = 5e14 wei; gross 4e14 => net negative.
+        let (net, cost) = analytic_net_of_gas(4e14, 500_000, 1_000_000_000, 1.0);
+        assert_eq!(cost, 5e14);
+        assert_eq!(net, -1e14);
+        // USDC profit token: factor converts native wei to USDC wei.
+        let (net, cost) = analytic_net_of_gas(1e6, 500_000, 1_000_000_000, 3e-9);
+        assert!((cost - 1.5e6).abs() < 1.0);
+        assert!(net < 0.0);
+        // Gas screen off (price 0): net == gross.
+        assert_eq!(analytic_net_of_gas(123.0, 500_000, 0, 1.0), (123.0, 0.0));
+    }
 
     #[tokio::test]
     async fn test_engine_init() {
