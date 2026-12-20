@@ -2390,6 +2390,7 @@ impl Drop for BackgroundRouteFinder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::get_logs::{is_get_logs_cap_error, parse_get_logs_cap};
     use alloy::providers::ProviderBuilder;
 
     #[tokio::test]
