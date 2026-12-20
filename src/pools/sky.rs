@@ -9,7 +9,7 @@ use crate::errors::ArlandaError;
 /// How a variable-rate Sky-style pool reads its share→asset rate. All variants
 /// resolve to "assets per 1e18 shares" (then RAY-scaled). `token0` is the
 /// vault/wrapper, `token1` the underlying asset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum RateKind {
     /// ERC-4626 `convertToAssets(shares)` (sel 0x07a2d13a). Exact per-amount.
     ConvertToAssets,
@@ -31,7 +31,7 @@ impl RateKind {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SkyPool {
     pub chain: Chain,
     pub id: Address,

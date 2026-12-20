@@ -6,13 +6,17 @@ edition = "2024"
 [features]
 default = []
 ipopt-solver = ["ipopt"]
+# Optional on-disk revm/discovery cache (runtime opt-in via
+# Engine::set_persistent_cache / REVM_CACHE_PATH). Off by default:
+# library users who never restart pay nothing.
+persistent-cache = []
 
 [dependencies]
 alloy = { version = "2", features = ["full"] }
 tokio = { version = "1", features = ["full"] }
 thiserror = "2"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["arbitrary_precision"] } # U256 pool fields exceed u64 in topology snapshots
 nalgebra = "0.33"
 sprs = { version = "0.11" }
 tracing = "0.1"

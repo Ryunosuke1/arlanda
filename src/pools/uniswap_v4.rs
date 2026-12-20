@@ -56,7 +56,7 @@ sol! {
 ///
 /// The marginal-price math (`compute_delta`) and the local quote (`quote_swap`)
 /// are identical to V3 — concentrated liquidity over a single active range.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct UniswapV4Pool {
     pub chain: Chain,
     /// Synthetic Address derived from `pool_id` (for codebase keying/dedup).

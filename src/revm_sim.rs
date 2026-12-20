@@ -469,7 +469,9 @@ where
         .ok()
         .and_then(|s| s.parse().ok())
         .filter(|&n| n > 0)
-        .unwrap_or(8);
+        // A restored persistent-cache snapshot refetches thousands of
+        // slots; at the default 8 that cannot land inside the deadline.
+        .unwrap_or(if evicted.len() > 200 { 32 } else { 8 });
 
     // Flatten storage reads: extsload chunks for PMs, single reads otherwise.
     enum Read {
@@ -569,7 +571,9 @@ where
         .ok()
         .and_then(|s| s.parse().ok())
         .filter(|&n| n > 0)
-        .unwrap_or(15);
+        // Scale with read count (persistent-cache restore): ~500 reads/s
+        // at concurrency 32 on a 60ms endpoint, capped at 120s.
+        .unwrap_or_else(|| (15 + (total_reads as u64) / 500).min(120));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(deadline_secs);
     let mut results: Vec<(Read, Result<Vec<U256>, String>)> = Vec::new();
     loop {
@@ -1075,6 +1079,137 @@ const REVM_DEPLOYER: Address = address!("00000000000000000000000000000000ad1a0da
 /// txs are non-committed), so its `TxEnv` default nonce always matches.
 const REVM_CALLER: Address = address!("00000000000000000000000000000000ca11e500");
 
+/// On-disk snapshot format (`persistent-cache` feature). Hex strings
+/// throughout so the format does not depend on revm/alloy serde impls.
+#[cfg(feature = "persistent-cache")]
+const SNAPSHOT_VERSION: u32 = 1;
+
+#[cfg(feature = "persistent-cache")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RevmSnapshot {
+    version: u32,
+    block: u64,
+    block_hash: String,
+    deployed: Option<String>,
+    accounts: Vec<SnapshotAccount>,
+    /// code_hash -> raw bytecode hex (immutable, trusted on restore).
+    contracts: Vec<(String, String)>,
+    slot_attribution: Vec<(String, Vec<(String, String)>)>,
+}
+
+#[cfg(feature = "persistent-cache")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SnapshotAccount {
+    address: String,
+    balance: String,
+    nonce: u64,
+    code_hash: String,
+    /// Refetch via extsload batching (V4 PoolManager-sized accounts).
+    extsload: bool,
+    /// (slot, value) hex pairs. Values are NOT trusted on restore — every
+    /// slot is refetched at the fork block; only the slot set is reused.
+    storage: Vec<(String, String)>,
+}
+
+#[cfg(feature = "persistent-cache")]
+impl RevmSnapshot {
+    fn from_cache(
+        cache: &Cache,
+        block: u64,
+        block_hash: B256,
+        deployed: Option<Address>,
+        slot_attribution: &SlotAttribution,
+    ) -> Self {
+        use crate::persistent_cache::hex;
+        Self {
+            version: SNAPSHOT_VERSION,
+            block,
+            block_hash: hex(block_hash.as_slice()),
+            deployed: deployed.map(|a| hex(a.as_slice())),
+            accounts: cache
+                .accounts
+                .iter()
+                .filter(|(_, acc)| acc.info().is_some())
+                .map(|(addr, acc)| SnapshotAccount {
+                    address: hex(addr.as_slice()),
+                    balance: hex(&acc.info.balance.to_be_bytes::<32>()),
+                    nonce: acc.info.nonce,
+                    code_hash: hex(acc.info.code_hash.as_slice()),
+                    extsload: acc.storage.len() > 1000,
+                    storage: acc
+                        .storage
+                        .iter()
+                        .map(|(s, v)| {
+                            (hex(&s.to_be_bytes::<32>()), hex(&v.to_be_bytes::<32>()))
+                        })
+                        .collect(),
+                })
+                .collect(),
+            contracts: cache
+                .contracts
+                .iter()
+                .filter(|(_, code)| !code.original_bytes().is_empty())
+                .map(|(hash, code)| (hex(hash.as_slice()), hex(&code.original_bytes())))
+                .collect(),
+            slot_attribution: slot_attribution
+                .iter()
+                .map(|(pool, slots)| {
+                    (
+                        hex(pool.as_slice()),
+                        slots
+                            .iter()
+                            .map(|(a, s)| (hex(a.as_slice()), hex(&s.to_be_bytes::<32>())))
+                            .collect(),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    fn into_cache(self) -> Cache {
+        let mut cache = Cache::default();
+        for (hash, code) in &self.contracts {
+            if let (Some(hash), Some(code)) = (parse_b256(hash), crate::persistent_cache::unhex(code)) {
+                cache.contracts.insert(hash, Bytecode::new_raw(code.into()));
+            }
+        }
+        for acc in &self.accounts {
+            let Some(addr) = parse_address(&acc.address) else { continue };
+            let mut info = AccountInfo::default();
+            info.balance = parse_u256(&acc.balance).unwrap_or_default();
+            info.nonce = acc.nonce;
+            info.code_hash = parse_b256(&acc.code_hash).unwrap_or_default();
+            info.code = cache.contracts.get(&info.code_hash).cloned();
+            let mut db = revm::database::DbAccount::from(info);
+            for (slot, val) in &acc.storage {
+                if let (Some(s), Some(v)) = (parse_u256(slot), parse_u256(val)) {
+                    db.storage.insert(s, v);
+                }
+            }
+            cache.accounts.insert(addr, db);
+        }
+        cache
+    }
+}
+
+#[cfg(feature = "persistent-cache")]
+fn parse_address(s: &str) -> Option<Address> {
+    let b = crate::persistent_cache::unhex(s)?;
+    (b.len() == 20).then(|| Address::from_slice(&b))
+}
+
+#[cfg(feature = "persistent-cache")]
+fn parse_b256(s: &str) -> Option<B256> {
+    let b = crate::persistent_cache::unhex(s)?;
+    (b.len() == 32).then(|| B256::from_slice(&b))
+}
+
+#[cfg(feature = "persistent-cache")]
+fn parse_u256(s: &str) -> Option<U256> {
+    let b = crate::persistent_cache::unhex(s)?;
+    (b.len() == 32).then(|| U256::from_be_slice(&b))
+}
+
 /// Persistent revm validator — keeps the forked state cache warm across calls so
 /// only the FIRST validation pays the lazy RPC fetch; subsequent ones are pure
 /// local execution (sub-second for hundreds of cycles). The warmed `Cache` is
@@ -1112,6 +1247,16 @@ pub struct RevmValidator {
     /// inspector records across batches. Cleared with the warm cache (a
     /// full re-warm re-attributes from scratch; derivation covers the gap).
     slot_attribution: SlotAttribution,
+    /// `persistent-cache` feature: snapshot config + restore state.
+    #[cfg(feature = "persistent-cache")]
+    persist: Option<crate::persistent_cache::PersistentCacheConfig>,
+    /// A snapshot was loaded and not yet freshness-checked/refetched.
+    #[cfg(feature = "persistent-cache")]
+    restored_pending: bool,
+    #[cfg(feature = "persistent-cache")]
+    restored_block_hash: Option<B256>,
+    #[cfg(feature = "persistent-cache")]
+    last_saved_block: u64,
 }
 
 impl RevmValidator {
@@ -1121,6 +1266,14 @@ impl RevmValidator {
         Self {
             rpc_url, init_code, deployed: None, block: 0, warm: None,
             v4_prefetch: None, slot_attribution: Default::default(),
+            #[cfg(feature = "persistent-cache")]
+            persist: None,
+            #[cfg(feature = "persistent-cache")]
+            restored_pending: false,
+            #[cfg(feature = "persistent-cache")]
+            restored_block_hash: None,
+            #[cfg(feature = "persistent-cache")]
+            last_saved_block: 0,
         }
     }
 
@@ -1129,6 +1282,98 @@ impl RevmValidator {
     /// calls instead of thousands of serial lazy fetches. Cleared after one use.
     pub fn set_v4_prefetch(&mut self, pool_manager: Address, pool_ids: Vec<revm::primitives::B256>) {
         self.v4_prefetch = if pool_ids.is_empty() { None } else { Some((pool_manager, pool_ids)) };
+    }
+
+    /// Enable on-disk persistence of the warm cache (`persistent-cache`
+    /// feature). Loads any existing snapshot for this executor immediately;
+    /// freshness (block hash + age) is verified and every slot refetched at
+    /// the fork block on first use — see `persistent_cache` module docs.
+    /// The snapshot is rewritten after each batch at a new block.
+    #[cfg(feature = "persistent-cache")]
+    pub fn set_persistence(&mut self, config: crate::persistent_cache::PersistentCacheConfig) {
+        let path = config.revm_path(&self.persist_key());
+        if let Some(bytes) = crate::persistent_cache::read_capped(&path, config.max_bytes) {
+            match serde_json::from_slice::<RevmSnapshot>(&bytes) {
+                Ok(snap) if snap.version == SNAPSHOT_VERSION => {
+                    let accounts = snap.accounts.len();
+                    let slots: usize = snap.accounts.iter().map(|a| a.storage.len()).sum();
+                    self.block = snap.block;
+                    self.deployed = snap.deployed.as_deref().and_then(parse_address);
+                    self.restored_block_hash =
+                        crate::persistent_cache::unhex(&snap.block_hash)
+                            .filter(|b| b.len() == 32)
+                            .map(|b| B256::from_slice(&b));
+                    self.slot_attribution = snap
+                        .slot_attribution
+                        .clone()
+                        .into_iter()
+                        .filter_map(|(pool, slots)| {
+                            let pool = parse_b256(&pool)?;
+                            let slots: HashSet<(Address, U256)> = slots
+                                .into_iter()
+                                .filter_map(|(a, s)| Some((parse_address(&a)?, parse_u256(&s)?)))
+                                .collect();
+                            Some((pool, slots))
+                        })
+                        .collect();
+                    self.warm = Some(snap.into_cache());
+                    self.restored_pending = true;
+                    tracing::info!(
+                        "revm persistent cache: loaded snapshot block={} accounts={} slots={} from {}",
+                        self.block, accounts, slots, path.display()
+                    );
+                }
+                Ok(snap) => tracing::warn!(
+                    "revm persistent cache: snapshot version {} != {SNAPSHOT_VERSION}, ignoring",
+                    snap.version
+                ),
+                Err(e) => tracing::warn!("revm persistent cache: corrupt snapshot ignored: {e}"),
+            }
+        }
+        self.persist = Some(config);
+    }
+
+    #[cfg(feature = "persistent-cache")]
+    fn persist_key(&self) -> String {
+        crate::persistent_cache::fnv_key(&[&self.init_code])
+    }
+
+    /// Rewrite the snapshot after a batch (new block only). Best-effort:
+    /// failures log and never fail validation.
+    #[cfg(feature = "persistent-cache")]
+    fn persist_snapshot(&mut self, block: u64, block_hash: Option<B256>) {
+        let Some(config) = &self.persist else { return };
+        if block == self.last_saved_block {
+            return;
+        }
+        let Some(warm) = &self.warm else { return };
+        let Some(block_hash) = block_hash else {
+            tracing::warn!("revm persistent cache: no block hash, skipping save");
+            return;
+        };
+        let snap = RevmSnapshot::from_cache(
+            warm,
+            block,
+            block_hash,
+            self.deployed,
+            &self.slot_attribution,
+        );
+        let path = config.revm_path(&self.persist_key());
+        match serde_json::to_vec(&snap)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| {
+                crate::persistent_cache::write_atomic(&path, &bytes, config.max_bytes)
+                    .map_err(|e| e.to_string())
+            }) {
+            Ok(n) => {
+                self.last_saved_block = block;
+                tracing::info!(
+                    "revm persistent cache: saved block={} accounts={} bytes={} to {}",
+                    block, snap.accounts.len(), n, path.display()
+                );
+            }
+            Err(e) => tracing::warn!("revm persistent cache: save failed: {e}"),
+        }
     }
 
     /// Validate `calldatas` against the in-revm router at `block`. `evict` is
@@ -1334,6 +1579,11 @@ impl RevmValidator {
         let mut evicted: Vec<EvictedAccount> = Vec::new();
         let mut eviction_stats = EvictionStats::default();
         match evict {
+            // Restored snapshot: handled after provider setup below
+            // (hash/age check + refetch every slot). Caller invalidation is
+            // subsumed — all accounts are evicted and refetched anyway.
+            #[cfg(feature = "persistent-cache")]
+            _ if self.restored_pending => {}
             None => {
                 self.warm = None; // full refresh — re-warm everything
                 self.deployed = None; // router was in the warm cache; re-deploy
@@ -1369,6 +1619,65 @@ impl RevmValidator {
         let client = crate::build_rpc_client(&urls).await;
         let provider = ProviderBuilder::new().connect_client(client);
         let prefetch_provider = provider.clone();
+        // Snapshot block hash, fetched before the !Send evm exists so the
+        // post-batch save can stay synchronous.
+        #[cfg(feature = "persistent-cache")]
+        let persist_block_hash: Option<B256> = if self.persist.is_some()
+            && block != self.last_saved_block
+        {
+            use alloy_provider::Provider as _;
+            match prefetch_provider.get_block_by_number(block.into()).await {
+                Ok(Some(b)) => Some(b.header.hash),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        // Restored snapshot freshness: verify age + block hash, then evict
+        // every account into the refetch path (values refetched at `block`;
+        // only bytecode + slot set survive). Any doubt drops the snapshot.
+        #[cfg(feature = "persistent-cache")]
+        if self.restored_pending {
+            use alloy_provider::Provider as _;
+            self.restored_pending = false;
+            let max_age = self.persist.as_ref().map(|c| c.max_age_blocks).unwrap_or(0);
+            let age = block.saturating_sub(warm_block);
+            let hash_ok = match (self.restored_block_hash, warm_block) {
+                (Some(expected), b) if b > 0 && block >= b => {
+                    matches!(
+                        prefetch_provider.get_block_by_number(b.into()).await,
+                        Ok(Some(blk)) if blk.header.hash == expected
+                    )
+                }
+                _ => false,
+            };
+            if block < warm_block || age > max_age || !hash_ok {
+                tracing::warn!(
+                    "revm persistent cache: dropping restored snapshot (warm_block={} fork_block={} age={} max_age={} hash_ok={})",
+                    warm_block, block, age, max_age, hash_ok
+                );
+                self.warm = None;
+                self.deployed = None;
+                self.slot_attribution.clear();
+            } else if let Some(cache) = &mut self.warm {
+                let accounts: Vec<_> = cache.accounts.drain().collect();
+                let n_slots: usize = accounts.iter().map(|(_, a)| a.storage.len()).sum();
+                tracing::info!(
+                    "revm persistent cache: restoring {} accounts / {} slots from block {} (age {}), refetching values at {}",
+                    accounts.len(), n_slots, warm_block, age, block
+                );
+                evicted = accounts
+                    .into_iter()
+                    .map(|(address, acc)| EvictedAccount {
+                        address,
+                        info: acc.info(),
+                        extsload: acc.storage.len() > 1000,
+                        slots: acc.storage.keys().copied().collect(),
+                    })
+                    .collect();
+            }
+            self.restored_block_hash = None;
+        }
         let alloy_db = WrapDatabaseAsync::new(AlloyDB::new(provider, block.into()))
             .ok_or("revm AlloyDB needs a tokio runtime")?;
         let fetch_counters = Arc::new(DbCounters::default());
@@ -1740,6 +2049,9 @@ impl RevmValidator {
                 }
             }
             self.warm = Some(merged);
+            drop(evm); // !Send; must not live across the persist await
+            #[cfg(feature = "persistent-cache")]
+            self.persist_snapshot(block, persist_block_hash);
             return Ok(out);
         }
         let mut out = Vec::with_capacity(calldatas.len());
@@ -1869,7 +2181,12 @@ impl RevmValidator {
             self.slot_attribution.entry(pool_id).or_default().extend(slots);
         }
         // Reclaim the (now warmer) cache for the next call.
-        self.warm = Some(evm.ctx.journaled_state.database.inner.cache);
+        self.warm = Some(std::mem::take(
+            &mut evm.ctx.journaled_state.database.inner.cache,
+        ));
+        drop(evm); // !Send; must not live across the persist await
+        #[cfg(feature = "persistent-cache")]
+        self.persist_snapshot(block, persist_block_hash);
         Ok(out)
     }
 }
@@ -2091,6 +2408,40 @@ mod tests {
         let tok_evicted = evicted.iter().find(|a| a.address == token).unwrap();
         assert!(!tok_evicted.extsload);
         assert_eq!(tok_evicted.slots.len(), 1);
+    }
+
+    #[cfg(feature = "persistent-cache")]
+    #[test]
+    fn snapshot_roundtrip_preserves_accounts_slots_and_code() {
+        use revm::database::DbAccount;
+        let token = Address::repeat_byte(0x11);
+        let mut cache = Cache::default();
+        let code = Bytecode::new_raw(vec![0x60, 0x00, 0x60, 0x00].into());
+        let hash = code.hash_slow();
+        cache.contracts.insert(hash, code);
+        let mut info = AccountInfo::default();
+        info.balance = U256::from(12345u64);
+        info.nonce = 7;
+        info.code_hash = hash;
+        let mut acc = DbAccount::from(info);
+        acc.storage.insert(U256::from(3u64), U256::from(999u64));
+        cache.accounts.insert(token, acc);
+        let snap = RevmSnapshot::from_cache(
+            &cache,
+            100,
+            B256::repeat_byte(0xab),
+            Some(Address::repeat_byte(0x22)),
+            &SlotAttribution::default(),
+        );
+        let bytes = serde_json::to_vec(&snap).unwrap();
+        let snap2: RevmSnapshot = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(snap2.block, 100);
+        let restored = snap2.into_cache();
+        let acc = &restored.accounts[&token];
+        assert_eq!(acc.info.balance, U256::from(12345u64));
+        assert_eq!(acc.info.nonce, 7);
+        assert_eq!(acc.storage[&U256::from(3u64)], U256::from(999u64));
+        assert!(restored.contracts.contains_key(&hash));
     }
 
     #[test]

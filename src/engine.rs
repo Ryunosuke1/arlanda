@@ -96,7 +96,7 @@ mod v4_events {
 }
 
 /// Supported blockchain networks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Chain {
     Ethereum,
     Arbitrum,
@@ -1038,6 +1038,97 @@ pub struct Engine<P: Provider + Clone + 'static> {
     /// validation calldatas are executeCyclePrefunded + dealt input, and
     /// the return is input+profit (gross = return - input).
     revm_dragon: bool,
+    #[cfg(feature = "persistent-cache")]
+    persistent_cache: Option<crate::persistent_cache::PersistentCacheConfig>,
+    #[cfg(feature = "persistent-cache")]
+    last_topology_saved_block: std::sync::Mutex<u64>,
+}
+
+/// On-disk topology snapshot (`persistent-cache` feature). Pools are tagged
+/// JSON values; Cosmos pools are excluded (interned denom ids are not
+/// stable across processes) — a topology containing one is not persisted.
+#[cfg(feature = "persistent-cache")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TopologySnapshot {
+    version: u32,
+    chain: Chain,
+    profit_token: String,
+    discovery_targets: usize,
+    block: u64,
+    pools: Vec<(String, serde_json::Value)>,
+}
+
+#[cfg(feature = "persistent-cache")]
+fn pool_to_tagged(pool: &AnyPool) -> Option<(String, serde_json::Value)> {
+    macro_rules! tag {
+        ($name:literal, $p:expr) => {
+            match serde_json::to_value($p) {
+                Ok(v) => Some(($name.to_string(), v)),
+                Err(e) => {
+                    tracing::warn!("persistent cache: pool serialize failed tag={} err={e}", $name);
+                    None
+                }
+            }
+        };
+    }
+    match pool {
+        AnyPool::UniswapV2(p) => tag!("uniswap_v2", p),
+        AnyPool::UniswapV3(p) => tag!("uniswap_v3", p),
+        AnyPool::UniswapV4(p) => tag!("uniswap_v4", p),
+        AnyPool::Curve(p) => tag!("curve", p),
+        AnyPool::Identity(p) => tag!("identity", p),
+        AnyPool::Aave(p) => tag!("aave", p),
+        AnyPool::Sky(p) => tag!("sky", p),
+        AnyPool::VelodromeV1Volatile(p) => tag!("velodrome_v1_volatile", p),
+        AnyPool::VelodromeV1Stable(p) => tag!("velodrome_v1_stable", p),
+        AnyPool::VelodromeV2Volatile(p) => tag!("velodrome_v2_volatile", p),
+        AnyPool::VelodromeV2Stable(p) => tag!("velodrome_v2_stable", p),
+        AnyPool::VelodromeSlipstream(p) => tag!("velodrome_slipstream", p),
+        AnyPool::KlaySwap(p) => tag!("klayswap", p),
+        AnyPool::Balancer(p) => tag!("balancer", p),
+        AnyPool::Liquidation(p) => tag!("liquidation", p),
+        AnyPool::IziSwap(p) => tag!("iziswap", p),
+        AnyPool::Maverick(p) => tag!("maverick", p),
+        AnyPool::LiquidityBook(p) => tag!("liquidity_book", p),
+        AnyPool::Fluid(p) => tag!("fluid", p),
+        AnyPool::PancakeInfinity(p) => tag!("pancake_infinity", p),
+        AnyPool::Linear(p) => tag!("linear", p),
+        AnyPool::Cosmos(_) => None,
+    }
+}
+
+#[cfg(feature = "persistent-cache")]
+fn pool_from_tagged(tag: &str, v: serde_json::Value) -> Option<AnyPool> {
+    use crate::pools::*;
+    macro_rules! untag {
+        ($t:ty, $variant:expr) => {
+            serde_json::from_value::<$t>(v).ok().map($variant)
+        };
+    }
+    match tag {
+        "uniswap_v2" => untag!(UniswapV2Pool, AnyPool::UniswapV2),
+        "uniswap_v3" => untag!(UniswapV3Pool, AnyPool::UniswapV3),
+        "uniswap_v4" => untag!(UniswapV4Pool, AnyPool::UniswapV4),
+        "curve" => untag!(CurvePool, AnyPool::Curve),
+        "identity" => untag!(IdentityPool, AnyPool::Identity),
+        "aave" => untag!(AavePool, AnyPool::Aave),
+        "sky" => untag!(SkyPool, AnyPool::Sky),
+        "velodrome_v1_volatile" => untag!(VelodromeV1VolatilePool, AnyPool::VelodromeV1Volatile),
+        "velodrome_v1_stable" => untag!(VelodromeV1StablePool, AnyPool::VelodromeV1Stable),
+        "velodrome_v2_volatile" => untag!(VelodromeV2VolatilePool, AnyPool::VelodromeV2Volatile),
+        "velodrome_v2_stable" => untag!(VelodromeV2StablePool, AnyPool::VelodromeV2Stable),
+        "velodrome_slipstream" => untag!(VelodromeSlipstreamPool, AnyPool::VelodromeSlipstream),
+        "klayswap" => untag!(KlaySwapPool, AnyPool::KlaySwap),
+        "balancer" => untag!(BalancerPool, AnyPool::Balancer),
+        "liquidation" => untag!(LiquidationPool, AnyPool::Liquidation),
+        "iziswap" => untag!(IziSwapPool, AnyPool::IziSwap),
+        "maverick" => untag!(MaverickPool, AnyPool::Maverick),
+        "liquidity_book" => untag!(LiquidityBookPool, AnyPool::LiquidityBook),
+        "fluid" => untag!(FluidPool, AnyPool::Fluid),
+        "pancake_infinity" => untag!(PancakeInfinityPool, AnyPool::PancakeInfinity),
+        "linear" => untag!(LinearPool, AnyPool::Linear),
+        _ => None,
+    }
 }
 
 impl<P: Provider + Clone + 'static> Engine<P> {
@@ -1050,6 +1141,10 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             validation_router: None,
             revm_validator: None,
             revm_dragon: false,
+            #[cfg(feature = "persistent-cache")]
+            persistent_cache: None,
+            #[cfg(feature = "persistent-cache")]
+            last_topology_saved_block: std::sync::Mutex::new(0),
         }
     }
 
@@ -1060,9 +1155,143 @@ impl<P: Provider + Clone + 'static> Engine<P> {
     /// deployed *inside revm*, so this works against a raw RPC with no fork and no
     /// real on-chain deployment.
     pub fn set_revm_validation(&mut self, rpc_url: String, router_init_code: Vec<u8>) {
-        self.revm_validator = Some(tokio::sync::Mutex::new(
-            crate::revm_sim::RevmValidator::new(rpc_url, router_init_code),
-        ));
+        #[allow(unused_mut)]
+        let mut validator = crate::revm_sim::RevmValidator::new(rpc_url, router_init_code);
+        #[cfg(feature = "persistent-cache")]
+        if let Some(config) = &self.persistent_cache {
+            validator.set_persistence(config.clone());
+        }
+        self.revm_validator = Some(tokio::sync::Mutex::new(validator));
+    }
+
+    /// Enable optional on-disk persistence (`persistent-cache` feature):
+    /// the revm warm cache and the discovered pool topology are snapshotted
+    /// to `config.dir` and restored on the next start, so a restart does
+    /// not pay full discovery + cold state fetch. Restored revm slots are
+    /// always refetched at the fork block; restored topology is caught up
+    /// via the incremental log refresh. Call before or after
+    /// `set_revm_validation` — either order works.
+    #[cfg(feature = "persistent-cache")]
+    pub fn set_persistent_cache(
+        &mut self,
+        config: crate::persistent_cache::PersistentCacheConfig,
+    ) {
+        if let Some(validator) = &self.revm_validator {
+            if let Ok(mut v) = validator.try_lock() {
+                v.set_persistence(config.clone());
+            }
+        }
+        self.persistent_cache = Some(config);
+    }
+
+    #[cfg(feature = "persistent-cache")]
+    fn topology_key(&self, chain: Chain, profit_token: TokenId) -> String {
+        crate::persistent_cache::fnv_key(&[
+            format!("{chain:?}").as_bytes(),
+            format!("{profit_token:?}").as_bytes(),
+            self.discovery_targets.len().to_string().as_bytes(),
+        ])
+    }
+
+    /// Load a persisted topology if present, matching, and within
+    /// `max_age_blocks` of `head`. Reserves are as of the snapshot block;
+    /// the caller's incremental log refresh / WS catch-up brings them
+    /// current, exactly as after a disconnect.
+    #[cfg(feature = "persistent-cache")]
+    fn load_topology_snapshot(
+        &self,
+        chain: Chain,
+        profit_token: TokenId,
+        head: u64,
+    ) -> Option<(Vec<AnyPool>, u64)> {
+        let config = self.persistent_cache.as_ref()?;
+        let path = config.topology_path(&self.topology_key(chain, profit_token));
+        let bytes = crate::persistent_cache::read_capped(&path, config.max_bytes)?;
+        let snap: TopologySnapshot = serde_json::from_slice(&bytes)
+            .map_err(|e| tracing::warn!("persistent cache: corrupt topology snapshot ignored: {e}"))
+            .ok()?;
+        if snap.version != 1
+            || snap.chain != chain
+            || snap.profit_token != format!("{profit_token:?}")
+            || snap.discovery_targets != self.discovery_targets.len()
+            || snap.block > head
+            || head - snap.block > config.max_age_blocks
+        {
+            tracing::warn!(
+                "persistent cache: topology snapshot rejected (block={} head={} max_age={})",
+                snap.block, head, config.max_age_blocks
+            );
+            return None;
+        }
+        let pools: Option<Vec<AnyPool>> = snap
+            .pools
+            .into_iter()
+            .map(|(tag, v)| pool_from_tagged(&tag, v))
+            .collect();
+        let pools = pools?;
+        tracing::info!(
+            "persistent cache: restored topology {} pools at block {} (head {}, age {})",
+            pools.len(), snap.block, head, head - snap.block
+        );
+        Some((pools, snap.block))
+    }
+
+    /// Restore persisted topology into incremental state if none exists.
+    /// Returns true when restored (discovery can be skipped; the caller's
+    /// log refresh / WS catch-up from `last_block` restores freshness).
+    #[cfg(feature = "persistent-cache")]
+    async fn try_restore_topology(&self, chain: Chain, profit_token: TokenId) -> bool {
+        if self.persistent_cache.is_none() {
+            return false;
+        }
+        if self.incremental.lock().await.topology.is_some() {
+            return false;
+        }
+        let Ok(head) = self.enumerator.provider.get_block_number().await else {
+            return false;
+        };
+        let Some((pools, block)) = self.load_topology_snapshot(chain, profit_token, head) else {
+            return false;
+        };
+        let mut state = self.incremental.lock().await;
+        state.topology = Some(pools);
+        state.last_block = Some(block);
+        true
+    }
+
+    #[cfg(feature = "persistent-cache")]
+    fn save_topology_snapshot(&self, chain: Chain, profit_token: TokenId, pools: &[AnyPool], block: u64) {
+        let Some(config) = &self.persistent_cache else { return };
+        {
+            let mut last = self.last_topology_saved_block.lock().unwrap();
+            if block < *last + 500 {
+                return;
+            }
+            *last = block;
+        }
+        let Some(tagged): Option<Vec<_>> = pools.iter().map(pool_to_tagged).collect() else {
+            tracing::warn!("persistent cache: topology not persisted (Cosmos pool or serialize failure)");
+            return;
+        };
+        let snap = TopologySnapshot {
+            version: 1,
+            chain,
+            profit_token: format!("{profit_token:?}"),
+            discovery_targets: self.discovery_targets.len(),
+            block,
+            pools: tagged,
+        };
+        let path = config.topology_path(&self.topology_key(chain, profit_token));
+        match serde_json::to_vec(&snap).map_err(|e| e.to_string()).and_then(|bytes| {
+            crate::persistent_cache::write_atomic(&path, &bytes, config.max_bytes)
+                .map_err(|e| e.to_string())
+        }) {
+            Ok(n) => tracing::info!(
+                "persistent cache: saved topology {} pools block={} bytes={}",
+                pools.len(), block, n
+            ),
+            Err(e) => tracing::warn!("persistent cache: topology save failed: {e}"),
+        }
     }
 
     /// Dragon variant of revm validation for chains without a V4
@@ -1132,7 +1361,9 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         chain: Chain,
         profit_token: TokenId,
     ) -> Result<RouteReport, ArlandaError> {
-        // 1. Topology: discover once, then reuse.
+        // 1. Topology: discover once, then reuse (or restore persisted).
+        #[cfg(feature = "persistent-cache")]
+        self.try_restore_topology(chain, profit_token).await;
         {
             let state = self.incremental.lock().await;
             if state.topology.is_none() {
@@ -1216,6 +1447,9 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             let mut state = self.incremental.lock().await;
             state.topology = Some(topology.clone());
             state.last_block = Some(new_block);
+            drop(state);
+            #[cfg(feature = "persistent-cache")]
+            self.save_topology_snapshot(chain, profit_token, &topology, new_block);
         }
 
         // Pools are already refreshed → RefreshMode::Skip.
@@ -1232,6 +1466,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
     /// signal. Monitor-only — computes nothing on-chain, submits nothing.
     pub async fn analytic_tick(&self, chain: Chain, profit_token: TokenId) -> AnalyticTick {
         // Ensure the topology exists (first call discovers; WS keeps it fresh after).
+        #[cfg(feature = "persistent-cache")]
+        self.try_restore_topology(chain, profit_token).await;
         {
             let state = self.incremental.lock().await;
             if state.topology.is_none() {
@@ -1631,6 +1867,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
     ) -> Result<tokio::task::JoinHandle<()>, ArlandaError>
     {
         // Ensure topology exists + is fully refreshed before streaming deltas.
+        #[cfg(feature = "persistent-cache")]
+        self.try_restore_topology(chain, profit_token).await;
         {
             let need_init = { self.incremental.lock().await.topology.is_none() };
             if need_init {
@@ -1645,6 +1883,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                     .get_block_number()
                     .await
                     .map_err(|e| ArlandaError::RpcError(format!("get_block_number: {}", e)))?;
+                #[cfg(feature = "persistent-cache")]
+                self.save_topology_snapshot(chain, profit_token, &topo, blk);
                 let mut state = self.incremental.lock().await;
                 state.topology = Some(topo);
                 state.last_block = Some(blk);

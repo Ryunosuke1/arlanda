@@ -54,7 +54,7 @@ sol! {
 const IZI_LOW_PT: i32 = -799_999;
 const IZI_HIGH_PT: i32 = 799_999;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct IziSwapPool {
     pub chain: Chain,
     pub id: Address,

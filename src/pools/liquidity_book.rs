@@ -138,14 +138,14 @@ pub fn lb_fee_ppm(
 }
 
 /// One fetched bin (non-empty bins only are stored).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct LbBin {
     pub id: u32,
     pub reserve_x: u128,
     pub reserve_y: u128,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LiquidityBookPool {
     pub chain: Chain,
     pub id: Address,
