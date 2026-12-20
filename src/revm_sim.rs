@@ -440,13 +440,181 @@ fn evict_from_cache(
     (out, stats)
 }
 
+/// General (non-extsload) refetch reads per JSON-RPC batch request
+/// (`REVM_FETCH_CHUNK`, default 100; `1` disables batching = legacy
+/// one-request-per-read). Multicall3 cannot read another contract's
+/// storage, so slot/balance/nonce reads batch at the JSON-RPC layer
+/// instead: one HTTP round-trip per chunk rather than per read.
+/// Providers that reject batches (measured: drpc HTTP 400, official
+/// Unichain 413) fall back to individual reads for that chunk.
+fn fetch_chunk() -> usize {
+    parse_fetch_chunk(std::env::var("REVM_FETCH_CHUNK").ok().as_deref())
+}
+
+fn parse_fetch_chunk(raw: Option<&str>) -> usize {
+    match raw {
+        None => 100,
+        Some(s) => s.trim().parse::<usize>().unwrap_or(100).clamp(1, 1000),
+    }
+}
+
+/// One refetch read. `Extsload` is already an on-chain batch; the rest
+/// are single JSON-RPC methods grouped into batch requests by chunk.
+enum Read {
+    Extsload(Address, Vec<U256>),
+    Slot(Address, U256),
+    Balance(Address),
+    Nonce(Address),
+}
+
+impl Read {
+    /// JSON-RPC method + params for the general (batchable) reads.
+    fn rpc_params(&self, block: u64) -> Option<(&'static str, serde_json::Value)> {
+        let block_hex = format!("0x{block:x}");
+        match self {
+            Read::Extsload(..) => None,
+            Read::Slot(addr, slot) => Some((
+                "eth_getStorageAt",
+                serde_json::json!([format!("{addr:#x}"), format!("0x{slot:x}"), block_hex]),
+            )),
+            Read::Balance(addr) => Some((
+                "eth_getBalance",
+                serde_json::json!([format!("{addr:#x}"), block_hex]),
+            )),
+            Read::Nonce(addr) => Some((
+                "eth_getTransactionCount",
+                serde_json::json!([format!("{addr:#x}"), block_hex]),
+            )),
+        }
+    }
+}
+
+fn parse_hex_u256(v: &serde_json::Value) -> Result<U256, String> {
+    let s = v.as_str().ok_or_else(|| format!("non-string rpc result: {v}"))?;
+    let hex = s.strip_prefix("0x").unwrap_or(s);
+    if hex.is_empty() {
+        return Ok(U256::ZERO);
+    }
+    U256::from_str_radix(hex, 16).map_err(|e| e.to_string())
+}
+
+/// Execute one read individually (extsload, batch-disabled, or fallback).
+async fn execute_read<P>(
+    provider: &P,
+    read: &Read,
+    block_id: alloy::eips::BlockId,
+) -> Result<Vec<U256>, String>
+where
+    P: alloy_provider::Provider + Clone + Send + Sync + 'static,
+{
+    match read {
+        Read::Extsload(addr, slots) => {
+            let keys: Vec<B256> =
+                slots.iter().map(|s| B256::from(s.to_be_bytes::<32>())).collect();
+            IExtsload::new(*addr, provider)
+                .extsload(keys)
+                .block(block_id)
+                .call()
+                .await
+                .map(|vals| vals.into_iter().map(|v| U256::from_be_bytes(v.0)).collect())
+                .map_err(|e| e.to_string())
+        }
+        Read::Slot(addr, slot) => provider
+            .get_storage_at(*addr, *slot)
+            .block_id(block_id)
+            .await
+            .map(|v| vec![v])
+            .map_err(|e| e.to_string()),
+        Read::Balance(addr) => provider
+            .get_balance(*addr)
+            .block_id(block_id)
+            .await
+            .map(|v| vec![v])
+            .map_err(|e| e.to_string()),
+        Read::Nonce(addr) => provider
+            .get_transaction_count(*addr)
+            .block_id(block_id)
+            .await
+            .map(|v| vec![U256::from(v)])
+            .map_err(|e| e.to_string()),
+    }
+}
+
+/// Execute a group of reads: a lone extsload / single read goes direct;
+/// 2+ general reads go as one JSON-RPC batch request. Any batch-level
+/// failure (provider rejects batches, transport error) falls back to
+/// individual reads so a batch-hostile endpoint degrades to the old
+/// behaviour instead of losing the whole chunk.
+async fn execute_group<P>(
+    provider: &P,
+    group: Vec<Read>,
+    block: u64,
+    block_id: alloy::eips::BlockId,
+) -> Vec<(Read, Result<Vec<U256>, String>)>
+where
+    P: alloy_provider::Provider + Clone + Send + Sync + 'static,
+{
+    if group.len() < 2 || group.iter().any(|r| r.rpc_params(block).is_none()) {
+        let mut out = Vec::with_capacity(group.len());
+        for read in group {
+            let res = execute_read(provider, &read, block_id).await;
+            out.push((read, res));
+        }
+        return out;
+    }
+    let mut batch = alloy_rpc_client::BatchRequest::new(provider.client());
+    let mut waiters = Vec::with_capacity(group.len());
+    for read in &group {
+        let (method, params) = read.rpc_params(block).expect("general read");
+        match batch.add_call::<serde_json::Value, serde_json::Value>(method, &params) {
+            Ok(w) => waiters.push(w),
+            Err(e) => {
+                tracing::debug!("revm refetch batch build failed ({e}); individual fallback");
+                let mut out = Vec::with_capacity(group.len());
+                for read in group {
+                    let res = execute_read(provider, &read, block_id).await;
+                    out.push((read, res));
+                }
+                return out;
+            }
+        }
+    }
+    match batch.await {
+        Ok(()) => {
+            let mut out = Vec::with_capacity(group.len());
+            for (read, waiter) in group.into_iter().zip(waiters) {
+                let res = waiter
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|v| parse_hex_u256(&v).map(|x| vec![x]));
+                out.push((read, res));
+            }
+            out
+        }
+        Err(e) => {
+            tracing::debug!(
+                "revm refetch batch of {} rejected ({e}); individual fallback",
+                group.len()
+            );
+            let mut out = Vec::with_capacity(group.len());
+            for read in group {
+                let res = execute_read(provider, &read, block_id).await;
+                out.push((read, res));
+            }
+            out
+        }
+    }
+}
+
 /// Refetch evicted accounts' previously-cached slots at `block`, in
 /// parallel, and return seedable `(address, info, [(slot, value)])`.
 /// PoolManager storage goes through batched `extsload` (hundreds of slots
-/// per call); other accounts use bounded-concurrency `eth_getStorageAt`
-/// (`REVM_PREFETCH_CONCURRENCY`, default 8 — higher parallelism through the
-/// FallbackLayer just duplicates load onto throttled endpoints; measured
-/// 99/99 reads timing out at concurrency 32 on Unichain). The whole refetch
+/// per call); other accounts' slot/balance/nonce reads go through
+/// JSON-RPC batch requests of `REVM_FETCH_CHUNK` reads (default 100),
+/// with bounded chunk concurrency (`REVM_PREFETCH_CONCURRENCY`, default
+/// 8 — higher parallelism through the FallbackLayer just duplicates
+/// load onto throttled endpoints; measured 99/99 reads timing out at
+/// concurrency 32 on Unichain). The whole refetch
 /// is deadline-bounded (`REVM_PREFETCH_TIMEOUT_SECS`, default 15): whatever
 /// has not landed by then stays unseeded. Balance/nonce are re-read;
 /// code/code_hash are kept from the evicted entry (contract code is
@@ -474,12 +642,6 @@ where
         .unwrap_or(if evicted.len() > 200 { 32 } else { 8 });
 
     // Flatten storage reads: extsload chunks for PMs, single reads otherwise.
-    enum Read {
-        Extsload(Address, Vec<U256>),
-        Slot(Address, U256),
-        Balance(Address),
-        Nonce(Address),
-    }
     let mut reads: Vec<Read> = Vec::new();
     let mut infos: std::collections::HashMap<Address, AccountInfo> = Default::default();
     for acc in &evicted {
@@ -513,60 +675,48 @@ where
         },
         Err(_) => Some(Duration::from_secs(10)),
     };
+    // Group general reads into JSON-RPC batch chunks; extsload reads are
+    // already batched on-chain and stay single items.
+    let chunk_size = fetch_chunk();
+    let mut groups: Vec<Vec<Read>> = Vec::new();
+    let mut general: Vec<Read> = Vec::new();
+    for read in reads {
+        match read {
+            Read::Extsload(..) => groups.push(vec![read]),
+            _ => general.push(read),
+        }
+    }
+    let general_chunks = general.len().div_ceil(chunk_size);
+    while !general.is_empty() {
+        let take = chunk_size.min(general.len());
+        groups.push(general.drain(..take).collect());
+    }
+    if total_reads > 0 {
+        tracing::debug!(
+            "revm refetch: {} reads in {} groups (fetch_chunk={}, general_chunks={})",
+            total_reads, groups.len(), chunk_size, general_chunks
+        );
+    }
     let provider = provider.clone();
-    let mut stream = futures::stream::iter(reads)
-        .map(|read| {
+    let mut stream = futures::stream::iter(groups)
+        .map(|group| {
             let provider = provider.clone();
             async move {
-                let fut = async {
-                let out: Result<Vec<U256>, String> = match &read {
-                    Read::Extsload(addr, slots) => {
-                        let keys: Vec<B256> =
-                            slots.iter().map(|s| B256::from(s.to_be_bytes::<32>())).collect();
-                        IExtsload::new(*addr, &provider)
-                            .extsload(keys)
-                            .block(block_id)
-                            .call()
-                            .await
-                            .map(|vals| {
-                                vals.into_iter()
-                                    .map(|v| U256::from_be_bytes(v.0))
-                                    .collect()
-                            })
-                            .map_err(|e| e.to_string())
-                    }
-                    Read::Slot(addr, slot) => provider
-                        .get_storage_at(*addr, *slot)
-                        .block_id(block_id)
-                        .await
-                        .map(|v| vec![v])
-                        .map_err(|e| e.to_string()),
-                    Read::Balance(addr) => provider
-                        .get_balance(*addr)
-                        .block_id(block_id)
-                        .await
-                        .map(|v| vec![v])
-                        .map_err(|e| e.to_string()),
-                    Read::Nonce(addr) => provider
-                        .get_transaction_count(*addr)
-                        .block_id(block_id)
-                        .await
-                        .map(|v| vec![U256::from(v)])
-                        .map_err(|e| e.to_string()),
-                };
-                out
-                };
-                let out = match read_timeout {
+                let fut = execute_group(&provider, group, block, block_id);
+                match read_timeout {
                     Some(t) => match tokio::time::timeout(t, fut).await {
                         Ok(out) => out,
-                        Err(_) => Err(format!("refetch read timeout {:?}", t)),
+                        // Group is consumed by the timed-out future; the
+                        // reads stay unseeded (lazy fallback), counted
+                        // via total_reads - landed.
+                        Err(_) => Vec::new(),
                     },
                     None => fut.await,
-                };
-                (read, out)
+                }
             }
         })
-        .buffer_unordered(concurrency);
+        .buffer_unordered(concurrency)
+        .flat_map(futures::stream::iter);
     let deadline_secs: u64 = std::env::var("REVM_PREFETCH_TIMEOUT_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -2376,6 +2526,32 @@ mod tests {
         assert_eq!(parse_parallel_workers(Some("0")), 1);
         assert_eq!(parse_parallel_workers(Some("999")), 32);
         assert_eq!(parse_parallel_workers(Some("junk")), 16);
+    }
+
+    #[test]
+    fn parse_fetch_chunk_defaults_and_clamps() {
+        assert_eq!(parse_fetch_chunk(None), 100);
+        assert_eq!(parse_fetch_chunk(Some("1")), 1);
+        assert_eq!(parse_fetch_chunk(Some("25")), 25);
+        assert_eq!(parse_fetch_chunk(Some("0")), 1);
+        assert_eq!(parse_fetch_chunk(Some("99999")), 1000);
+        assert_eq!(parse_fetch_chunk(Some("junk")), 100);
+    }
+
+    #[test]
+    fn batch_read_params_and_hex_parse() {
+        let addr = Address::repeat_byte(0xab);
+        let (method, params) = Read::Slot(addr, U256::from(0x2au64)).rpc_params(0x10).unwrap();
+        assert_eq!(method, "eth_getStorageAt");
+        assert_eq!(params[1], "0x2a");
+        assert_eq!(params[2], "0x10");
+        assert!(Read::Extsload(addr, vec![]).rpc_params(1).is_none());
+        assert_eq!(
+            parse_hex_u256(&serde_json::json!("0x2a")).unwrap(),
+            U256::from(42u64)
+        );
+        assert_eq!(parse_hex_u256(&serde_json::json!("0x0")).unwrap(), U256::ZERO);
+        assert!(parse_hex_u256(&serde_json::json!(42)).is_err());
     }
 
     #[test]
