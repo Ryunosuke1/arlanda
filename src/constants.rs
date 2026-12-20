@@ -617,6 +617,9 @@ pub const MONAD_LFJ_V1_ROUTER: Address = address!("4faCe5b0EF2757Ceb9151D14C036A
 pub const MONAD_V4_POOL_MANAGER: Address = address!("188d586Ddcf52439676Ca21A244753fA19F9Ea8e");
 pub const MONAD_V4_QUOTER: Address = address!("a222Dd357A9076d1091Ed6Aa2e16C9742dD26891");
 pub const MONAD_V4_STATE_VIEW: Address = address!("77395F3b2E73aE90843717371294fa97cC419D64");
+/// First-`Initialize` block of the Monad V4 PoolManager. Kept for a bounded
+/// `onchain_v4` scan (see the MONAD_CONFIG entry for why the default route
+/// is GeckoTerminal enumeration instead).
 pub const MONAD_V4_FROM_BLOCK: u64 = 29_255_895;
 
 pub const MONAD_CONFIG: ChainConfig = ChainConfig {
@@ -663,10 +666,19 @@ pub const MONAD_CONFIG: ChainConfig = ChainConfig {
         DexEntry::onchain_v2("octoswap_v2", MONAD_OCTOSWAP_V2_FACTORY).with_router(MONAD_OCTOSWAP_V2_ROUTER),
         DexEntry::onchain_v2("lfj_v1", MONAD_LFJ_V1_FACTORY).with_router(MONAD_LFJ_V1_ROUTER),
         // Uniswap V4 (official deployments list; PM code 24,009B verified
-        // 2026-12-20). Public RPC getLogs cap 100 blocks -> bounded scan
-        // via V4_FROM_BLOCK / keyed RPC, same as X Layer.
-        DexEntry::onchain_v4("uniswap_v4", MONAD_V4_POOL_MANAGER, MONAD_V4_FROM_BLOCK)
-            .with_block_page(100),
+        // 2026-12-20). NOT an Initialize scan: at the public RPC's
+        // 100-block getLogs cap, MONAD_V4_FROM_BLOCK..head (~132M) is
+        // ~1.03M windows, which stalled monad-wmon discovery at 0 ticks
+        // from the Batch 4 merge (2026-12-20) on VM and Mac. GeckoTerminal
+        // enumerates candidates instead (same route as the V3 venues
+        // above); each is admitted only when a reconstructed PoolKey
+        // hashes to the enumerated PoolId. Measured 2026-12-21: 155/200
+        // enumerated pools verified, 98.9% of enumerated reserve USD;
+        // hooked/exotic-key pools are skipped (see
+        // discovery::geckoterminal_v4). A bounded Initialize scan remains
+        // available by switching this entry back to onchain_v4 with
+        // V4_FROM_BLOCK / V4_SCAN_MAX_WINDOWS set.
+        DexEntry::geckoterminal_v4("uniswap_v4", "monad/uniswap-v4-monad", MONAD_V4_POOL_MANAGER),
     ],
 };
 
