@@ -70,7 +70,7 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
     //    detection signal (MEMPOOL_BACKRUN pattern). Monitor-only.
     //  - WS_FULL_VALIDATE=1: old behavior (full validated route per tick).
     //  - WS_CONFIRM_USD=<n>: in fast mode, run ONE full validation to confirm a tick
-    //    whose analytic best clears $n (so you pay the ~110 s only on a real hit).
+    //    whose analytic NET (gas-deducted) best clears $n (so you pay the ~110 s only on a real hit).
     let full_validate = std::env::var("WS_FULL_VALIDATE").map(|v| v == "1" || v == "true").unwrap_or(false);
     let confirm_usd: f64 = std::env::var("WS_CONFIRM_USD").ok().and_then(|s| s.parse().ok()).unwrap_or(f64::INFINITY);
     // Resident operation (WS_TICKS=0 = run until killed): analytic ticks are
@@ -93,7 +93,7 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
     println!(
         "tick mode: {} (WS_FULL_VALIDATE={}, WS_CONFIRM_USD={}, confirm_cooldown={:?}, tick_interval={:?}, full_every_ticks={}, ticks={})",
         if full_validate { "FULL-VALIDATE" } else { "ANALYTIC fast-tick" },
-        full_validate, if confirm_usd.is_finite() { format!("${:.0}", confirm_usd) } else { "off".into() },
+        full_validate, if confirm_usd.is_finite() { format!("${:.2}", confirm_usd) } else { "off".into() },
         confirm_cooldown, tick_interval, full_every,
         if ticks == 0 { "infinite".to_string() } else { ticks.to_string() }
     );
@@ -161,15 +161,21 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
             // (Arc) shows $0.00 and the confirm never fires.
             let price = std::env::var("PROFIT_TOKEN_USD").ok().and_then(|s| s.parse::<f64>().ok())
                 .unwrap_or(if t.profit_token_decimals <= 8 { 1.0 } else { 3000.0 });
-            let usd = t.best_profit_wei / 10f64.powi(t.profit_token_decimals as i32) * price;
+            // Confirm trigger is NET of estimated gas (fees already inside
+            // the analytic figure): at a $0.1 threshold, gross would fire
+            // on cycles gas alone makes unprofitable.
+            let scale = price / 10f64.powi(t.profit_token_decimals as i32);
+            let usd = t.best_profit_wei * scale;
+            let net_usd = t.best_net_profit_wei * scale;
             println!(
-                "Tick {}: ANALYTIC best=${:.2} ({:.0} base-units @ {}dec, {}-leg) | {} cycles, {} profitable | {:?}",
-                i, usd, t.best_profit_wei, t.profit_token_decimals, t.best_cycle_len, t.n_cycles, t.n_profitable, started.elapsed()
+                "Tick {}: ANALYTIC best=${:.2} net=${:.2} (gas ${:.4} @ {} wei/gas, {}-leg) | {} cycles, {} profitable, {} net-profitable | {:?}",
+                i, usd, net_usd, t.best_gas_cost_wei * scale, t.gas_price_wei,
+                t.best_cycle_len, t.n_cycles, t.n_profitable, t.n_net_profitable, started.elapsed()
             );
             let cooldown_ok = last_confirm
                 .map(|t0| t0.elapsed() >= confirm_cooldown)
                 .unwrap_or(true);
-            if usd >= confirm_usd && !t.best_cycle.is_empty() && cooldown_ok {
+            if net_usd >= confirm_usd && !t.best_cycle.is_empty() && cooldown_ok {
                 if validation_in_flight.swap(true, std::sync::atomic::Ordering::SeqCst) {
                     let skipped = confirm_stats.skipped_in_flight
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
@@ -197,7 +203,7 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
                         match engine_c.find_best_route_async(chain, profit_token).await {
                             Ok(r) => {
                                 println!(
-                                    "   ↳ CONFIRM #{} (revm in-process, ${:.0}+ analytic, tick {}): validated cycles={} est_profit={} best_net={} in {:?}",
+                                    "   ↳ CONFIRM #{} (revm in-process, ${:.2}+ analytic net, tick {}): validated cycles={} est_profit={} best_net={} in {:?}",
                                     n, confirm_usd, tick_no, r.instructions.len(),
                                     r.estimated_net_profit, r.best_net_profit, c0.elapsed()
                                 );
@@ -238,7 +244,7 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
                                 let pusd = arlanda::pool::u256_to_f64(profit)
                                     / 10f64.powi(t.profit_token_decimals as i32) * price;
                                 println!(
-                                    "   ↳ CONFIRM (EraVM sidecar, ${:.0}+ analytic): in={} out={} REAL profit={} base-units (~${:.2}) in {:?}",
+                                    "   ↳ CONFIRM (EraVM sidecar, ${:.2}+ analytic net): in={} out={} REAL profit={} base-units (~${:.2}) in {:?}",
                                     confirm_usd, inp, out, profit, pusd, c0.elapsed()
                                 );
                             }
