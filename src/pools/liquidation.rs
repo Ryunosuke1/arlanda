@@ -19,7 +19,7 @@ use crate::errors::ArlandaError;
 /// Which lending protocol a liquidation leg belongs to — selects the execution call
 /// shape (Aave/Spark `liquidationCall`, Morpho `liquidate`, Compound `buyCollateral`,
 /// Venus `liquidateBorrow`). The contract address is resolved per-chain at execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LiquidationProtocol {
     AaveV3,
     Spark,
@@ -28,7 +28,7 @@ pub enum LiquidationProtocol {
     Venus,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LiquidationPool {
     pub chain: Chain,
     /// Synthetic id for keying/dedup (e.g. truncated keccak(protocol ++ user ++ pair)).

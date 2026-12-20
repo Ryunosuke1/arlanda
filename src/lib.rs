@@ -82,6 +82,8 @@ pub mod constants;
 pub mod registry;
 pub mod mempool;
 pub mod cosmos;
+#[cfg(feature = "persistent-cache")]
+pub mod persistent_cache;
 
 /// Endpoint URL reduced to `scheme://host[:port]` for logging. RPC/subgraph
 /// URLs routinely embed the API key in the path (Alchemy), userinfo, or query
@@ -689,6 +691,9 @@ pub use loop_solver::{LoopSolver, LoopSolverConfig, LoopSolution};
 
 // Engine
 pub use engine::{Engine, BackgroundRouteFinder, CachedRoute, RouteReport, AnalyticTick};
+
+#[cfg(feature = "persistent-cache")]
+pub use persistent_cache::PersistentCacheConfig;
 
 // Discovery
 pub use discovery::{PoolDiscovery, DiscoveryConfig};

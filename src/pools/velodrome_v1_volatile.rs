@@ -14,7 +14,7 @@ sol! {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct VelodromeV1VolatilePool {
     pub chain: Chain,
     pub id: Address,

@@ -120,7 +120,7 @@ pub const ONE_E18: u128 = 1_000_000_000_000_000_000;
 /// encoding. `tokens[0]` is the share/wrapper/aToken side and `tokens[1]`
 /// the underlying/asset side, except PSM/converter legs where the order is
 /// documented per variant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LinearKind {
     /// ERC-4626 vault: tokens = [share, asset], id = vault.
     Erc4626,
@@ -157,7 +157,7 @@ pub enum LinearKind {
 }
 
 /// How the share→asset rate is read on refresh.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LinearRateSource {
     /// Rate is fixed by construction (PSM 1:1 modulo tin/tout, DaiUsds 1:1,
     /// aToken 1:1 nominal). Refresh only updates caps (and PSM fees).
@@ -174,7 +174,7 @@ pub enum LinearRateSource {
     NoArg([u8; 4]),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LinearPool {
     pub chain: Chain,
     /// Unique venue id: vault / wrapper / PSM / converter / aToken address.

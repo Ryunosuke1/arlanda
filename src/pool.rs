@@ -23,7 +23,7 @@ fn astro_contract_id(contract: &str) -> Address {
 
 pub type PoolId = Address;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DexType {
     UniswapV2,
     UniswapV3,
