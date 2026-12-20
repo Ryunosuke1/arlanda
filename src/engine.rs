@@ -1131,6 +1131,14 @@ fn pool_from_tagged(tag: &str, v: serde_json::Value) -> Option<AnyPool> {
     }
 }
 
+
+/// Extra profit-token anchors from `PROFIT_TOKENS` (csv of EVM addresses).
+fn extra_profit_tokens() -> Vec<TokenId> {
+    std::env::var("PROFIT_TOKENS").ok().map(|v| v.split(',')
+        .filter_map(|a| a.trim().parse::<Address>().ok())
+        .map(TokenId::evm).collect()).unwrap_or_default()
+}
+
 impl<P: Provider + Clone + 'static> Engine<P> {
     /// Create a new Engine with the provided JSON-RPC provider.
     pub fn new(provider: P) -> Self {
@@ -1488,7 +1496,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
 
         let sol = crate::loop_solver::LoopSolver::new(
             &pools, profit_token, crate::loop_solver::LoopSolverConfig::from_env(),
-        ).solve();
+        ).with_additional_profit_tokens(extra_profit_tokens()).solve();
 
         let pools_ref = &pools;
         let mut best_profit_wei = 0.0f64;
@@ -1496,7 +1504,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         let mut best_cycle_len = 0usize;
         let mut n_profitable = 0usize;
         let mut best_cycle: Vec<TradeInstruction> = Vec::new();
-        for c in &sol.cycles {
+        for (c, anchor) in sol.cycles.iter().zip(&sol.anchors) {
+            if *anchor != profit_token { continue; }
             if let Some((x, p)) = tx_decomposer::analytic_optimal_input(c, pools_ref) {
                 if p > 0.0 { n_profitable += 1; }
                 if p > best_profit_wei {
@@ -2400,7 +2409,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
 
         let sol = crate::loop_solver::LoopSolver::new(
             &pools, profit_token, crate::loop_solver::LoopSolverConfig::from_env(),
-        ).with_spot_overrides(spot_overrides).solve();
+        ).with_additional_profit_tokens(extra_profit_tokens())
+         .with_spot_overrides(spot_overrides).solve();
         tracing::info!("loop solver produced {} candidate cycles", sol.cycles.len());
 
         // pool_info (DexType + fee per pool) — needed by the router-validation
