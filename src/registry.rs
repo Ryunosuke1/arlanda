@@ -808,7 +808,7 @@ mod tests {
     #[test]
     fn ethereum_config_yields_full_venue_set() {
         let disc = build_discoveries(crate::constants::ETHEREUM_CONFIG.dexes, "k", Chain::Ethereum);
-        assert_eq!(disc.len(), 14);
+        assert_eq!(disc.len(), 15);
         assert!(matches!(disc[0], AnyDiscovery::UniswapV2(_)));
         assert!(matches!(disc[1], AnyDiscovery::UniswapV3(_)));
         assert!(matches!(disc[2], AnyDiscovery::UniswapV4Onchain(_)));
@@ -818,11 +818,12 @@ mod tests {
         assert!(matches!(disc[6], AnyDiscovery::Sky(_))); // linear mint/redeem
         assert!(matches!(disc[7], AnyDiscovery::CurveFactory(_)));
         assert!(matches!(disc[8], AnyDiscovery::CurveTricryptoFactory(_)));
-        assert!(matches!(disc[9], AnyDiscovery::UniswapV3Factory(_)));   // pancake v3
-        assert!(matches!(disc[10], AnyDiscovery::UniswapV2Factory(_)));  // shibaswap
-        assert!(matches!(disc[11], AnyDiscovery::UniswapV2Factory(_)));  // fraxswap
-        assert!(matches!(disc[12], AnyDiscovery::Fluid(_)));            // fluid dex
-        assert!(matches!(disc[13], AnyDiscovery::SlipstreamOnchain(_))); // aero slipstream
+        assert!(matches!(disc[9], AnyDiscovery::CurveTwocryptoFactory(_))); // twocrypto/FXSwap
+        assert!(matches!(disc[10], AnyDiscovery::UniswapV3Factory(_)));   // pancake v3
+        assert!(matches!(disc[11], AnyDiscovery::UniswapV2Factory(_)));  // shibaswap
+        assert!(matches!(disc[12], AnyDiscovery::UniswapV2Factory(_)));  // fraxswap
+        assert!(matches!(disc[13], AnyDiscovery::Fluid(_)));            // fluid dex
+        assert!(matches!(disc[14], AnyDiscovery::SlipstreamOnchain(_))); // aero slipstream
     }
 
     // Base's V3 family spans three discovery variants: its Uniswap V3 is

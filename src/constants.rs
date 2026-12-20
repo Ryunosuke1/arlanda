@@ -2469,6 +2469,12 @@ pub fn is_deadline_v3_router(router: Address) -> bool {
         LINEA_SUSHI_V3_ROUTER,
         SONIC_SUSHI_V3_ROUTER,
         SCROLL_SUSHI_V3_ROUTER,
+        // Fluxion V3 router (deadline-form exactInputSingle, verified
+        // 2026-12-20 by selector probe: 0x414bf389 reverts 'AS',
+        // 0x04e45aaf reverts empty).
+        MANTLE_FLUXION_V3_ROUTER,
+        // Ramses CL router on Arbitrum (same selector probe 2026-12-20).
+        ARB_RAMSES_CL_ROUTER,
     ]
     .contains(&router)
 }
