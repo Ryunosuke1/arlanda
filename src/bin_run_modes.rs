@@ -14,6 +14,16 @@ use arlanda::token_id::TokenId;
 use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;
 
+/// Confirm-validation counters for the WS resident loop (frequency is the
+/// cost knob once the cooldown is gone, so it is always logged on skips and
+/// numbered on every confirm).
+#[derive(Default)]
+struct ConfirmStats {
+    started: std::sync::atomic::AtomicU64,
+    completed: std::sync::atomic::AtomicU64,
+    skipped_in_flight: std::sync::atomic::AtomicU64,
+}
+
 /// `WS_SUB=1` mode: spawn a real-time Sync/Swap subscription that keeps the
 /// engine's cached topology fresh via push, then solve on the live topology for
 /// a few ticks without per-call refresh.
@@ -31,7 +41,12 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
     // list so reconnects can switch providers.
     let ws_urls = arlanda::resolve_ws_urls();
     let ticks: u64 = std::env::var("WS_TICKS").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
-    let tick_secs: u64 = std::env::var("WS_TICK_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
+    // Tick interval: WS_TICK_MS (sub-second capable) wins over WS_TICK_SECS.
+    let tick_interval = std::env::var("WS_TICK_MS").ok().and_then(|s| s.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or_else(|| Duration::from_secs(
+            std::env::var("WS_TICK_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(3),
+        ));
 
     // Log scheme+host only: WS URLs routinely embed the API key in the path.
     let ws_hosts: Vec<String> = ws_urls
@@ -60,20 +75,26 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
     let confirm_usd: f64 = std::env::var("WS_CONFIRM_USD").ok().and_then(|s| s.parse().ok()).unwrap_or(f64::INFINITY);
     // Resident operation (WS_TICKS=0 = run until killed): analytic ticks are
     // cheap but their best-profit figure is a within-tick upper bound, so a
-    // phantom can clear WS_CONFIRM_USD every tick. The cooldown bounds full
-    // validations triggered that way; WS_FULL_VALIDATE_EVERY_TICKS additionally
-    // forces a periodic full validation regardless of the analytic signal, so
-    // depth-ranked candidates below the analytic winner still get validated.
+    // phantom can clear WS_CONFIRM_USD every tick. There is NO confirm
+    // cooldown by default (user direction 2026-12-20: catch ~1-minute
+    // distortions; the revm validation itself is the phantom filter).
+    // WS_CONFIRM_COOLDOWN_SECS remains as an opt-in throttle. Overlap is
+    // prevented instead: at most one validation (confirm or periodic full)
+    // runs at a time, analytic ticks keep flowing while it runs, and
+    // triggers that arrive during a validation are skipped and counted.
+    // WS_FULL_VALIDATE_EVERY_TICKS additionally forces a periodic full
+    // validation regardless of the analytic signal, so depth-ranked
+    // candidates below the analytic winner still get validated.
     let confirm_cooldown = Duration::from_secs(
-        std::env::var("WS_CONFIRM_COOLDOWN_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(300),
+        std::env::var("WS_CONFIRM_COOLDOWN_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
     );
     let full_every: u64 = std::env::var("WS_FULL_VALIDATE_EVERY_TICKS")
         .ok().and_then(|s| s.parse().ok()).unwrap_or(0);
     println!(
-        "tick mode: {} (WS_FULL_VALIDATE={}, WS_CONFIRM_USD={}, confirm_cooldown={:?}, full_every_ticks={}, ticks={})",
+        "tick mode: {} (WS_FULL_VALIDATE={}, WS_CONFIRM_USD={}, confirm_cooldown={:?}, tick_interval={:?}, full_every_ticks={}, ticks={})",
         if full_validate { "FULL-VALIDATE" } else { "ANALYTIC fast-tick" },
         full_validate, if confirm_usd.is_finite() { format!("${:.0}", confirm_usd) } else { "off".into() },
-        confirm_cooldown, full_every,
+        confirm_cooldown, tick_interval, full_every,
         if ticks == 0 { "infinite".to_string() } else { ticks.to_string() }
     );
 
@@ -83,13 +104,25 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
     let mut eravm: Option<arlanda::eravm_client::EravmClient> = None;
 
     let mut last_confirm: Option<std::time::Instant> = None;
+    // One validation at a time (confirm or periodic full). Confirm runs in a
+    // spawned task so analytic ticks are not blocked behind a multi-second
+    // revm validation; triggers during a validation are skipped + counted.
+    let validation_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let confirm_stats = Arc::new(ConfirmStats::default());
     let mut i: u64 = 0;
     loop {
         i += 1;
         if ticks > 0 && i > ticks { break; }
         let started = std::time::Instant::now();
         let periodic_full = full_every > 0 && i % full_every == 0;
-        if full_validate || periodic_full {
+        if (full_validate || periodic_full)
+            && validation_in_flight.swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            // A confirm validation is still running; do not stack a second
+            // validation on the revm cache. Next periodic tick retries.
+            confirm_stats.skipped_in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            println!("Tick {}: full validation skipped (validation in flight)", i);
+        } else if full_validate || periodic_full {
             match engine.find_best_route_async(chain, profit_token).await {
                 Ok(report) => {
                     println!(
@@ -119,6 +152,7 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
                 }
                 Err(e) => println!("Tick {}: {} (in {:?})", i, e, started.elapsed()),
             }
+            validation_in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
         } else {
             let t = engine.analytic_tick(chain, profit_token).await;
             // Chain-correct USD: scale by the profit token's real decimals (18 WETH,
@@ -136,30 +170,57 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
                 .map(|t0| t0.elapsed() >= confirm_cooldown)
                 .unwrap_or(true);
             if usd >= confirm_usd && !t.best_cycle.is_empty() && cooldown_ok {
-                last_confirm = Some(std::time::Instant::now());
-                let c0 = std::time::Instant::now();
-                if engine.has_revm_validator() {
-                    // EVM chain (Ethereum/Arc/Base/…): confirm in-process via revm — the
-                    // full revm-validated route (exact contract math, no per-leg RPC, no
-                    // sidecar). This is what makes the WS fast-tick usable on Ethereum.
-                    match engine.find_best_route_async(chain, profit_token).await {
-                        Ok(r) => {
-                            println!(
-                                "   ↳ CONFIRM (revm in-process, ${:.0}+ analytic): validated cycles={} est_profit={} in {:?}",
-                                confirm_usd, r.instructions.len(), r.estimated_net_profit, c0.elapsed()
-                            );
-                            if !r.estimated_net_profit.is_zero() {
+                if validation_in_flight.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    let skipped = confirm_stats.skipped_in_flight
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    println!(
+                        "   ↳ CONFIRM skipped (validation in flight; skipped_total={}, confirms_total={})",
+                        skipped,
+                        confirm_stats.started.load(std::sync::atomic::Ordering::Relaxed),
+                    );
+                } else if engine.has_revm_validator() {
+                    // EVM chain: confirm in-process via revm, spawned so the
+                    // analytic tick loop keeps sampling while validation runs
+                    // (a ~1-minute distortion must not hide behind one
+                    // multi-second validation). The in-flight flag bounds
+                    // concurrency to one validation; revm itself is the
+                    // phantom filter, so no cooldown is needed.
+                    last_confirm = Some(std::time::Instant::now());
+                    let n = confirm_stats.started
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    let engine_c = engine.clone();
+                    let in_flight_c = validation_in_flight.clone();
+                    let stats_c = confirm_stats.clone();
+                    let tick_no = i;
+                    tokio::spawn(async move {
+                        let c0 = std::time::Instant::now();
+                        match engine_c.find_best_route_async(chain, profit_token).await {
+                            Ok(r) => {
                                 println!(
-                                    "ALERT net_candidate chain={:?} profit_token={:?} cycles={} est_net_profit={} best_net={} tick={} via=confirm",
-                                    chain, profit_token, r.instructions.len(),
-                                    r.estimated_net_profit, r.best_net_profit, i
+                                    "   ↳ CONFIRM #{} (revm in-process, ${:.0}+ analytic, tick {}): validated cycles={} est_profit={} best_net={} in {:?}",
+                                    n, confirm_usd, tick_no, r.instructions.len(),
+                                    r.estimated_net_profit, r.best_net_profit, c0.elapsed()
                                 );
+                                if !r.estimated_net_profit.is_zero() {
+                                    println!(
+                                        "ALERT net_candidate chain={:?} profit_token={:?} cycles={} est_net_profit={} best_net={} tick={} via=confirm",
+                                        chain, profit_token, r.instructions.len(),
+                                        r.estimated_net_profit, r.best_net_profit, tick_no
+                                    );
+                                }
                             }
+                            Err(e) => println!("   ↳ CONFIRM #{} (revm, tick {}): {} in {:?}", n, tick_no, e, c0.elapsed()),
                         }
-                        Err(e) => println!("   ↳ CONFIRM (revm): {} in {:?}", e, c0.elapsed()),
-                    }
+                        stats_c.completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        in_flight_c.store(false, std::sync::atomic::Ordering::SeqCst);
+                    });
                 } else {
-                    // ZKsync (zkEVM, no revm): confirm via the out-of-process EraVM sidecar.
+                    // ZKsync (zkEVM, no revm): confirm via the out-of-process
+                    // EraVM sidecar, inline under the in-flight guard (the
+                    // sidecar client is &mut and not spawnable as-is).
+                    last_confirm = Some(std::time::Instant::now());
+                    confirm_stats.started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let c0 = std::time::Instant::now();
                     if eravm.is_none() {
                         match arlanda::eravm_client::EravmClient::spawn(&eravm_bin).await {
                             Ok(cl) => eravm = Some(cl),
@@ -187,10 +248,12 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
                             ),
                         }
                     }
+                    confirm_stats.completed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    validation_in_flight.store(false, std::sync::atomic::Ordering::SeqCst);
                 }
             }
         }
-        tokio::time::sleep(Duration::from_secs(tick_secs)).await;
+        tokio::time::sleep(tick_interval).await;
     }
     println!("WS demo finished (subscription aborted on drop).");
 }
