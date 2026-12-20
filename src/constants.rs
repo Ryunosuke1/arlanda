@@ -175,6 +175,9 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
         DexEntry::curve_onchain("curve_stableswap_ng", CURVE_STABLE_NG_FACTORY),
         // Curve Tricrypto-NG (CryptoSwap) — WETH/WBTC/USDT/crvUSD volatile pools.
         DexEntry::curve_crypto_onchain("curve_tricrypto_ng", CURVE_TRICRYPTO_NG_FACTORY),
+        // Twocrypto-NG incl. FXSwap pools (shared factory, official Curve
+        // deployments; FXSwap version v2.1.0d, get_dy/exchange compatible).
+        DexEntry::curve_twocrypto_onchain("curve_twocrypto_ng", CURVE_TWOCRYPTO_NG_FACTORY),
         // PancakeSwap V3 (on-chain PoolCreated scan; quoter is Uniswap-compatible)
         // + thin UniswapV2 forks (ShibaSwap, Fraxswap), each with its swap router.
         DexEntry::onchain_v3("pancakeswap_v3", PANCAKESWAP_V3_FACTORY, PANCAKESWAP_V3_QUOTER_V2, PANCAKESWAP_V3_FROM_BLOCK).with_router(PANCAKESWAP_V3_ROUTER),
@@ -238,8 +241,22 @@ pub const ARBITRUM_CONFIG: ChainConfig = ChainConfig {
         DexEntry::fluid("fluid_dex", FLUID_DEX_RESERVES_RESOLVER),
         DexEntry::aero_slipstream("aero_slipstream", ARBITRUM_AERO_CL_FACTORY).with_router(AERO_CL_SWAP_ROUTER),
         DexEntry::linear("linear_mint_redeem"),
+        // Ramses CL (fee-keyed UniV3 semantics on Arbitrum, verified
+        // 2026-12-20: quoter/router factory() match, WETH/USDC quote) +
+        // Ramses Solidly V2 (313 pairs, getFee 30/5 in 0.01% units).
+        DexEntry::onchain_v3("ramses_v3", ARB_RAMSES_CL_FACTORY, ARB_RAMSES_CL_QUOTER_V2, ARB_RAMSES_CL_FROM_BLOCK)
+            .with_router(ARB_RAMSES_CL_ROUTER),
+        DexEntry::onchain_solidly("ramses_v2", ARB_RAMSES_V2_FACTORY)
+            .with_router(ARB_RAMSES_V2_ROUTER),
     ],
 };
+
+pub const ARB_RAMSES_CL_FACTORY: Address = address!("AA2cd7477c451E703f3B9Ba5663334914763edF8");
+pub const ARB_RAMSES_CL_QUOTER_V2: Address = address!("AA20EFF7ad2F523590dE6c04918DaAE0904E3b20");
+pub const ARB_RAMSES_CL_ROUTER: Address = address!("AA23611badAFB62D37E7295A682D21960ac85A90");
+pub const ARB_RAMSES_CL_FROM_BLOCK: u64 = 501_348_256;
+pub const ARB_RAMSES_V2_FACTORY: Address = address!("AAA20D08e59F6561f242b08513D36266C5A29415");
+pub const ARB_RAMSES_V2_ROUTER: Address = address!("AAA87963EFeB6f7E0a2711F397663105Acb1805e");
 
 // --- Arbitrum DEX addresses (verified on-chain 2026-12-01) ---
 /// SushiSwap V2 factory on Arbitrum (Sushi's standard multi-chain deployment;
@@ -597,6 +614,11 @@ pub const MONAD_LFJ_V1_FACTORY: Address = address!("e32D45C2B1c17a0fE0De76f1ebFA
 /// verified on-chain 2026-12-16). Standard V2 path router.
 pub const MONAD_LFJ_V1_ROUTER: Address = address!("4faCe5b0EF2757Ceb9151D14C036A1135931C70E");
 
+pub const MONAD_V4_POOL_MANAGER: Address = address!("188d586Ddcf52439676Ca21A244753fA19F9Ea8e");
+pub const MONAD_V4_QUOTER: Address = address!("a222Dd357A9076d1091Ed6Aa2e16C9742dD26891");
+pub const MONAD_V4_STATE_VIEW: Address = address!("77395F3b2E73aE90843717371294fa97cC419D64");
+pub const MONAD_V4_FROM_BLOCK: u64 = 29_255_895;
+
 pub const MONAD_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Monad,
     weth: address!("3bd359C1119dA7Da1D913D1C4D2B7c461115433A"), // WMON
@@ -640,6 +662,11 @@ pub const MONAD_CONFIG: ChainConfig = ChainConfig {
         DexEntry::curve_crypto_onchain("curve_tricrypto_ng", MONAD_CURVE_TRICRYPTO_FACTORY),
         DexEntry::onchain_v2("octoswap_v2", MONAD_OCTOSWAP_V2_FACTORY).with_router(MONAD_OCTOSWAP_V2_ROUTER),
         DexEntry::onchain_v2("lfj_v1", MONAD_LFJ_V1_FACTORY).with_router(MONAD_LFJ_V1_ROUTER),
+        // Uniswap V4 (official deployments list; PM code 24,009B verified
+        // 2026-12-20). Public RPC getLogs cap 100 blocks -> bounded scan
+        // via V4_FROM_BLOCK / keyed RPC, same as X Layer.
+        DexEntry::onchain_v4("uniswap_v4", MONAD_V4_POOL_MANAGER, MONAD_V4_FROM_BLOCK)
+            .with_block_page(100),
     ],
 };
 
@@ -1535,8 +1562,8 @@ pub const AVALANCHE_CONFIG: ChainConfig = ChainConfig {
 // 2026-12-01). Agni is the native V3 DEX; Uniswap v3 (official GFX Labs
 // deployment) and FusionX v3 are also live. Merchant Moe Liquidity Book
 // is wired as DexFamily::LiquidityBook (see MERCHANT_MOE_LB_* consts).
-// Fluxion (another V3 fork) is not wired either — its
-// factory is known (0xF883162E…) but its QuoterV2 is unconfirmed.
+// Fluxion V3 wired 2026-12-20 (official Fluxion-Exchange trade-skill
+// contracts.md; router/quoter factory() match on-chain).
 //
 // Every address below was verified against the chain's public RPC on
 // 2026-12-02 (mantle-rpc.publicnode.com; head 104,026,201):
@@ -1572,6 +1599,10 @@ pub const MANTLE_FUSIONX_V3_FACTORY: Address = address!("530d2766D1988CC1c000C8b
 pub const MANTLE_FUSIONX_V3_QUOTER_V2: Address = address!("90f72244294E7c5028aFd6a96E18CC2c1E913995");
 pub const MANTLE_FUSIONX_V3_ROUTER: Address = address!("5989FB161568b9F133eDf5Cf6787f5597762797F");
 pub const MANTLE_FUSIONX_V3_FROM_BLOCK: u64 = 8_000_000;
+pub const MANTLE_FLUXION_V3_FACTORY: Address = address!("F883162Ed9c7E8EF604214c964c678E40c9B737C");
+pub const MANTLE_FLUXION_V3_QUOTER_V2: Address = address!("3E4eE18Ac7280813236a1EB850679Da5322E14CE");
+pub const MANTLE_FLUXION_V3_ROUTER: Address = address!("5628a59dF0ECAC3f3171f877A94bEb26BA6DFAa0");
+pub const MANTLE_FLUXION_V3_FROM_BLOCK: u64 = 87_630_777;
 
 pub const MANTLE_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Mantle,
@@ -1600,6 +1631,8 @@ pub const MANTLE_CONFIG: ChainConfig = ChainConfig {
         // FusionX V3 — on-chain PoolCreated scan + verified QuoterV2/router.
         DexEntry::onchain_v3("fusionx_v3", MANTLE_FUSIONX_V3_FACTORY, MANTLE_FUSIONX_V3_QUOTER_V2, MANTLE_FUSIONX_V3_FROM_BLOCK)
             .with_router(MANTLE_FUSIONX_V3_ROUTER),
+        DexEntry::onchain_v3("fluxion_v3", MANTLE_FLUXION_V3_FACTORY, MANTLE_FLUXION_V3_QUOTER_V2, MANTLE_FLUXION_V3_FROM_BLOCK)
+            .with_router(MANTLE_FLUXION_V3_ROUTER),
         // Merchant Moe Liquidity Book (V2.2 codebase; 198 pairs at wiring).
         DexEntry::liquidity_book("merchant_moe_lb", MERCHANT_MOE_LB_FACTORY, MERCHANT_MOE_LB_QUOTER)
             .with_router(MERCHANT_MOE_LB_ROUTER),
@@ -2400,6 +2433,7 @@ pub const CURVE_STABLE_NG_FACTORY: Address = address!("6A8cbed756804B16E05E741eD
 /// Curve Tricrypto-NG (CryptoSwap) factory — 3-coin pools; `get_dy` takes uint256
 /// indices and `get_coins` returns a fixed `address[3]`.
 pub const CURVE_TRICRYPTO_NG_FACTORY: Address = address!("0c0e5f2fF0ff18a3be9b835635039256dC4B4963");
+pub const CURVE_TWOCRYPTO_NG_FACTORY: Address = address!("98EE851a00abeE0d95D08cF4CA2BdCE32aeaAF7F");
 
 // --- PancakeSwap V3 + UniswapV2 forks (Ethereum) ---
 /// PancakeSwap V3 factory. Verified: its QuoterV2 `factory()` returns this; the
@@ -2655,6 +2689,7 @@ pub fn uniswap_v4_pool_manager(chain: Chain) -> Address {
         // on-chain 2026-12-15 on both chains).
         Chain::Ink | Chain::Soneium => INK_UNISWAP_V4_POOL_MANAGER,
         Chain::XLayer => XLAYER_UNISWAP_V4_POOL_MANAGER,
+        Chain::Monad => MONAD_V4_POOL_MANAGER,
         _ => UNISWAP_V4_POOL_MANAGER,
     }
 }
@@ -2672,6 +2707,7 @@ pub fn uniswap_v4_quoter(chain: Chain) -> Option<Address> {
         Chain::Polygon => Some(address!("b3d5c3dfc3a7aebff71895a7191796bffc2c81b9")),
         // Ink / X Layer (official deployments list; code verified 2026-12-15).
         Chain::Ink | Chain::XLayer | Chain::Soneium => Some(address!("8928074CA1b241D8Ec02815881c1Af11E8bC5219")),
+        Chain::Monad => Some(MONAD_V4_QUOTER),
         _ => None,
     }
 }
@@ -2688,6 +2724,7 @@ pub fn uniswap_v4_state_view(chain: Chain) -> Option<Address> {
         Chain::Polygon => Some(address!("5ea1bd7974c8a611cbab0bdcafcb1d9cc9b3ba5a")),
         // Ink / X Layer (official deployments list; code verified 2026-12-15).
         Chain::Ink | Chain::XLayer | Chain::Soneium => Some(address!("76fd297e2d437cd7f76d50f01afe6160f86e9990")),
+        Chain::Monad => Some(MONAD_V4_STATE_VIEW),
         _ => None,
     }
 }
