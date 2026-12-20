@@ -231,3 +231,11 @@ pub(super) fn liquidity_floors_from_env() -> (u128, u128, u128) {
     (min_v3, min_v4, min_v2)
 }
 
+
+/// Analytic gross profit minus estimated execution gas, both in
+/// profit-token wei. `gas_factor` converts native wei to profit-token
+/// wei (exactly 1 for the wrapped-native profit token).
+pub(super) fn analytic_net_of_gas(gross_wei: f64, gas_units: u64, gas_price_wei: u128, gas_factor: f64) -> (f64, f64) {
+    let gas_cost = gas_units as f64 * gas_price_wei as f64 * gas_factor;
+    (gross_wei - gas_cost, gas_cost)
+}
