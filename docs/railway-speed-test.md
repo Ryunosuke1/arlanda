@@ -23,8 +23,9 @@ analytic tick 33-47 ms, Unichain CONFIRM ~35 s warm (workers 16).
 
 unichain-weth only: CHAIN=unichain, DEX_ONLY as in resident-watch,
 RPC/WS publicnode + drpc WS, MAX_CANDIDATES=1024, SEARCH_BUDGET=200000,
-REVM_PARALLEL_WORKERS=16, WS_SUB analytic tick 15 s, confirm >= $5 with
-300 s cooldown, full validation every 20 ticks. Logs go to stdout,
+REVM_PARALLEL_WORKERS=16, WS_SUB analytic tick 15 s, confirm >= $5 with no cooldown (one validation in flight at a time,
+analytic ticks continue during it; WS_TICK_MS overrides the tick
+interval), full validation every 20 ticks. Logs go to stdout,
 including `ALERT net_candidate ... best_net=` lines.
 
 ## Limits
