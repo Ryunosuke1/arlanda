@@ -50,7 +50,7 @@ sol! {
 /// far inside int32 range). Direction follows `tokenAIn`.
 const MAV_TICK_LIMIT: i32 = 2_000_000;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct MaverickPool {
     pub chain: Chain,
     pub id: Address,
