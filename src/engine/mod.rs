@@ -722,6 +722,14 @@ pub struct Engine<P: Provider + Clone + 'static> {
 /// JSON values; Cosmos pools are excluded (interned denom ids are not
 /// stable across processes) — a topology containing one is not persisted.
 
+
+/// Extra profit-token anchors from `PROFIT_TOKENS` (csv of EVM addresses).
+fn extra_profit_tokens() -> Vec<TokenId> {
+    std::env::var("PROFIT_TOKENS").ok().map(|v| v.split(',')
+        .filter_map(|a| a.trim().parse::<Address>().ok())
+        .map(TokenId::evm).collect()).unwrap_or_default()
+}
+
 impl<P: Provider + Clone + 'static> Engine<P> {
     /// Create a new Engine with the provided JSON-RPC provider.
     pub fn new(provider: P) -> Self {
@@ -1079,7 +1087,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
 
         let sol = crate::loop_solver::LoopSolver::new(
             &pools, profit_token, crate::loop_solver::LoopSolverConfig::from_env(),
-        ).solve();
+        ).with_additional_profit_tokens(extra_profit_tokens()).solve();
 
         // Profit-token decimals (for a correct USD figure on non-WETH-base chains).
         let profit_token_decimals: u32 = pools.iter().find_map(|p| {
@@ -1148,7 +1156,9 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         let mut n_profitable = 0usize;
         let mut n_net_profitable = 0usize;
         let mut best_cycle: Vec<TradeInstruction> = Vec::new();
-        for c in &sol.cycles {
+        for (c, anchor) in sol.cycles.iter().zip(&sol.anchors) {
+            // Analytic best is primary-anchor only (units differ per anchor).
+            if *anchor != profit_token { continue; }
             if let Some((x, p)) = tx_decomposer::analytic_optimal_input(c, pools_ref) {
                 if p > 0.0 { n_profitable += 1; }
                 let (net, gas_cost) = analytic_net_of_gas(
@@ -2055,7 +2065,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
 
         let sol = crate::loop_solver::LoopSolver::new(
             &pools, profit_token, crate::loop_solver::LoopSolverConfig::from_env(),
-        ).with_spot_overrides(spot_overrides).solve();
+        ).with_additional_profit_tokens(extra_profit_tokens())
+         .with_spot_overrides(spot_overrides).solve();
         tracing::info!("loop solver produced {} candidate cycles", sol.cycles.len());
 
         // pool_info (DexType + fee per pool) — needed by the router-validation
