@@ -1777,103 +1777,111 @@ impl RevmValidator {
                 }
             };
         }
-        let counting_cache_db = CountingCacheDb { inner: cache_db, counters: access_counters.clone() };
-        let mut evm = Context::mainnet().with_db(counting_cache_db)
-            .build_mainnet_with_inspector(RevertTracer {
-                enabled: trace_on,
-                attribution_enabled: std::env::var("REVM_NO_SLOT_ATTRIBUTION").is_err(),
-                ..Default::default()
-            });
+        // Scope the !Send evm in a block: it must not be live across
+        // the parallel-join await below (future must stay Send, and the
+        // join must not park a runtime worker). Extract target, deal
+        // slot and the warmed base cache; serial path rebuilds an evm.
+        let (tgt, deal_slot, base_cache, diag, mut diag_left) = {
+            let counting_cache_db = CountingCacheDb { inner: cache_db, counters: access_counters.clone() };
+            let mut evm = Context::mainnet().with_db(counting_cache_db)
+                .build_mainnet_with_inspector(RevertTracer {
+                    enabled: trace_on,
+                    attribution_enabled: std::env::var("REVM_NO_SLOT_ATTRIBUTION").is_err(),
+                    ..Default::default()
+                });
 
-        // Resolve the call target. `None` ⇒ deploy the router in-revm (once per
-        // warm-session) and target the deployed address.
-        let tgt = match target {
-            Some(a) => a,
-            None => {
-                if self.deployed.is_none() {
-                    let create = TxEnv::builder()
-                        .caller(REVM_DEPLOYER)
-                        .kind(TxKind::Create)
-                        .data(self.init_code.clone().into())
-                        .gas_limit(10_000_000)
-                        .gas_price(0)
-                        .build()
-                        .map_err(|e| format!("router create tx build: {e:?}"));
-                    let create = try_reclaim!(evm, create);
-                    let r = try_reclaim!(evm, evm.transact_commit(create)
-                        .map_err(|e| format!("router deploy: {e:?}")));
-                    match r {
-                        ExecutionResult::Success { output: Output::Create(_, Some(a)), .. } => {
-                            tracing::info!("revm: injected router deployed at {a:?}");
-                            self.deployed = Some(a);
-                        }
-                        other => {
-                            self.warm = Some(std::mem::take(
-                                &mut evm.ctx.journaled_state.database.inner.cache,
-                            ));
-                            return Err(format!("router deploy failed: {other:?}"));
-                        }
-                    }
-                }
-                self.deployed.expect("router deployed above")
-            }
-        };
-        tracing::info!(
-            "revm run: {} calls → {:?}, block {}, warm_accounts={} evicted={}",
-            calldatas.len(), tgt, block, warm_before,
-            evict.map(|l| l.account_count() as i64).unwrap_or(-1)
-        );
-
-        // Only diagnose the ROUTER multicall path (target=None); the spot pass
-        // (target=Some quoter) reverts-to-return by design, which isn't a fault.
-        let diag = std::env::var("REVM_DIAG").is_ok() && target.is_none();
-        let mut diag_left = 5i32;
-        // Dragon deal: discover the ERC20 balance mapping slot by trial
-        // (probe write + balanceOf), then re-deal the exact input amount
-        // before every call (calls are non-committed, so pool state is
-        // untouched; the dealt slot lives in the cache DB).
-        let deal_slot: Option<revm::primitives::U256> = match deal {
-            Some((token, _)) => {
-                let probe = revm::primitives::U256::from(0xdeadbeefu64);
-                let mut found = None;
-                for slot in 0u64..256 {
-                    let mut preimage = [0u8; 64];
-                    preimage[12..32].copy_from_slice(tgt.as_slice());
-                    preimage[32..].copy_from_slice(&revm::primitives::U256::from(slot).to_be_bytes::<32>());
-                    let key = alloy::primitives::keccak256(preimage);
-                    let slot_key = revm::primitives::U256::from_be_bytes(key.0);
-                    let _ = evm.ctx.journaled_state.database.inner
-                        .insert_account_storage(token, slot_key, probe);
-                    // balanceOf(tgt)
-                    let mut cd = vec![0x70, 0xa0, 0x82, 0x31];
-                    cd.extend_from_slice(&[0u8; 12]);
-                    cd.extend_from_slice(tgt.as_slice());
-                    let tx = try_reclaim!(evm, TxEnv::builder().caller(REVM_CALLER)
-                        .kind(TxKind::Call(token)).data(cd.into())
-                        .gas_limit(1_000_000).gas_price(0).build()
-                        .map_err(|e| format!("deal probe tx: {e:?}")));
-                    evm.inspector.arm(call_timeout);
-                    if let Ok(r) = evm.inspect_tx(tx) {
-                        if let ExecutionResult::Success { output: Output::Call(b), .. } = r.result {
-                            if b.len() >= 32
-                                && revm::primitives::U256::from_be_slice(&b[b.len()-32..]) == probe {
-                                found = Some(slot_key);
-                                break;
+            // Resolve the call target. `None` ⇒ deploy the router in-revm (once per
+            // warm-session) and target the deployed address.
+            let tgt = match target {
+                Some(a) => a,
+                None => {
+                    if self.deployed.is_none() {
+                        let create = TxEnv::builder()
+                            .caller(REVM_DEPLOYER)
+                            .kind(TxKind::Create)
+                            .data(self.init_code.clone().into())
+                            .gas_limit(10_000_000)
+                            .gas_price(0)
+                            .build()
+                            .map_err(|e| format!("router create tx build: {e:?}"));
+                        let create = try_reclaim!(evm, create);
+                        let r = try_reclaim!(evm, evm.transact_commit(create)
+                            .map_err(|e| format!("router deploy: {e:?}")));
+                        match r {
+                            ExecutionResult::Success { output: Output::Create(_, Some(a)), .. } => {
+                                tracing::info!("revm: injected router deployed at {a:?}");
+                                self.deployed = Some(a);
+                            }
+                            other => {
+                                self.warm = Some(std::mem::take(
+                                    &mut evm.ctx.journaled_state.database.inner.cache,
+                                ));
+                                return Err(format!("router deploy failed: {other:?}"));
                             }
                         }
                     }
+                    self.deployed.expect("router deployed above")
                 }
-                match found {
-                    Some(k) => Some(k),
-                    None => {
-                        self.warm = Some(std::mem::take(
-                            &mut evm.ctx.journaled_state.database.inner.cache,
-                        ));
-                        return Err(format!("deal: balance slot not found for {token:?}"));
+            };
+            tracing::info!(
+                "revm run: {} calls → {:?}, block {}, warm_accounts={} evicted={}",
+                calldatas.len(), tgt, block, warm_before,
+                evict.map(|l| l.account_count() as i64).unwrap_or(-1)
+            );
+
+            // Only diagnose the ROUTER multicall path (target=None); the spot pass
+            // (target=Some quoter) reverts-to-return by design, which isn't a fault.
+            let diag = std::env::var("REVM_DIAG").is_ok() && target.is_none();
+            let diag_left = 5i32;
+            // Dragon deal: discover the ERC20 balance mapping slot by trial
+            // (probe write + balanceOf), then re-deal the exact input amount
+            // before every call (calls are non-committed, so pool state is
+            // untouched; the dealt slot lives in the cache DB).
+            let deal_slot: Option<revm::primitives::U256> = match deal {
+                Some((token, _)) => {
+                    let probe = revm::primitives::U256::from(0xdeadbeefu64);
+                    let mut found = None;
+                    for slot in 0u64..256 {
+                        let mut preimage = [0u8; 64];
+                        preimage[12..32].copy_from_slice(tgt.as_slice());
+                        preimage[32..].copy_from_slice(&revm::primitives::U256::from(slot).to_be_bytes::<32>());
+                        let key = alloy::primitives::keccak256(preimage);
+                        let slot_key = revm::primitives::U256::from_be_bytes(key.0);
+                        let _ = evm.ctx.journaled_state.database.inner
+                            .insert_account_storage(token, slot_key, probe);
+                        // balanceOf(tgt)
+                        let mut cd = vec![0x70, 0xa0, 0x82, 0x31];
+                        cd.extend_from_slice(&[0u8; 12]);
+                        cd.extend_from_slice(tgt.as_slice());
+                        let tx = try_reclaim!(evm, TxEnv::builder().caller(REVM_CALLER)
+                            .kind(TxKind::Call(token)).data(cd.into())
+                            .gas_limit(1_000_000).gas_price(0).build()
+                            .map_err(|e| format!("deal probe tx: {e:?}")));
+                        evm.inspector.arm(call_timeout);
+                        if let Ok(r) = evm.inspect_tx(tx) {
+                            if let ExecutionResult::Success { output: Output::Call(b), .. } = r.result {
+                                if b.len() >= 32
+                                    && revm::primitives::U256::from_be_slice(&b[b.len()-32..]) == probe {
+                                    found = Some(slot_key);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    match found {
+                        Some(k) => Some(k),
+                        None => {
+                            self.warm = Some(std::mem::take(
+                                &mut evm.ctx.journaled_state.database.inner.cache,
+                            ));
+                            return Err(format!("deal: balance slot not found for {token:?}"));
+                        }
                     }
                 }
-            }
-            None => None,
+                None => None,
+            };
+            let base_cache = std::mem::take(&mut evm.ctx.journaled_state.database.inner.cache);
+            (tgt, deal_slot, base_cache, diag, diag_left)
         };
         // PARALLEL PATH: split the batch round-robin across workers
         // sharing one fetch cache (router already deployed and deal slot
@@ -1886,7 +1894,6 @@ impl RevmValidator {
         // each — publicnode variance is large). See `parallel_workers`.
         let workers = parallel_workers();
         if workers > 1 && calldatas.len() >= workers * 2 {
-            let base_cache = std::mem::take(&mut evm.ctx.journaled_state.database.inner.cache);
             let budget_deadline = batch_budget.map(|b| Instant::now() + b);
             let deal_pair = match (deal, deal_slot) {
                 (Some((token, _)), Some(slot_key)) => Some((token, slot_key)),
@@ -1910,12 +1917,14 @@ impl RevmValidator {
                 let cache_clone = shared.clone();
                 let fetch_c = fetch_counters.clone();
                 let access_c = access_counters.clone();
-                // std threads + join, not spawn_blocking: the serial
-                // path's `evm` is !Send and cannot be held across an
-                // await. Joining blocks this runtime worker for the
-                // batch duration; WS/other tasks run on other workers,
-                // and worker RPC fetches block_on the runtime from
-                // their own threads.
+                // std threads for the workers; the JOIN below runs on
+                // spawn_blocking, never on a runtime worker. Worker RPC
+                // fetches block_on this runtime, so a runtime worker
+                // parked in join() starves the IO driver that would
+                // complete those fetches — on a 1-worker runtime (1-vCPU
+                // container, e.g. Railway free) that is a hard deadlock:
+                // CONFIRM never returns and analytic ticks stop too
+                // (reproduced locally under `taskset -c 0`, 2026-12-20).
                 let handle = tokio::runtime::Handle::current();
                 handles.push(std::thread::spawn(move || {
                     // Enter the runtime so WrapDatabaseAsync can block_on
@@ -1934,10 +1943,15 @@ impl RevmValidator {
             // early empties the cache under still-running workers, which
             // then re-fetch the in-revm router from RPC (nonexistent
             // on-chain) and silently succeed with empty output.
-            let mut outcomes = Vec::with_capacity(handles.len());
+            let joined = tokio::task::spawn_blocking(move || {
+                handles.into_iter().map(|h| h.join()).collect::<Vec<_>>()
+            })
+            .await
+            .unwrap_or_default();
+            let mut outcomes = Vec::with_capacity(joined.len());
             let mut worker_error: Option<String> = None;
-            for handle in handles {
-                match handle.join() {
+            for handle in joined {
+                match handle {
                     Ok(Ok(outcome)) => outcomes.push(outcome),
                     Ok(Err(e)) => {
                         worker_error.get_or_insert(format!("revm parallel worker: {e}"));
@@ -2010,14 +2024,17 @@ impl RevmValidator {
                 let fetch_c = Arc::new(DbCounters::default());
                 let access_c = Arc::new(DbCounters::default());
                 let handle = tokio::runtime::Handle::current();
-                let verify = std::thread::spawn(move || {
+                let verify_thread = std::thread::spawn(move || {
                     let _guard = handle.enter();
                     run_worker(
                         provider, block, shared_verify, tgt, jobs, deal_pair,
                         call_timeout, None, false, fetch_c, access_c,
                     )
-                })
-                .join();
+                });
+                // Same rule as the main join: never park a runtime worker.
+                let verify = tokio::task::spawn_blocking(move || verify_thread.join())
+                    .await
+                    .unwrap_or_else(|_| Err(Box::new(()) as Box<dyn std::any::Any + Send>));
                 match verify {
                     Ok(Ok(outcome)) => {
                         let mut matches = 0usize;
@@ -2049,145 +2066,158 @@ impl RevmValidator {
                 }
             }
             self.warm = Some(merged);
-            drop(evm); // !Send; must not live across the persist await
             #[cfg(feature = "persistent-cache")]
             self.persist_snapshot(block, persist_block_hash);
             return Ok(out);
-        }
-        let mut out = Vec::with_capacity(calldatas.len());
-        let batch_start = Instant::now();
-        let mut timed_out_calls = 0usize;
-        let mut budget_skipped = 0usize;
-        for (call_idx, data) in calldatas.iter().enumerate() {
-            if let Some(budget) = batch_budget
-                && batch_start.elapsed() >= budget {
-                    budget_skipped = calldatas.len() - call_idx;
-                    tracing::warn!(
-                        "revm batch budget {:?} exceeded at call {}/{} → skipping {} remaining call(s) as None",
-                        budget, call_idx, calldatas.len(), budget_skipped
-                    );
-                    out.resize(calldatas.len(), None);
-                    break;
+        } else {
+            // Rebuild the evm dropped after target/deal resolution above.
+            let alloy_db = WrapDatabaseAsync::new(AlloyDB::new(prefetch_provider.clone(), block.into()))
+                .ok_or("revm AlloyDB needs a tokio runtime")?;
+            let counting_db = CountingDb { inner: alloy_db, counters: fetch_counters.clone() };
+            let mut cache_db = CacheDB::new(counting_db);
+            cache_db.cache = base_cache;
+            let counting_cache_db = CountingCacheDb { inner: cache_db, counters: access_counters.clone() };
+            let mut evm = Context::mainnet().with_db(counting_cache_db)
+                .build_mainnet_with_inspector(RevertTracer {
+                    enabled: trace_on,
+                    attribution_enabled: std::env::var("REVM_NO_SLOT_ATTRIBUTION").is_err(),
+                    ..Default::default()
+                });
+            let mut out = Vec::with_capacity(calldatas.len());
+            let batch_start = Instant::now();
+            let mut timed_out_calls = 0usize;
+            let mut budget_skipped = 0usize;
+            for (call_idx, data) in calldatas.iter().enumerate() {
+                if let Some(budget) = batch_budget
+                    && batch_start.elapsed() >= budget {
+                        budget_skipped = calldatas.len() - call_idx;
+                        tracing::warn!(
+                            "revm batch budget {:?} exceeded at call {}/{} → skipping {} remaining call(s) as None",
+                            budget, call_idx, calldatas.len(), budget_skipped
+                        );
+                        out.resize(calldatas.len(), None);
+                        break;
+                    }
+                if let (Some((token, amounts)), Some(slot_key)) = (deal, deal_slot) {
+                    let amt = amounts.get(call_idx).copied().unwrap_or([0u8; 32]);
+                    let _ = evm.ctx.journaled_state.database.inner.insert_account_storage(
+                        token, slot_key, revm::primitives::U256::from_be_bytes(amt));
                 }
-            if let (Some((token, amounts)), Some(slot_key)) = (deal, deal_slot) {
-                let amt = amounts.get(call_idx).copied().unwrap_or([0u8; 32]);
-                let _ = evm.ctx.journaled_state.database.inner.insert_account_storage(
-                    token, slot_key, revm::primitives::U256::from_be_bytes(amt));
-            }
-            let tx = try_reclaim!(evm, TxEnv::builder()
-                .caller(REVM_CALLER)
-                .kind(TxKind::Call(tgt))
-                .data(data.clone().into())
-                .gas_limit(15_000_000)
-                .gas_price(0)
-                .build()
-                .map_err(|e| format!("tx build: {e:?}")));
-            evm.inspector.arm(call_timeout);
-            let call_start = Instant::now();
-            let res = evm.inspect_tx(tx);
-            let call_elapsed = call_start.elapsed();
-            if evm.inspector.timed_out {
-                timed_out_calls += 1;
-                tracing::warn!(
-                    "revm call {}/{} → {:?} exceeded per-call timeout {:?} (elapsed {:?}); skipped as None",
-                    call_idx, calldatas.len(), tgt,
-                    call_timeout.unwrap_or_default(), call_elapsed
-                );
-            } else if call_elapsed >= Duration::from_secs(2) {
-                tracing::info!(
-                    "revm slow call {}/{} → {:?} took {:?} (batch elapsed {:?})",
-                    call_idx, calldatas.len(), tgt, call_elapsed, batch_start.elapsed()
-                );
-            }
-            if call_idx > 0 && call_idx % 256 == 0 {
-                tracing::info!(
-                    "revm progress {}/{} calls, batch elapsed {:?}, timed_out={}",
-                    call_idx, calldatas.len(), batch_start.elapsed(), timed_out_calls
-                );
-            }
-            if evm.inspector.timed_out {
-                // The halt may have hit an inner frame the caller caught;
-                // the result is not trustworthy either way.
-                out.push(None);
-                continue;
-            }
-            match res {
-                Ok(r) => {
-                    let gas = r.result.tx_gas_used();
-                    match r.result {
-                        ExecutionResult::Success { output: Output::Call(b), .. } => {
-                            out.push(Some((b.to_vec(), gas)))
-                        }
-                        other => {
-                            if diag && diag_left > 0 {
-                                diag_left -= 1;
-                                match &other {
-                                    ExecutionResult::Revert { output, .. } => tracing::warn!(
-                                        "REVM_DIAG revert output=0x{}", alloy::hex::encode(output)
-                                    ),
-                                    ExecutionResult::Halt { reason, .. } => tracing::warn!(
-                                        "REVM_DIAG halt {:?}", reason
-                                    ),
-                                    _ => {}
-                                }
-                                // Innermost reverting sub-call (the origin of an
-                                // otherwise-empty top-level revert).
-                                if let Some((tgt_addr, caller, input, outp)) = evm.inspector.origin.take() {
-                                    tracing::warn!(
-                                        "REVM_TRACE deepest-revert target={:?} caller={:?} input=0x{} output=0x{}",
-                                        tgt_addr, caller,
-                                        alloy::hex::encode(&input),
-                                        alloy::hex::encode(&outp)
-                                    );
-                                }
+                let tx = try_reclaim!(evm, TxEnv::builder()
+                    .caller(REVM_CALLER)
+                    .kind(TxKind::Call(tgt))
+                    .data(data.clone().into())
+                    .gas_limit(15_000_000)
+                    .gas_price(0)
+                    .build()
+                    .map_err(|e| format!("tx build: {e:?}")));
+                evm.inspector.arm(call_timeout);
+                let call_start = Instant::now();
+                let res = evm.inspect_tx(tx);
+                let call_elapsed = call_start.elapsed();
+                if evm.inspector.timed_out {
+                    timed_out_calls += 1;
+                    tracing::warn!(
+                        "revm call {}/{} → {:?} exceeded per-call timeout {:?} (elapsed {:?}); skipped as None",
+                        call_idx, calldatas.len(), tgt,
+                        call_timeout.unwrap_or_default(), call_elapsed
+                    );
+                } else if call_elapsed >= Duration::from_secs(2) {
+                    tracing::info!(
+                        "revm slow call {}/{} → {:?} took {:?} (batch elapsed {:?})",
+                        call_idx, calldatas.len(), tgt, call_elapsed, batch_start.elapsed()
+                    );
+                }
+                if call_idx > 0 && call_idx % 256 == 0 {
+                    tracing::info!(
+                        "revm progress {}/{} calls, batch elapsed {:?}, timed_out={}",
+                        call_idx, calldatas.len(), batch_start.elapsed(), timed_out_calls
+                    );
+                }
+                if evm.inspector.timed_out {
+                    // The halt may have hit an inner frame the caller caught;
+                    // the result is not trustworthy either way.
+                    out.push(None);
+                    continue;
+                }
+                match res {
+                    Ok(r) => {
+                        let gas = r.result.tx_gas_used();
+                        match r.result {
+                            ExecutionResult::Success { output: Output::Call(b), .. } => {
+                                out.push(Some((b.to_vec(), gas)))
                             }
-                            out.push(None)
+                            other => {
+                                if diag && diag_left > 0 {
+                                    diag_left -= 1;
+                                    match &other {
+                                        ExecutionResult::Revert { output, .. } => tracing::warn!(
+                                            "REVM_DIAG revert output=0x{}", alloy::hex::encode(output)
+                                        ),
+                                        ExecutionResult::Halt { reason, .. } => tracing::warn!(
+                                            "REVM_DIAG halt {:?}", reason
+                                        ),
+                                        _ => {}
+                                    }
+                                    // Innermost reverting sub-call (the origin of an
+                                    // otherwise-empty top-level revert).
+                                    if let Some((tgt_addr, caller, input, outp)) = evm.inspector.origin.take() {
+                                        tracing::warn!(
+                                            "REVM_TRACE deepest-revert target={:?} caller={:?} input=0x{} output=0x{}",
+                                            tgt_addr, caller,
+                                            alloy::hex::encode(&input),
+                                            alloy::hex::encode(&outp)
+                                        );
+                                    }
+                                }
+                                out.push(None)
+                            }
                         }
                     }
-                }
-                Err(e) => {
-                    if diag && diag_left > 0 { diag_left -= 1; tracing::warn!("REVM_DIAG transact err: {e:?}"); }
-                    out.push(None)
+                    Err(e) => {
+                        if diag && diag_left > 0 { diag_left -= 1; tracing::warn!("REVM_DIAG transact err: {e:?}"); }
+                        out.push(None)
+                    }
                 }
             }
-        }
-        if timed_out_calls > 0 || budget_skipped > 0 {
-            tracing::warn!(
-                "revm run finished with {} timed-out call(s), {} budget-skipped, batch elapsed {:?}",
-                timed_out_calls, budget_skipped, batch_start.elapsed()
+            if timed_out_calls > 0 || budget_skipped > 0 {
+                tracing::warn!(
+                    "revm run finished with {} timed-out call(s), {} budget-skipped, batch elapsed {:?}",
+                    timed_out_calls, budget_skipped, batch_start.elapsed()
+                );
+            }
+            // Cache stats for this batch: accesses (hits+misses into CacheDB)
+            // vs fetches (misses that reached RPC, serial inside execution).
+            let (a_basic, a_storage, a_code, _) = access_counters.snapshot();
+            let (f_basic, f_storage, f_code, _) = fetch_counters.snapshot();
+            tracing::info!(
+                "revm cache stats: block={} warm_block={} age_blocks={} calls={} elapsed={:?} \
+                 evicted_accounts={} evicted_slots={} refetched_slots={} refetch_failed={} refetch_elapsed={:?} \
+                 scoped_pm_changes={} scoped_slots_evicted={} pm_slots_retained={} whole_pm_evictions={} \
+                 attributed_pools={} attributed_slots={} \
+                 accesses(basic/storage/code)={}/{}/{} fetches={}/{}/{} storage_hit_rate={:.3}",
+                block, warm_block, if warm_block > 0 { block.saturating_sub(warm_block) } else { 0 }, calldatas.len(), run_start.elapsed(),
+                evicted_accounts, evicted_slots, refetched_slots, refetch_failed, refetch_elapsed,
+                eviction_stats.scoped_pm_changes, eviction_stats.scoped_slots_evicted,
+                eviction_stats.pm_slots_retained, eviction_stats.whole_pm_evictions,
+                self.slot_attribution.len(),
+                self.slot_attribution.values().map(|s| s.len()).sum::<usize>(),
+                a_basic, a_storage, a_code, f_basic, f_storage, f_code,
+                if a_storage > 0 { 1.0 - f_storage as f64 / a_storage as f64 } else { 1.0 }
             );
+            // Merge this batch's access attribution for future scoped evictions.
+            for (pool_id, slots) in std::mem::take(&mut evm.inspector.attributed) {
+                self.slot_attribution.entry(pool_id).or_default().extend(slots);
+            }
+            // Reclaim the (now warmer) cache for the next call.
+            self.warm = Some(std::mem::take(
+                &mut evm.ctx.journaled_state.database.inner.cache,
+            ));
+            drop(evm); // !Send; must not live across the persist await
+            #[cfg(feature = "persistent-cache")]
+            self.persist_snapshot(block, persist_block_hash);
+            Ok(out)
         }
-        // Cache stats for this batch: accesses (hits+misses into CacheDB)
-        // vs fetches (misses that reached RPC, serial inside execution).
-        let (a_basic, a_storage, a_code, _) = access_counters.snapshot();
-        let (f_basic, f_storage, f_code, _) = fetch_counters.snapshot();
-        tracing::info!(
-            "revm cache stats: block={} warm_block={} age_blocks={} calls={} elapsed={:?} \
-             evicted_accounts={} evicted_slots={} refetched_slots={} refetch_failed={} refetch_elapsed={:?} \
-             scoped_pm_changes={} scoped_slots_evicted={} pm_slots_retained={} whole_pm_evictions={} \
-             attributed_pools={} attributed_slots={} \
-             accesses(basic/storage/code)={}/{}/{} fetches={}/{}/{} storage_hit_rate={:.3}",
-            block, warm_block, if warm_block > 0 { block.saturating_sub(warm_block) } else { 0 }, calldatas.len(), run_start.elapsed(),
-            evicted_accounts, evicted_slots, refetched_slots, refetch_failed, refetch_elapsed,
-            eviction_stats.scoped_pm_changes, eviction_stats.scoped_slots_evicted,
-            eviction_stats.pm_slots_retained, eviction_stats.whole_pm_evictions,
-            self.slot_attribution.len(),
-            self.slot_attribution.values().map(|s| s.len()).sum::<usize>(),
-            a_basic, a_storage, a_code, f_basic, f_storage, f_code,
-            if a_storage > 0 { 1.0 - f_storage as f64 / a_storage as f64 } else { 1.0 }
-        );
-        // Merge this batch's access attribution for future scoped evictions.
-        for (pool_id, slots) in std::mem::take(&mut evm.inspector.attributed) {
-            self.slot_attribution.entry(pool_id).or_default().extend(slots);
-        }
-        // Reclaim the (now warmer) cache for the next call.
-        self.warm = Some(std::mem::take(
-            &mut evm.ctx.journaled_state.database.inner.cache,
-        ));
-        drop(evm); // !Send; must not live across the persist await
-        #[cfg(feature = "persistent-cache")]
-        self.persist_snapshot(block, persist_block_hash);
-        Ok(out)
     }
 }
 
