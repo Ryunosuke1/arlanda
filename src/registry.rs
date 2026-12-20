@@ -842,7 +842,7 @@ mod tests {
     #[test]
     fn monad_config_yields_geckoterminal_v3_venues() {
         let disc = build_discoveries(crate::constants::MONAD_CONFIG.dexes, "k", Chain::Monad);
-        assert_eq!(disc.len(), 8);
+        assert_eq!(disc.len(), 9);
         assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::GeckoTerminalV3(_))).count(), 3);
     }
 

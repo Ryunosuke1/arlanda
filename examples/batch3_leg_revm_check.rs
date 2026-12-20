@@ -58,6 +58,8 @@ fn parse_chain(s: &str) -> Chain {
         "ink" => Chain::Ink,
         "soneium" => Chain::Soneium,
         "mantle" => Chain::Mantle,
+        "ethereum" => Chain::Ethereum,
+        "arbitrum" => Chain::Arbitrum,
         "base" => Chain::Base,
         "optimism" => Chain::Optimism,
         "sepolia" => Chain::Sepolia,
