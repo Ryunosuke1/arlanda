@@ -1,146 +1,213 @@
 # Arlanda
 
-Arlanda is a chain-agnostic, multi-ecosystem (EVM + Cosmos) **detection** engine for
-no-principal (flash-loan-backed) arbitrage opportunities across decentralised exchanges.
-It discovers pools, builds a log-price weighted graph, finds negative-weight cycles with
-a Bellman-Ford loop solver, sizes each cycle analytically (closed-form Möbius), and
-validates the result with on-chain Quoters or an in-process EVM (revm). It is
-**monitor-only by default** — no private key is read and no transaction is submitted
-unless an operator explicitly enables execution.
+Chain-agnostic (EVM + Cosmos), library-first **detection** engine for
+no-principal (flash-loan-backed) arbitrage across DEX venues. Goal:
+comprehensive dApp/chain coverage, fast (ms-class analytic tick), a complete
+library. **Monitor/simulation-only by default** — no private key is read and
+nothing is submitted unless an operator explicitly enables execution.
 
-## Architecture
+Coverage: **173 DexEntry** registry entries across Ethereum, Arbitrum,
+Optimism, Base, Polygon, BSC, Avalanche, zkSync Era, Unichain, Monad, Ink,
+Soneium, Mantle, Sonic, Scroll, Linea, X Layer, Berachain, Kaia, Kava,
+Tempo, Arc, Robinhood, Elysium, testnets (Sepolia family, BSC testnet,
+Fuji, Kairos, Amoy), and Cosmos (Osmosis, Neutron). Venue families include
+Uniswap V2/V3/V4 and forks, Solidly/Velodrome/Aerodrome (+Slipstream),
+Curve (Stable/Twocrypto/Tricrypto/FXSwap), Balancer V2, Liquidity Book,
+Fluid DEX, PancakeSwap Infinity CLAMM, SyncSwap, iZiSwap, Maverick,
+KLAYswap, Ramses, Fluxion, ERC-4626/PSM/LST/Aave mint-redeem linear legs,
+and liquidation legs. A venue counts as supported only after router/executor
+transactions through it pass on testnet, or on a revm fork where no testnet
+venue exists.
 
+## Library usage
+
+Embed `Engine` and loop `find_best_route_async` (reference bot: `src/main.rs`):
+
+```rust
+use alloy::providers::ProviderBuilder;
+use arlanda::{Chain, Engine, constants};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let chain = Chain::Unichain;
+    let config = constants::get_config(chain);
+    let urls = arlanda::resolve_rpc_urls(config.default_rpc_endpoints);
+    let provider = ProviderBuilder::new()
+        .connect_client(arlanda::build_rpc_client(&urls).await);
+
+    let mut engine = Engine::new(provider);
+    for disc in arlanda::registry::build_discoveries(&config.dexes, API_KEY, chain) {
+        engine.add_discovery(disc);
+    }
+    // Optional: local revm validation (no deployed router needed)
+    // engine.set_revm_validation(rpc_url, init_code);
+    // Extra profit-token anchors: set PROFIT_TOKENS=0x…,0x… (subcycles
+    // re-anchor to them; flash-source checked for non-primary anchors).
+
+    loop {
+        let report = engine
+            .find_best_route_async(chain, arlanda::TokenId::evm(config.weth))
+            .await?;
+        if report.best_net_profit > alloy::primitives::U256::ZERO {
+            // report.instructions / report.best_net_profit (single best cycle;
+            // summed estimates over pool-sharing cycles are NOT realizable)
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    }
+}
 ```
-TokenId { Evm(Address), Cosmos(String) }     ← chain-agnostic token identity
-         │
-         ▼
-AnyPool (pool abstraction)                   ← per-DEX pool types
-  ├── UniswapV2Pool / V3Pool / V4Pool
-  ├── VelodromeV1/V2 Volatile/Stable
-  ├── VelodromeSlipstreamPool (Aerodrome CL)
-  ├── CurvePool (StableSwap-NG / Tricrypto-NG)
-  ├── SkyPool (PSM + ERC-4626 savings vault)
-  ├── AavePool (flash-loan source)
-  ├── IziSwapPool (iZUMi discretized CL)
-  ├── MaverickPool (bin AMM)
-  ├── SyncSwapPool (vault AMM)
-  ├── IdentityPool (1:1 wrappers / LST rate legs)
-  └── CosmosPool::OsmosisGamm (Osmosis GAMM)
-         │
-         ▼
-LoopSolver                                   ← negative-cycle enumeration
-  (DFS on Bellman-Ford log-price graph,      ← tx_decomposer::analytic_optimal_input
-   configurable MAX_HOPS / SEARCH_BUDGET)    ← closed-form optimal input sizing
-         │
-         ├── revm (in-process EVM fork)      ← EVM validation + V4 prefetch
-         ├── EraVM sidecar                   ← ZKsync Era zkEVM validation
-         └── Closed-form (Cosmos GAMM)       ← Osmosis constant-weighted-product
-```
 
-Key modules:
+Event-driven: `engine.spawn_log_subscription(ws_urls, chain, profit_token)`
+keeps topology push-fresh via Sync/Swap logs (address-scoped, multi-endpoint
+failover, getLogs catch-up); re-solve per block/tick.
 
-| Module | Role |
-|--------|------|
-| `engine` | Orchestrates discovery, refresh, solve, validate |
-| `loop_solver` | Bellman-Ford negative-cycle finder |
-| `tx_decomposer` | Analytic optimal sizing + cycle decomposition |
-| `topology` | Graph construction from pool reserves |
-| `discovery` | Per-DEX pool discovery (subgraph + on-chain) |
-| `pools` | Pool math (quote, refresh, update from logs) |
-| `enumerator` | Batched on-chain pool state refresh |
-| `revm_sim` | In-process EVM simulation via revm |
-| `eravm_client` | IPC client for the ZKsync EraVM sidecar |
-| `executor` | Calldata encoding for the ArbitrageRouter |
-| `mempool` | Pending-tx backrun detector (Ethereum) |
-| `constants` | Per-chain addresses and default RPC endpoints |
-| `registry` | DEX entry registry + discovery factory |
+## How it works
 
-## Supported Chains
+discovery → topology → analytic tick (log-rate filter, analytic-optimal-profit
+ranking, Möbius closed-form sizing, gas-deducted net screen) → revm
+whole-cycle validation (warm state cache, WS slot-attribution invalidation,
+parallel + JSON-RPC-batch fetch) → `RouteReport` → optional submit
+(Flashbots/direct, opt-in only).
 
-| Chain | Chain ID | Notes |
-|-------|----------|-------|
-| Ethereum | 1 | EVM |
-| Arbitrum One | 42161 | EVM |
-| Optimism | 10 | EVM, WS_SUB mode |
-| Base | 8453 | EVM |
-| Polygon | 137 | EVM |
-| ZKsync Era | 324 | zkEVM; EraVM sidecar for validation |
-| Unichain | 130 | EVM, OP Stack |
-| Monad | 143 | EVM, ~400ms blocks |
-| Arc testnet | 5042002 | EVM testnet |
-| Kaia (Klaytn) | 8217 | EVM |
-| Kaia Kairos | 1001 | EVM testnet |
-| Kava EVM | 2222 | EVM |
-| Kava testnet | 2221 | EVM testnet |
-| Tempo | 4217 | EVM (no native gas token) |
-| Tempo testnet | 42431 | EVM testnet |
-| Sepolia | 11155111 | EVM testnet |
-| Osmosis | osmosis-1 | Cosmos SDK; GAMM pools via LCD REST |
+Analytic best is an upper bound: thin pools make it a phantom often.
+`best_net_profit` after revm validation is the number to trust; hand-verify
+any "net-profitable" claim. L2 gas is deducted; OP-stack L1 data fee is not.
 
-## Supported DEX Families
+## Features
 
-Discovery modules are in `src/discovery/`:
+- `persistent-cache` (default off): on-disk revm + topology snapshot,
+  runtime opt-in via `Engine::set_persistent_cache(...)` or `REVM_CACHE_PATH`.
+  Storage values are not trusted — slots are refetched at the fork block.
+  Helps cold restart; long-lived processes pay nothing when off.
+- `ipopt-solver`: Ipopt equilibrium solver (heavy native build).
 
-| Family | Variants | Discovery |
-|--------|----------|-----------|
-| Uniswap V2 | V2 + forks (SushiSwap, PancakeSwap, Koi, SpaceFi, GemSwap, DragonSwap, …) | Subgraph or on-chain `allPairs` |
-| Uniswap V3 | V3 + forks (SushiSwap V3, PancakeSwap V3, Kinetix V3, …) | Subgraph or on-chain `PoolCreated` scan |
-| Uniswap V4 | V4 (Ethereum, Optimism, Unichain) | Subgraph |
-| Solidly / Velodrome | V1 stable/volatile, V2 stable/volatile | Subgraph or on-chain `allPairs` |
-| Aerodrome / Velodrome CL | Slipstream (concentrated liquidity) | Subgraph |
-| Curve | StableSwap-NG, Tricrypto-NG, Twocrypto-NG | On-chain factory enumeration |
-| Balancer | V2 weighted pools | Balancer GraphQL API |
-| SyncSwap | Classic (xy=k) + Stable (Solidly curve) | On-chain PoolMaster enumeration |
-| iZiSwap (iZUMi) | Discretized-liquidity CL | Subgraph + on-chain Quoter |
-| Maverick V2 | Bin AMM | On-chain factory enumeration |
-| KLAYswap | Kaia-native AMM | On-chain |
-| Sky / Spark | PSM (USDS/DAI↔USDC) + ERC-4626 vaults (sUSDS/sDAI) | Synthetic (no factory) |
-| Aave V3 | Flash-loan source | Subgraph (liquidation discovery) |
-| Morpho | Isolated lending markets | Subgraph (liquidation discovery) |
-| Comet (Compound V3) | Lending | On-chain (liquidation discovery) |
-| Venus | Compound V2 fork (ZKsync) | On-chain (liquidation discovery) |
-| Osmosis GAMM | Weighted-product AMM | Cosmos LCD REST |
-
-## How to Run
+## Resident mode
 
 ```sh
-# Required: chain name and RPC endpoint(s)
-CHAIN=zksync RPC_URLS=https://mainnet.era.zksync.io cargo run
-
-# Multiple endpoints (FallbackLayer load-balances across them)
-CHAIN=ethereum RPC_URLS=https://rpc1.example.com,https://rpc2.example.com cargo run
+CHAIN=unichain WS_SUB=1 REVM_SIM=1 RPC_URL=https://unichain-rpc.publicnode.com \
+RPC_URLS=https://unichain-rpc.publicnode.com \
+WS_RPC_URLS=wss://unichain-rpc.publicnode.com \
+WS_TICK_MS=5000 WS_TICKS=0 WS_CONFIRM_USD=0.1 WS_CONFIRM_COOLDOWN_SECS=0 \
+SEARCH_BUDGET=500000 cargo run --release --features persistent-cache
 ```
 
-### Detection Modes
+Analytic ticks run continuously; a tick whose gas-deducted analytic net
+clears `WS_CONFIRM_USD` spawns one revm confirm (never blocks ticks, one in
+flight). `ALERT net_candidate` = revm-validated net > 0 candidate, not a
+confirmed opportunity. Railway profile: `Dockerfile.railway`,
+`docs/railway-speed-test.md` (simulation-only, router/key force-unset).
 
-| Env var | Effect |
-|---------|--------|
-| _(default)_ | Snapshot / equilibrium scan |
-| `WS_SUB=1` | Subscribe to confirmed swap logs; re-solve on perturbation |
-| `MEMPOOL_BACKRUN=1` | Watch Ethereum pending mempool; simulate + back-run |
-| `BG_ROUTE_LOOP=1` | Continuous background route re-evaluation |
-| `REVM_SIM=1` | Enable in-process EVM validation via revm |
+## Superchain interop
 
-### Tuning Knobs
+Testnet-proven (OP Sepolia ↔ Unichain Sepolia, Lagoon): `sendETH` roundtrip
+legs land, but relay is manual and a relayed message cannot initiate the
+return leg — cross-chain cycles are **not atomic** (4 txs, capital resident
+on both chains). Mainnet activation is scheduled 2027-01-11; re-measure then.
+See PR #87 notes.
 
-| Env var | Default | Effect |
-|---------|---------|--------|
-| `DEX_ONLY` | _(all)_ | Comma-separated DEX names to include (e.g. `uniswap_v2,uniswap_v3`) |
-| `MAX_HOPS` | 8 | Longest cycle the loop solver will enumerate |
-| `MAX_CANDIDATES` | 64 | Cycles forwarded to on-chain validation |
-| `SEARCH_BUDGET` | 50000 | DFS step budget for cycle enumeration |
-| `MIN_V3_LIQUIDITY` | 0 | Drop V3 pools below this liquidity threshold |
-| `MESSARI_MIN_TVL` | 0 | Drop Messari-schema V3 pools below this TVL (USD) |
-| `SLIPSTREAM_MIN_TVL` | 0 | Drop Slipstream pools below this TVL (USD) |
-| `SOLIDLY_MAX_POOLS` | _(all)_ | Cap on-chain Solidly pool enumeration |
-| `RPC_URLS` | chain default | Comma-separated RPC endpoint override |
-| `RPC_MAX_RETRIES` | 10 | Retry count for transient RPC errors |
-| `RPC_BACKOFF_MS` | 400 | Base backoff for RPC retries (ms) |
+## Environment variables
+
+Library users configure via `Engine` setters; env vars are the binary layer.
+
+### Core / chain / RPC
+| Var | Meaning |
+|---|---|
+| `CHAIN` | Chain name (ethereum, unichain, monad, …) |
+| `RPC_URL` | Single read endpoint (also revm fork backing; required for `REVM_SIM`) |
+| `RPC_URLS` | CSV endpoints, load-balanced with failover |
+| `RPC_ACTIVE_COUNT` | Simultaneously active endpoints (default 5) |
+| `RPC_MAX_RETRIES` / `RPC_BACKOFF_MS` / `RPC_TIMEOUT_SECS` / `RPC_CUPS` | Retry/backoff/timeout/rate tuning |
+| `WS_RPC_URLS` / `WS_RPC_URL` | WS endpoints (CSV preferred, failover) |
+| `PROFIT_TOKEN` | Primary anchor token (default chain WETH) |
+| `PROFIT_TOKENS` | CSV extra anchors; subcycles re-anchor to them |
+| `PROFIT_DENOM` | Cosmos anchor denom (default uosmo/untrn) |
+| `PROFIT_TOKEN_USD` | Anchor USD price override for $ thresholds |
+| `DEX_ONLY` | CSV DexEntry names to restrict discovery |
+
+### Solver / ranking
+| Var | Meaning |
+|---|---|
+| `MAX_HOPS` | Longest cycle (default 8) |
+| `MAX_CANDIDATES` | Candidate cap forwarded to validation (default 256; resident 1024) |
+| `SEARCH_BUDGET` | DFS step budget (default 50000; resident 500000) |
+| `RANK_MODE` | `analytic` (default) / `depth` / `weight` |
+| `DEPTH_RANK` | Depth-score ranking toggle |
+| `NET_GAS_SCREEN` | `0` disables gas-deducted analytic screen |
+| `ANALYTIC_GAS_PRICE_WEI` / `ANALYTIC_GAS_TTL_SECS` | Pin/cache gas price for net screen |
+| `MIN_PROFIT_WEI` | Minimum net to report |
+| `SIZE_SWEEP_*` / `SIZE_ONCHAIN_*` | Size-ladder sweep bounds/step |
+
+### Resident / WS
+| Var | Meaning |
+|---|---|
+| `WS_SUB` | Resident log-subscription mode |
+| `WS_TICK_MS` / `WS_TICK_SECS` | Analytic tick interval |
+| `WS_TICKS` | Tick count (`0` = infinite) |
+| `WS_CONFIRM_USD` | Analytic net $ threshold spawning revm confirm |
+| `WS_CONFIRM_COOLDOWN_SECS` | Confirm throttle (default 0 = none) |
+| `WS_FULL_VALIDATE` / `WS_FULL_VALIDATE_EVERY_TICKS` | Periodic full validation |
+| `WS_ADDR_CHUNK` | Addresses per WS subscription |
+| `WS_CONNECT_ATTEMPTS` / `WS_CONNECT_TIMEOUT_SECS` / `WS_SUBSCRIBE_TIMEOUT_SECS` | WS connect tuning |
+| `GET_LOGS_ADDR_CHUNK` | Initial getLogs address chunk (adapts to provider cap) |
+| `BG_ROUTE_LOOP` / `BG_ROUTE_INTERVAL_SECS` / `BG_ROUTE_TICKS` | Background route loop |
+| `MEMPOOL_BACKRUN` / `MEMPOOL_CONCURRENCY` | Ethereum mempool backrun detector |
+
+### revm validation / cache
+| Var | Meaning |
+|---|---|
+| `REVM_SIM` | In-process revm validation |
+| `REVM_DRAGON` | Inject DragonArbExecutor (PM-less chains) instead of ArbitrageRouter |
+| `ROUTER_ARTIFACT` | Router/Dragon artifact JSON path |
+| `REVM_CACHE_PATH` | Persistent-cache directory (feature required, per profile) |
+| `REVM_CACHE_MAX_AGE_BLOCKS_PERSIST` / `REVM_CACHE_MAX_AGE_BLOCKS` | Snapshot/cache age limits |
+| `REVM_FETCH_CHUNK` | JSON-RPC batch size for slot refetch (default 100) |
+| `REVM_PARALLEL_WORKERS` / `REVM_PARALLEL_VERIFY` | Parallel fetch/verify workers |
+| `REVM_BATCH_TIMEOUT_SECS` / `REVM_CALL_TIMEOUT_MS` | Validation budgets |
+| `REVM_PREFETCH_CHUNK` / `REVM_PREFETCH_CONCURRENCY` / `REVM_PREFETCH_TIMEOUT_SECS` / `REVM_PREFETCH_READ_TIMEOUT_SECS` / `REVM_NO_PREFETCH` | V4 prefetch tuning |
+| `REVM_NO_SLOT_ATTRIBUTION` / `REVM_V4_WHOLE_PM_EVICT` | Cache invalidation fallbacks |
+| `REVM_GAS_BUFFER_PCT` | Gas estimate buffer |
+| `REVM_DIAG` / `REVM_TRACE` | Diagnostics |
+| `VALIDATE_BATCH` / `VALIDATE_CHUNK` | eth_call validation batching |
+| `MULTICALL3_CHUNK` / `MULTICALL3_WAVE` / `MULTICALL3_TIMEOUT_MS` | Multicall3 batching |
+| `V4_EXTSLOAD_CHUNK` / `V4_REFRESH_CONCURRENCY` / `V4_INCLUDE_HOOKED` / `V4_FROM_BLOCK` | V4 refresh/discovery |
+| `REFRESH_TIMEOUT_SECS` | Refresh timeout |
+
+### Discovery tuning
+| Var | Meaning |
+|---|---|
+| `SUBGRAPH_URL` / `V3_SUBGRAPH_URL` (+ per-DEX `*_SUBGRAPH_URL`) | Subgraph overrides |
+| `BALANCER_DISCOVERY` / `BALANCER_API_URL` / `BALANCER_API_FALLBACK` / `BALANCER_TEST_RPC` | Balancer discovery |
+| `CURVE_MAX_POOLS` / `SOLIDLY_MAX_POOLS` / `SLIPSTREAM_MAX_POOLS` / `SYNCSWAP_MAX_POOLS` / `MAVERICK_MAX_POOLS` / `ONCHAIN_V2_MAX_POOLS` / `ASTROPORT_MAX_POOLS` / `LB_MAX_POOLS` | Per-family pool caps |
+| `MESSARI_MIN_TVL` / `SLIPSTREAM_MIN_TVL` / `V2_MIN_TVL` / `V2_MAX_TVL` / `V3_MIN_TVL` / `V3_MAX_TVL` | TVL filters |
+| `LB` / `LB_BIN_RADIUS` / `LB_MIN_WINDOW_VALUE_Y` / `LB_SCAN_PAIRS` | Liquidity Book |
+| `MAVERICK` / `SEED_V3_POOLS` / `V2_FACTORY` / `V3_FROM` / `EQUILIBRE_FACTORY` | Family overrides |
+| `INFINITY_FROM_BLOCK` / `INFINITY_INCLUDE_HOOKED` | Pancake Infinity |
+| `GECKOTERMINAL_API_BASE` / `GT_MAX_PAGES` | GeckoTerminal discovery |
+| `OSMOSIS_MIN_LIQUIDITY` / `NEUTRON_LCD` / `NEUTRON_MIN_LIQUIDITY` / `ASTROPORT_QUERY_DELAY_MS` / `COSMOS_LIVE` | Cosmos |
+
+### Liquidations
+| Var | Meaning |
+|---|---|
+| `LIQUIDATIONS` | Enable liquidation discoveries |
+| `AAVE_LIQ_SUBGRAPH` / `MORPHO_API_URL` | Borrower data sources |
+| `LIQ_MAX_USERS` / `LIQ_HF_MAX` / `LIQ_API_TIMEOUT_SECS` / `LIQ_ONCHAIN_VERIFY` / `LIQ_EMIT_ABSORB_CANDIDATES` | Liquidation tuning |
+| `VENUS_CANDIDATES` / `VENUS_MAX_MARKETS` | Venus |
+
+### Execution (opt-in; never set for monitoring)
+| Var | Meaning |
+|---|---|
+| `ARBITRAGE_ROUTER` | Deployed router (validation/submission) |
+| `PRIVATE_KEY` | Signer — only with explicit operator intent |
+| `SUBMIT_TX` / `SUBMIT_FROM` | Enable submission / sender |
+| `FLASHBOTS_RELAY` / `FLASHBOTS_BLOCKS` / `FLASHBOTS_PROTECT` | Bundle submission |
+| `GAS_LIMIT` | Submission gas limit |
+| `KAIA_FLASH` / `KAIA_RPC` / `KAIA_SIMULATE_ONLY` | Kaia execution path |
+| `E2E_TESTNET` / `E2E_TOLERANCE_BPS` | Testnet end-to-end execution |
+| `DEBUG_CYCLES` / `DEBUG_ROUTER` / `MPO_DAG_EXPERIMENT` / `ERAVM_SMOKE` / `ERAVM_VALIDATOR_BIN` | Debug/experiments |
 
 ## Safety
 
-**Monitor-only by default.** No `PRIVATE_KEY` env var is read and no transaction is
-submitted until an operator explicitly enables execution. All cycle sizing uses a
-closed-form analytic model; on-chain Quoter validation runs before any optional
-execution step. EraVM (ZKsync) transactions additionally run through an isolated sidecar
-validator (`eravm-validator/`) to avoid mainnet reverts.
+Monitor-only by default. Sentinel legs (ArbitrageRouter encoding) must never
+be passed to the Balancer-flash `ArbitrageExecutor` (raw calls to code-less
+sentinel addresses silently no-op). Endpoint URLs are redacted to
+scheme://host in logs. See `docs/ARCHITECTURE.md` for the module map.
