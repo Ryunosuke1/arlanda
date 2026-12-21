@@ -9,9 +9,9 @@
 - Pre-existing failure: `test_solver_extreme_prices` (convergence threshold on pathological prices, unrelated to changes).
 
 ## Run
-- `cargo run --bin arlanda` — connects to Ethereum mainnet via endpoints in `src/constants.rs`. Requires no env vars by default (API keys are in code for Alchemy/DRPC/Tenderly).
+- `cargo run --bin arlanda` — connects via public RPC endpoints in `src/constants.rs` (publicnode etc.). No API keys are in code; keyed endpoints, if needed, come from env vars only.
 - Env vars: `CHAIN` (ethereum|arbitrum|optimism|base|polygon), `SUBGRAPH_URL`, `V3_SUBGRAPH_URL`, `PROFIT_TOKEN`.
-- Subgraph gateways embed a hardcoded API key (`REDACTED`); override via env or constants.
+- Subgraph gateway access uses the `GRAPH_API_KEY` env var (or `SUBGRAPH_URL` / `V3_SUBGRAPH_URL` overrides). Never commit API keys.
 
 ## Architecture
 - **Entrypoint**: `src/main.rs` → `Engine::find_best_route()` (`src/engine.rs`)
