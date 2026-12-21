@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 
 ANVIL_PORT="${ANVIL_PORT:-8545}"
 RPC_URL="http://localhost:$ANVIL_PORT"
-FORK_URL="${FORK_URL:-https://eth-mainnet.g.alchemy.com/v2/REDACTED}"
+FORK_URL="${FORK_URL:-https://ethereum-rpc.publicnode.com}"
 POOL_MANAGER="${POOL_MANAGER:-0x000000000004444c5dc75cB358380D2e3dE08A90}"
 
 # 1. Start anvil fork in background
