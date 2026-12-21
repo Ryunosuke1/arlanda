@@ -27,6 +27,7 @@ pub mod klayswap;
 pub mod balancer;
 pub mod messari_v3;
 pub mod geckoterminal_v3;
+pub mod geckoterminal_v4;
 pub mod curve_factory;
 pub mod aave_liquidation;
 pub mod morpho_liquidation;
@@ -109,6 +110,10 @@ pub enum AnyDiscovery {
     /// on-chain factory verification (chains with dead subgraphs and a
     /// tiny eth_getLogs range cap, e.g. Monad).
     GeckoTerminalV3(geckoterminal_v3::GeckoTerminalV3Discovery),
+    /// Uniswap V4 discovery via GeckoTerminal pool enumeration + PoolId-hash
+    /// verification of the reconstructed PoolKey (chains whose Initialize
+    /// scan is impractical at the eth_getLogs range cap, e.g. Monad).
+    GeckoTerminalV4(geckoterminal_v4::GeckoTerminalV4Discovery),
     /// Compound V3 (Comet) liquidations (buyCollateral storefront).
     CometLiquidation(comet_liquidation::CometLiquidationDiscovery),
     /// Venus (Compound-V2 fork) liquidations — BNB Core + zkSync isolated pools.
@@ -151,6 +156,7 @@ impl AnyDiscovery {
             Self::Balancer(d) => d.discover(provider, chain).await,
             Self::MessariV3(d) => d.discover(provider, chain).await,
             Self::GeckoTerminalV3(d) => d.discover(provider, chain).await,
+            Self::GeckoTerminalV4(d) => d.discover(provider, chain).await,
             Self::CurveFactory(d) => d.discover(provider, chain).await,
             Self::CurveTricryptoFactory(d) => d.discover(provider, chain).await,
             Self::CurveTwocryptoFactory(d) => d.discover(provider, chain).await,

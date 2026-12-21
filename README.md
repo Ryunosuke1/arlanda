@@ -169,7 +169,7 @@ Library users configure via `Engine` setters; env vars are the binary layer.
 | `REVM_DIAG` / `REVM_TRACE` | Diagnostics |
 | `VALIDATE_BATCH` / `VALIDATE_CHUNK` | eth_call validation batching |
 | `MULTICALL3_CHUNK` / `MULTICALL3_WAVE` / `MULTICALL3_TIMEOUT_MS` | Multicall3 batching |
-| `V4_EXTSLOAD_CHUNK` / `V4_REFRESH_CONCURRENCY` / `V4_INCLUDE_HOOKED` / `V4_FROM_BLOCK` | V4 refresh/discovery |
+| `V4_EXTSLOAD_CHUNK` / `V4_REFRESH_CONCURRENCY` / `V4_INCLUDE_HOOKED` / `V4_FROM_BLOCK` / `V4_BLOCK_PAGE` / `V4_SCAN_MAX_WINDOWS` / `V4_SCAN_DEADLINE_SECS` / `V4_SCAN_CONCURRENCY` | V4 refresh/discovery (Initialize scan is window-budgeted; over-budget scans only the most recent windows and warns) |
 | `REFRESH_TIMEOUT_SECS` | Refresh timeout |
 
 ### Discovery tuning
