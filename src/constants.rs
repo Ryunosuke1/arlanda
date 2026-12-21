@@ -72,10 +72,40 @@ pub const ARBITRUM_CONFIG: ChainConfig = ChainConfig {
         "https://arbitrum.drpc.live/arbitrum/REDACTED",
     ],
     dexes: &[
-        // V2 is not prominent on Arbitrum.
         DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "FQ6JYszEKApsBpAmiHesRsd9Ygc6mzmpNRANeVQFYoVX", None, "V3_SUBGRAPH_URL"),
+        // Uniswap V4 via The Graph (`uniswap-v4-arbitrum` subgraph).
+        DexEntry::with_env("uniswap_v4", DexFamily::UniswapV4, "G5TsTKNi8yhPSV7kycaE23oWbqv9zzNqR49FoEQjzq1r", None, "V4_SUBGRAPH_URL"),
+        // SushiSwap V2 enumerated on-chain (~33k pairs via `allPairs`).
+        DexEntry::onchain_v2("sushiswap_v2", ARB_SUSHISWAP_V2_FACTORY).with_router(ARB_SUSHISWAP_V2_ROUTER),
+        // SushiSwap V3 + PancakeSwap V3 via on-chain `PoolCreated` scans
+        // (factories/quoters verified on-chain 2026-12-01).
+        DexEntry::onchain_v3("sushiswap_v3", ARB_SUSHISWAP_V3_FACTORY, ARB_SUSHISWAP_V3_QUOTER_V2, ARB_SUSHISWAP_V3_FROM_BLOCK),
+        DexEntry::onchain_v3("pancakeswap_v3", PANCAKESWAP_V3_FACTORY, PANCAKESWAP_V3_QUOTER_V2, ARB_PANCAKESWAP_V3_FROM_BLOCK).with_router(ARB_PANCAKESWAP_V3_ROUTER),
+        // Balancer V2 — the Vault is the cross-chain canonical address and
+        // the Balancer GraphQL API serves ARBITRUM.
+        DexEntry::balancer("balancer_v2", BALANCER_V2_VAULT),
     ],
 };
+
+// --- Arbitrum DEX addresses (verified on-chain 2026-12-01) ---
+/// SushiSwap V2 factory on Arbitrum (Sushi's standard multi-chain deployment;
+/// `allPairsLength` = 33,000 at verification time).
+pub const ARB_SUSHISWAP_V2_FACTORY: Address = address!("c35DADB65012eC5796536bD9864eD8773aBc74C4");
+/// SushiSwap V2 router on Arbitrum (`factory()` -> the factory above).
+pub const ARB_SUSHISWAP_V2_ROUTER: Address = address!("1b02dA8Cb0d097eB8D57A175b88c7D8b47997506");
+/// SushiSwap V3 factory on Arbitrum.
+pub const ARB_SUSHISWAP_V3_FACTORY: Address = address!("1af415a1eba07a4986a52b6f2e7de7003d82231e");
+/// SushiSwap V3 QuoterV2 on Arbitrum. Verified: `factory()` -> Sushi V3
+/// factory; `quoteExactInputSingle` returns sane quotes (QuoterV2 ABI).
+pub const ARB_SUSHISWAP_V3_QUOTER_V2: Address = address!("0524e833ccd057e4d7a296e3aaab9f7675964ce1");
+/// First `PoolCreated` block of the Sushi V3 factory (log binary search).
+pub const ARB_SUSHISWAP_V3_FROM_BLOCK: u64 = 76_082_155;
+/// PancakeSwap V3 SmartRouter on Arbitrum (factory/quoter are the cross-chain
+/// canonical `PANCAKESWAP_V3_FACTORY` / `PANCAKESWAP_V3_QUOTER_V2`). Like the
+/// Ethereum SmartRouter, its `exactInputSingle` keeps the deadline param.
+pub const ARB_PANCAKESWAP_V3_ROUTER: Address = address!("32226588378236Fd0c7c4053999F88aC0e5cAc77");
+/// First `PoolCreated` block of the Pancake V3 factory on Arbitrum.
+pub const ARB_PANCAKESWAP_V3_FROM_BLOCK: u64 = 101_036_145;
 
 // --- Optimism ---
 pub const OPTIMISM_CONFIG: ChainConfig = ChainConfig {
@@ -144,8 +174,33 @@ pub const BASE_CONFIG: ChainConfig = ChainConfig {
         // most-recent N (where meme pairs live). This is where most Base meme
         // liquidity actually sits (the CL subgraph above is blue-chip).
         DexEntry::onchain_solidly("aerodrome_v2", AERODROME_POOL_FACTORY),
+        // Uniswap V4 via The Graph (`uniswap-v4-base` subgraph).
+        DexEntry::with_env("uniswap_v4", DexFamily::UniswapV4, "HNCFA9TyBqpo5qpe6QreQABAA1kV8g46mhkCcicu6v2R", None, "V4_SUBGRAPH_URL"),
+        // PancakeSwap V3 + SushiSwap V3 via on-chain `PoolCreated` scans
+        // (factories/quoters verified on-chain 2026-12-01).
+        DexEntry::onchain_v3("pancakeswap_v3", PANCAKESWAP_V3_FACTORY, PANCAKESWAP_V3_QUOTER_V2, BASE_PANCAKESWAP_V3_FROM_BLOCK).with_router(BASE_PANCAKESWAP_V3_ROUTER),
+        DexEntry::onchain_v3("sushiswap_v3", BASE_SUSHISWAP_V3_FACTORY, BASE_SUSHISWAP_V3_QUOTER_V2, BASE_SUSHISWAP_V3_FROM_BLOCK),
     ],
 };
+
+// --- Base DEX addresses (verified on-chain 2026-12-01) ---
+/// PancakeSwap V3 SmartRouter on Base (factory/quoter are the cross-chain
+/// canonical `PANCAKESWAP_V3_FACTORY` / `PANCAKESWAP_V3_QUOTER_V2`).
+/// Verified: `factory()` -> Pancake V3 factory.
+pub const BASE_PANCAKESWAP_V3_ROUTER: Address = address!("678Aa4bF4E210cf2166753e054d5b7c31cc7fa86");
+/// Conservative pre-launch bound for the Pancake V3 `PoolCreated` scan
+/// (Pancake V3 launched on Base Oct 2023). Exact first-`PoolCreated` block
+/// not yet pinned — public Base RPCs refuse old-range `eth_getLogs` from
+/// this environment; refine when an archive RPC is available.
+pub const BASE_PANCAKESWAP_V3_FROM_BLOCK: u64 = 2_000_000;
+/// SushiSwap V3 factory on Base (WETH/USDC pools verified via `getPool`).
+pub const BASE_SUSHISWAP_V3_FACTORY: Address = address!("c35DADB65012eC5796536bD9864eD8773aBc74C4");
+/// SushiSwap V3 QuoterV2 on Base. Verified: `factory()` -> Sushi V3 factory;
+/// `quoteExactInputSingle` returns sane quotes.
+pub const BASE_SUSHISWAP_V3_QUOTER_V2: Address = address!("b1e835dc2785b52265711e17fccb0fd018226a6e");
+/// Conservative pre-launch bound for the Sushi V3 `PoolCreated` scan
+/// (Sushi V3 reached Base in late 2023); see the Pancake note above.
+pub const BASE_SUSHISWAP_V3_FROM_BLOCK: u64 = 4_000_000;
 
 // --- ZKsync Era (chain 324) ---
 // UniV2-fork factories (verified on-chain: factory() reverse-lookup from live
@@ -408,10 +463,42 @@ pub const POLYGON_CONFIG: ChainConfig = ChainConfig {
         "https://polygon.drpc.live/polygon/REDACTED",
     ],
     dexes: &[
-        DexEntry::with_env("uniswap_v2", DexFamily::UniswapV2, "763927...", None, "SUBGRAPH_URL"), // Placeholder id
         DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "3hCPRGf4z88VC5rsBKU5AA9FBBq5nF3jbKJG7VZCbhjm", None, "V3_SUBGRAPH_URL"),
+        // QuickSwap V2 — Polygon's dominant V2. Uniswap V2 itself is not
+        // deployed on Polygon; the previous "uniswap_v2" entry carried a
+        // placeholder subgraph id ("763927...") and could never return pools.
+        // Enumerated on-chain (~137k pairs via `allPairs`).
+        DexEntry::onchain_v2("quickswap_v2", POLYGON_QUICKSWAP_V2_FACTORY).with_router(POLYGON_QUICKSWAP_V2_ROUTER),
+        // SushiSwap V2 (standard multi-chain factory; ~11k pairs) + V3
+        // (factory/quoter verified on-chain 2026-12-01).
+        DexEntry::onchain_v2("sushiswap_v2", POLYGON_SUSHISWAP_V2_FACTORY).with_router(POLYGON_SUSHISWAP_V2_ROUTER),
+        DexEntry::onchain_v3("sushiswap_v3", POLYGON_SUSHISWAP_V3_FACTORY, POLYGON_SUSHISWAP_V3_QUOTER_V2, POLYGON_SUSHISWAP_V3_FROM_BLOCK),
+        // Balancer V2 — canonical Vault; the Balancer API serves POLYGON.
+        DexEntry::balancer("balancer_v2", BALANCER_V2_VAULT),
     ],
 };
+
+// --- Polygon DEX addresses (verified on-chain 2026-12-01) ---
+/// QuickSwap V2 factory on Polygon (`allPairsLength` = 136,854 at
+/// verification time).
+pub const POLYGON_QUICKSWAP_V2_FACTORY: Address = address!("5757371414417b8C6CAad45bAeF941aBc7d3Ab32");
+/// QuickSwap V2 router (`factory()` -> the factory above, verified).
+pub const POLYGON_QUICKSWAP_V2_ROUTER: Address = address!("a5E0829CaCEd8fFDD4De3c43696c57F7D7A678ff");
+/// SushiSwap V2 factory on Polygon (Sushi's standard multi-chain deployment;
+/// `allPairsLength` = 11,119 at verification time).
+pub const POLYGON_SUSHISWAP_V2_FACTORY: Address = address!("c35DADB65012eC5796536bD9864eD8773aBc74C4");
+/// SushiSwap V2 router on Polygon (`factory()` -> the factory above).
+pub const POLYGON_SUSHISWAP_V2_ROUTER: Address = address!("1b02dA8Cb0d097eB8D57A175b88c7D8b47997506");
+/// SushiSwap V3 factory on Polygon (WETH/USDC.e pools verified via `getPool`).
+pub const POLYGON_SUSHISWAP_V3_FACTORY: Address = address!("917933899c6a5f8e37f31e19f92cdbff7e8ff0e2");
+/// SushiSwap V3 QuoterV2 on Polygon. Verified: `factory()` -> Sushi V3
+/// factory; quotes are sane at small size (the WETH/USDC.e pools are thin).
+pub const POLYGON_SUSHISWAP_V3_QUOTER_V2: Address = address!("b1e835dc2785b52265711e17fccb0fd018226a6e");
+/// Conservative pre-launch bound for the Sushi V3 `PoolCreated` scan
+/// (Sushi V3 launched May 2023). The exact first-`PoolCreated` block is not
+/// yet pinned — public Polygon RPCs refuse old-range `eth_getLogs` from
+/// this environment; refine when an archive RPC is available.
+pub const POLYGON_SUSHISWAP_V3_FROM_BLOCK: u64 = 42_000_000;
 
 // --- Ethereum Sepolia (testnet) ---
 pub const SEPOLIA_CONFIG: ChainConfig = ChainConfig {
@@ -606,6 +693,146 @@ pub const NEUTRON_CONFIG: ChainConfig = ChainConfig {
     dexes: &[],
 };
 
+// --- Robinhood Chain mainnet (Arbitrum Orbit L2; chain id 4663, ETH gas) ---
+// Launched 2026-07-01 with Uniswap v2/v3/v4 live from day one. The Graph has
+// NO subgraphs for this chain (Substreams only), so discovery is on-chain
+// factory enumeration, wired like Kaia/Tempo — no subgraph ids involved.
+//
+// Every address below is from Uniswap's official deployment docs
+// (developers.uniswap.org v2/v3 deployment pages + governance proposal #99)
+// and was verified against the chain's public RPC on 2026-11-27:
+//   - V2 factory `allPairsLength()` = 155,781; V2 router `factory()`/`WETH()`
+//     return the factory / aeWETH below.
+//   - V3 QuoterV2 `factory()` returns the V3 factory; `getPool(WETH, USDG,
+//     500)` returns the live pool 0x69Bf…8d9a.
+//   - V3 SwapRouter02 and the V4 PoolManager carry code (V4 discovery itself
+//     is NOT wired: it is subgraph-only in this codebase and no Graph subgraph
+//     exists here — Goldsky/Ormi subgraphs are a future env-override option).
+// The chain's primary dollar quote is USDG (Paxos Global Dollar, 6 dec), which
+// fills the `usdc` slot (cf. Tempo's pathUSD filling both slots).
+pub const ROBINHOOD_WETH: Address = address!("0Bd7D308f8E1639FAb988df18A8011f41EAcAD73"); // aeWETH (Arbitrum-bridged WETH)
+pub const ROBINHOOD_USDG: Address = address!("5fc5360D0400a0Fd4f2af552ADD042D716F1d168"); // USDG (6 dec)
+pub const ROBINHOOD_UNIV2_FACTORY: Address = address!("8bceaa40b9acdfaedf85adf4ff01f5ad6517937f");
+pub const ROBINHOOD_UNIV2_ROUTER: Address = address!("89e5db8b5aa49aa85ac63f691524311aeb649eba");
+pub const ROBINHOOD_UNIV3_FACTORY: Address = address!("1f7d7550b1b028f7571e69a784071f0205fd2efa");
+pub const ROBINHOOD_UNIV3_QUOTER_V2: Address = address!("33e885ed0ec9bf04ecfb19341582aadcb4c8a9e7");
+pub const ROBINHOOD_UNIV3_SWAP_ROUTER: Address = address!("caf681a66d020601342297493863e78c959e5cb2");
+pub const ROBINHOOD_V4_POOL_MANAGER: Address = address!("8366a39cc670b4001a1121b8f6a443a643e40951");
+
+pub const ROBINHOOD_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Robinhood,
+    weth: ROBINHOOD_WETH,
+    usdc: ROBINHOOD_USDG,
+    usds: None,
+    susds: None,
+    // Public RPC only (rate-limited, per Robinhood docs "not recommended for
+    // production"). RPC_URLS (csv) overrides at runtime — point it at a keyed
+    // Alchemy/Chainstack/QuickNode endpoint for heavy scans.
+    default_rpc_endpoints: &["https://rpc.mainnet.chain.robinhood.com"],
+    dexes: &[
+        // Uniswap V2 — on-chain allPairs enumeration (no log scan). 155k pairs
+        // at wiring time: ONCHAIN_V2_MAX_POOLS caps to the newest N.
+        DexEntry::onchain_v2("uniswap_v2", ROBINHOOD_UNIV2_FACTORY).with_router(ROBINHOOD_UNIV2_ROUTER),
+        // Uniswap V3 — on-chain PoolCreated scan + verified QuoterV2.
+        // TODO(robinhood-v3-from-block): the factory deploy block is UNVERIFIED
+        // (the public RPC is non-archive and both explorers block automated
+        // reads), so from_block = 0 (scan from genesis — correct, but ~12.4k
+        // 10k-block windows at the 2026-11-27 head of ~124.2M). Set
+        // V3_FROM_BLOCK for a fast partial scan; replace 0 with the real
+        // deploy block once verified on an archive endpoint.
+        DexEntry::onchain_v3("uniswap_v3", ROBINHOOD_UNIV3_FACTORY, ROBINHOOD_UNIV3_QUOTER_V2, 0),
+    ],
+};
+
+// --- Elysium mainnet (Kinetiq Hyperliquid L2; chain id 99901, HYPE gas) ---
+// Launched 2026-11-09 as an Arbitrum Orbit chain settling to HyperEVM, with
+// Uniswap v2/v3/v4 live from 2026-11-11. The Graph has NO subgraphs for this
+// chain, so discovery is on-chain factory enumeration, wired like Robinhood.
+//
+// Every address below is from Uniswap's official deployment docs
+// (developers.uniswap.org v3/v2 deployment pages + deployments.json,
+// generated 2026-11-09) and was verified against the chain's public RPC on
+// 2026-11-30:
+//   - V2 factory `allPairsLength()` = 91; V2 router `WETH()` returns WHYPE.
+//   - V3 factory creation block 256,055 (Blockscout contract-creation API);
+//     V2 factory 256,053. QuoterV2 has code.
+//   - V3 `getPool(WHYPE, USDC, {100,500,3000,10000})` is empty — no direct
+//     WHYPE/USDC V3 pool; the V2 `getPair(WHYPE, USDC)` pair exists
+//     (0x10f964b6…), so WHYPE↔USDC routes through V2.
+//   - V4 PoolManager carries code but V4 discovery is NOT wired (subgraph-only
+//     in this codebase). Ramses V3 (0x29cd8852…) and Aero CLFactory
+//     (0xefd7a089…) also carry code but have no verified quoter wired yet.
+// The chain's dollar quote is canonical bridged USDC (6 dec, from the official
+// bridge docs); WHYPE (18 dec) fills the `weth` slot.
+pub const ELYSIUM_WHYPE: Address = address!("bA876237B0F021A6c6D852d6c26E107997cC5E81");
+pub const ELYSIUM_USDC: Address = address!("b47c4C8F73F009CC0C0d3f92B388d13E293F0B65");
+pub const ELYSIUM_UNIV2_FACTORY: Address = address!("BbBcC62853a5fA27b93d6Bab3E6F7ce841E25Df2");
+pub const ELYSIUM_UNIV2_ROUTER: Address = address!("E783DE89a7F0408687f051e3E6D0BEb62719EbAd");
+pub const ELYSIUM_UNIV3_FACTORY: Address = address!("1707327F626496A7b5b3872e7E4d2879Df7d7a9f");
+pub const ELYSIUM_UNIV3_QUOTER_V2: Address = address!("204FAca1764B154221e35c0d20aBb3c525710498");
+pub const ELYSIUM_UNIV3_SWAP_ROUTER: Address = address!("2d01411773c8C24805306E89A41F7855C3c4Fe65");
+pub const ELYSIUM_V4_POOL_MANAGER: Address = address!("E2e105d3F7209A9DA11f83cCf3E7398a753823F1");
+pub const ELYSIUM_UNIV3_FROM_BLOCK: u64 = 256_055;
+
+pub const ELYSIUM_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Elysium,
+    weth: ELYSIUM_WHYPE,
+    usdc: ELYSIUM_USDC,
+    usds: None,
+    susds: None,
+    // Public RPC (Conduit-operated). RPC_URLS (csv) overrides at runtime.
+    default_rpc_endpoints: &["https://rpc.elysium.kinetiq.xyz"],
+    dexes: &[
+        // Uniswap V2 — on-chain allPairs enumeration. Only 91 pairs at wiring
+        // time, so no cap pressure.
+        DexEntry::onchain_v2("uniswap_v2", ELYSIUM_UNIV2_FACTORY).with_router(ELYSIUM_UNIV2_ROUTER),
+        // Uniswap V3 — on-chain PoolCreated scan from the verified factory
+        // deploy block + verified QuoterV2.
+        DexEntry::onchain_v3("uniswap_v3", ELYSIUM_UNIV3_FACTORY, ELYSIUM_UNIV3_QUOTER_V2, ELYSIUM_UNIV3_FROM_BLOCK),
+    ],
+};
+
+// --- Circle Arc mainnet (EVM L1; chain id 5042, native USDC gas, 18 dec) ---
+// Public mainnet launched 2026-09-16 with Uniswap v2/v3/v4 live from day one.
+// This is a SEPARATE variant from `Chain::Arc` (the public testnet, chain id
+// 5042002, with its own Synthra/Curve/UnitFlow venues) — do not conflate them.
+//
+// Every address below is from Uniswap's official sources (deployments.json,
+// generated 2026-11-09, + governance proposal #102, executed 2026-10-05) and
+// was verified against the mainnet public RPC on 2026-11-30:
+//   - V2 factory `allPairsLength()` = 890; V3 factory `owner()` returns the
+//     V3_OPEN_FEE_ADAPTER from proposal #102; QuoterV2 `factory()` returns the
+//     V3 factory; SwapRouter02 / V2Router02 / V4 PoolManager all carry code.
+//   - V3 factory deploy block 1,948,019 (binary-searched via `eth_getCode`;
+//     ArcScan's API sits behind Cloudflare and could not be queried directly).
+// The native gas token is USDC (18 decimals, precompile
+// 0x3600…0000), so it fills BOTH the `weth` and `usdc` slots, exactly like the
+// Arc testnet config.
+pub const ARC_MAINNET_UNIV2_FACTORY: Address = address!("89e5DB8B5aA49aA85AC63f691524311AEB649eba");
+pub const ARC_MAINNET_UNIV2_ROUTER: Address = address!("1f7d7550B1b028f7571E69A784071F0205FD2EfA");
+pub const ARC_MAINNET_UNIV3_FACTORY: Address = address!("f0db7b58379503491d857dB50AC9ece64c653918");
+pub const ARC_MAINNET_UNIV3_QUOTER_V2: Address = address!("7DfD4F31be6814D2906BDE155c3e1B146EAc1468");
+pub const ARC_MAINNET_UNIV3_SWAP_ROUTER: Address = address!("53BF6B0684Ec7eF91e1387Da3D1a1769bC5A6F77");
+pub const ARC_MAINNET_V4_POOL_MANAGER: Address = address!("8366a39CC670B4001A1121B8F6A443A643e40951");
+pub const ARC_MAINNET_UNIV3_FROM_BLOCK: u64 = 1_948_019;
+
+pub const ARC_MAINNET_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::ArcMainnet,
+    weth: ARC_USDC,
+    usdc: ARC_USDC,
+    usds: None,
+    susds: None,
+    // Public RPC. RPC_URLS (csv) overrides at runtime.
+    default_rpc_endpoints: &["https://rpc.mainnet.arc.io"],
+    dexes: &[
+        // Uniswap V2 — on-chain allPairs enumeration (890 pairs at wiring).
+        DexEntry::onchain_v2("uniswap_v2", ARC_MAINNET_UNIV2_FACTORY).with_router(ARC_MAINNET_UNIV2_ROUTER),
+        // Uniswap V3 — on-chain PoolCreated scan from the verified factory
+        // deploy block + verified QuoterV2.
+        DexEntry::onchain_v3("uniswap_v3", ARC_MAINNET_UNIV3_FACTORY, ARC_MAINNET_UNIV3_QUOTER_V2, ARC_MAINNET_UNIV3_FROM_BLOCK),
+    ],
+};
+
 /// Get the configuration for a specific chain.
 pub fn get_config(chain: Chain) -> &'static ChainConfig {
     match chain {
@@ -627,6 +854,9 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Arc => &ARC_CONFIG,
         Chain::Osmosis => &OSMOSIS_CONFIG,
         Chain::Neutron => &NEUTRON_CONFIG,
+        Chain::Robinhood => &ROBINHOOD_CONFIG,
+        Chain::Elysium => &ELYSIUM_CONFIG,
+        Chain::ArcMainnet => &ARC_MAINNET_CONFIG,
     }
 }
 
@@ -676,6 +906,12 @@ pub fn uniswap_v3_router(chain: Chain) -> Address {
         // Uniswap SwapRouter02 on Unichain (chain-specific deployment, not the
         // mainnet address).
         Chain::Unichain => UNICHAIN_V3_SWAP_ROUTER02,
+        // Uniswap SwapRouter02 on Robinhood Chain (chain-specific deployment).
+        Chain::Robinhood => ROBINHOOD_UNIV3_SWAP_ROUTER,
+        // Uniswap SwapRouter02 on Elysium (chain-specific deployment).
+        Chain::Elysium => ELYSIUM_UNIV3_SWAP_ROUTER,
+        // Uniswap SwapRouter02 on Arc mainnet (chain-specific deployment).
+        Chain::ArcMainnet => ARC_MAINNET_UNIV3_SWAP_ROUTER,
         _ => address!("68b3465833fb72a70ecdf485e0e4c7bd8665fc45"),
     }
 }
@@ -691,6 +927,12 @@ pub fn uniswap_v2_router(chain: Chain) -> Address {
         // Unichain has a first-party Uniswap V2 deployment with a chain-specific
         // router address (NOT the canonical mainnet UniswapV2 router).
         Chain::Unichain => UNICHAIN_V2_ROUTER02,
+        // Robinhood Chain's first-party Uniswap V2 Router02 (chain-specific).
+        Chain::Robinhood => ROBINHOOD_UNIV2_ROUTER,
+        // Elysium's first-party Uniswap V2 Router02 (chain-specific).
+        Chain::Elysium => ELYSIUM_UNIV2_ROUTER,
+        // Arc mainnet's first-party Uniswap V2 Router02 (chain-specific).
+        Chain::ArcMainnet => ARC_MAINNET_UNIV2_ROUTER,
         _ => UNISWAP_V2_ROUTER,
     }
 }
@@ -926,6 +1168,12 @@ pub fn uniswap_v4_pool_manager(chain: Chain) -> Address {
         Chain::Base => address!("498581ff718922c3f8e6a244956af099b2652b2b"),
         Chain::Arbitrum => address!("360e68faccca8ca495c1b759fd9eee466db9fb32"),
         Chain::Polygon => address!("67366782805870060151383f4bbff9dab53e5cd6"),
+        // Robinhood Chain V4 PoolManager (chain-specific; verified code present).
+        Chain::Robinhood => ROBINHOOD_V4_POOL_MANAGER,
+        // Elysium V4 PoolManager (chain-specific; verified code present).
+        Chain::Elysium => ELYSIUM_V4_POOL_MANAGER,
+        // Arc mainnet V4 PoolManager (chain-specific; verified code present).
+        Chain::ArcMainnet => ARC_MAINNET_V4_POOL_MANAGER,
         _ => UNISWAP_V4_POOL_MANAGER,
     }
 }

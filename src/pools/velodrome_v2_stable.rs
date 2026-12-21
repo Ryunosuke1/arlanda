@@ -84,16 +84,28 @@ impl Pool for VelodromeV2StablePool {
             (crate::pool::u256_to_f64(self.reserve1), crate::pool::u256_to_f64(self.reserve0))
         };
         if r_in <= 0.0 || r_out <= 0.0 { return Err(ArlandaError::InsufficientLiquidity); }
-        let k = Self::f(r_in, r_out);
-        let amount_in_f = crate::pool::u256_to_f64(amount_in);
+        // Normalize reserves AND the input amount to human units before the
+        // invariant: the contract scales each reserve by its own decimals.
+        // Raw-reserve math overpays mixed-decimal pairs by ~4x (Base WETH/USDC:
+        // 9,571.94 USDC quoted for 2.097 WETH vs 2,238.70 on-chain).
+        let (dec_in, dec_out) = if token_in == self.tokens[0] {
+            (self.token0_decimals, self.token1_decimals)
+        } else {
+            (self.token1_decimals, self.token0_decimals)
+        };
+        let r_in_n = r_in / 10f64.powi(dec_in as i32);
+        let r_out_n = r_out / 10f64.powi(dec_out as i32);
+        let k = Self::f(r_in_n, r_out_n);
+        let amount_in_raw_f = crate::pool::u256_to_f64(amount_in);
+        let amount_in_f = amount_in_raw_f / 10f64.powi(dec_in as i32);
         let fee_multiplier = (1_000_000 - self.fee_ppm) as f64 / 1_000_000.0;
         let amount_in_after_fee = amount_in_f * fee_multiplier;
-        let next_r_in = r_in + amount_in_after_fee;
+        let next_r_in = r_in_n + amount_in_after_fee;
         let next_r_out = Self::solve_y(next_r_in, k);
-        let amount_out_f = r_out - next_r_out;
+        let amount_out_f = (r_out_n - next_r_out) * 10f64.powi(dec_out as i32);
         if amount_out_f <= 0.0 { return Ok(QuoteResponse { amount_out: U256::ZERO, fee: U256::ZERO, price_impact_bps: 0 }); }
         let amount_out = U256::from(amount_out_f as u128);
-        let fee = U256::from((amount_in_f * (self.fee_ppm as f64 / 1_000_000.0)) as u128);
+        let fee = U256::from((amount_in_raw_f * (self.fee_ppm as f64 / 1_000_000.0)) as u128);
         Ok(QuoteResponse { amount_out, fee, price_impact_bps: 0 })
     }
 
