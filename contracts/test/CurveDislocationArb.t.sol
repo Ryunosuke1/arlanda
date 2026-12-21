@@ -33,7 +33,7 @@ contract CurveDislocationArbForkTest is Test {
     function setUp() public {
         string memory url = vm.envOr(
             "FORK_URL",
-            string("https://eth-mainnet.g.alchemy.com/v2/scuUU20T7Pi3WXSfgvkrZp1DpdoY1dW5")
+            string("https://ethereum-rpc.publicnode.com")
         );
         vm.createSelectFork(url);
         router = new ArbitrageRouter(IPoolManager(V4_PM));

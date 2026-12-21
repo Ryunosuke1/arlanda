@@ -11,8 +11,8 @@
 //! use alloy::providers::ProviderBuilder;
 //! 
 //! let endpoints = vec![
-//!     "https://eth-mainnet.alchemyapi.io/v2/KEY1".parse().unwrap(),
-//!     "https://eth-mainnet.g.alchemy.com/v2/KEY2".parse().unwrap(),
+//!     "https://ethereum-rpc.publicnode.com".parse().unwrap(),
+//!     "https://eth.drpc.org".parse().unwrap(),
 //! ];
 //! 
 //! let provider = ProviderBuilder::new()

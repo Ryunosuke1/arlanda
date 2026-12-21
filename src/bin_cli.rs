@@ -71,7 +71,7 @@ pub(crate) fn wire_discovery<P: Provider + Clone + 'static>(
         }
         _ => config.dexes,
     };
-    let discoveries = arlanda::registry::build_discoveries(dexes, "1002e50af6d7c36e73dd4025908b89b7", chain);
+    let discoveries = arlanda::registry::build_discoveries(dexes, &std::env::var("GRAPH_API_KEY").unwrap_or_default(), chain);
     let n_disc = discoveries.len();
     for disc in discoveries {
         engine.add_discovery(disc);

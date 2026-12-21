@@ -147,9 +147,7 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
     // Mixed HTTP+WSS defaults (all verified live from Muse's VM on
     // 2026-12-09: eth_chainId over HTTP / WS handshake + eth_chainId over WSS).
     default_rpc_endpoints: &[
-        "https://eth-mainnet.g.alchemy.com/v2/scuUU20T7Pi3WXSfgvkrZp1DpdoY1dW5",
-        "https://lb.drpc.live/ethereum/Ag6ugRad9kCbiihkxUOZOMd99pjKwlwR765ZIlZWwHzR",
-        "https://mainnet.gateway.tenderly.co/7hJKhmqTK0aZ4bz9IpBbJl",
+        "https://rpc.mevblocker.io",
         "https://ethereum-rpc.publicnode.com",
         "wss://ethereum-rpc.publicnode.com",
         "https://eth.drpc.org",
@@ -292,7 +290,6 @@ pub const OPTIMISM_CONFIG: ChainConfig = ChainConfig {
     // drpc.live keyed host reset every probe and was dropped). RPC_URLS (csv)
     // overrides at runtime.
     default_rpc_endpoints: &[
-        "https://opt-mainnet.g.alchemy.com/v2/scuUU20T7Pi3WXSfgvkrZp1DpdoY1dW5",
         "https://mainnet.optimism.io",
         "https://optimism-rpc.publicnode.com",
         "wss://optimism-rpc.publicnode.com",
@@ -708,9 +705,7 @@ pub const UNICHAIN_CONFIG: ChainConfig = ChainConfig {
     // refresh/validation burst and routes around throttled ones. All verified
     // live from Muse's VM on 2026-12-09. RPC_URLS (csv) overrides at runtime.
     default_rpc_endpoints: &[
-        // Keyed dRPC (full-venue, no public throttling). Unichain has NO per-chain
-        // subdomain on drpc.live — use the load-balancer entry. Verified 2026-06.
-        "https://lb.drpc.live/unichain/Ag6ugRad9kCbiihkxUOZOMd99pjKwlwR765ZIlZWwHzR",
+        "https://unichain.rpc.pinax.network",
         // Official public RPC (Uniswap-operated).
         "https://mainnet.unichain.org",
         // Verified public endpoints (answer eth_getLogs for incremental refresh).
@@ -2430,8 +2425,26 @@ pub const USDC_ADDRESS: Address = ETHEREUM_CONFIG.usdc;
 pub const USDS_ADDRESS: Address = ETHEREUM_CONFIG.usds.unwrap();
 pub const SUSDS_ADDRESS: Address = ETHEREUM_CONFIG.susds.unwrap();
 pub const DEFAULT_RPC_ENDPOINTS: &[&str] = ETHEREUM_CONFIG.default_rpc_endpoints;
-pub const UNISWAP_V2_SUBGRAPH_URL: &str = "https://gateway.thegraph.com/api/1002e50af6d7c36e73dd4025908b89b7/subgraphs/id/A3Np3RQbaBA6oKJgiwDJeo5T3zrYfGHPWFYayMwtNDum";
-pub const UNISWAP_V3_SUBGRAPH_URL: &str = "https://gateway.thegraph.com/api/1002e50af6d7c36e73dd4025908b89b7/subgraphs/id/5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV";
+/// Uniswap V2/V3 subgraph URLs. No API key is bundled: set
+/// `SUBGRAPH_URL` / `V3_SUBGRAPH_URL` directly, or `GRAPH_API_KEY` to
+/// build the gateway URL from the well-known subgraph ids.
+pub fn uniswap_v2_subgraph_url() -> Option<String> {
+    subgraph_url_from_env("SUBGRAPH_URL", "A3Np3RQbaBA6oKJgiwDJeo5T3zrYfGHPWFYayMwtNDum")
+}
+pub fn uniswap_v3_subgraph_url() -> Option<String> {
+    subgraph_url_from_env("V3_SUBGRAPH_URL", "5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV")
+}
+fn subgraph_url_from_env(url_env: &str, subgraph_id: &str) -> Option<String> {
+    if let Ok(url) = std::env::var(url_env) {
+        if !url.trim().is_empty() {
+            return Some(url);
+        }
+    }
+    std::env::var("GRAPH_API_KEY")
+        .ok()
+        .filter(|k| !k.trim().is_empty())
+        .map(|k| build_subgraph_url(subgraph_id, &k))
+}
 
 /// Uniswap V3 QuoterV2 — accurate on-chain swap quotes including tick crossing.
 /// Use this instead of the in-memory constant-product approximation when accuracy matters.
