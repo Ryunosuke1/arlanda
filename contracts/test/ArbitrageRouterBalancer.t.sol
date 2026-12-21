@@ -29,7 +29,7 @@ contract ArbitrageRouterBalancerForkTest is Test {
         // Fork mainnet (FORK_URL overrides the default endpoint).
         string memory url = vm.envOr(
             "FORK_URL",
-            string("https://eth-mainnet.g.alchemy.com/v2/REDACTED")
+            string("https://ethereum-rpc.publicnode.com")
         );
         vm.createSelectFork(url);
         router = new ArbitrageRouter(IPoolManager(V4_PM));
