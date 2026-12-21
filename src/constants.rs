@@ -126,6 +126,7 @@ pub fn slipstream_router_for_factory(chain: Chain, factory: Address) -> Option<A
         (Chain::Ethereum, ETHEREUM_AERO_CL_FACTORY)
         | (Chain::Arbitrum, ARBITRUM_AERO_CL_FACTORY)
         | (Chain::Base, BASE_AERO_CL_FACTORY)
+        | (Chain::ArcMainnet, ARC_MAINNET_AERO_CL_FACTORY)
         | (Chain::Robinhood, ROBINHOOD_AERO_CL_FACTORY) => Some(AERO_CL_SWAP_ROUTER),
         (Chain::Base, BASE_AERO_LEGACY_CL_FACTORY) => Some(BASE_AERO_LEGACY_CL_ROUTER),
         (Chain::Base, BASE_AERO_GAUGECAPS_CL_FACTORY) => Some(BASE_AERO_GAUGECAPS_CL_ROUTER),
@@ -1355,6 +1356,35 @@ pub const ARC_MAINNET_V4_POOL_MANAGER: Address = address!("8366a39CC670B4001A112
 /// exist and trade).
 pub const ARC_MAINNET_V4_FROM_BLOCK: u64 = 1_948_056;
 pub const ARC_MAINNET_UNIV3_FROM_BLOCK: u64 = 1_948_019;
+/// AchSwap V2/V3 on Arc mainnet (venue-watch 2026-12-21). Addresses from
+/// AchSwap's official docs (docs.achswap.app/technical/contract-addresses,
+/// updated 2026-12-16), verified on-chain via rpc.mainnet.arc.io the same
+/// day: V2 factory `allPairsLength()` = 6, V2 router `factory()` matches,
+/// V3 QuoterV2/SwapRouter `factory()` both return the V3 factory, and
+/// `getPool(USDC, EURC, {100,500,3000,100000})` / `getPool(USDC, cirBTC,
+/// {3000,10000})` are live. Flagship liquidity is dust-scale (USDC/EURC
+/// V3 fee-500 pool held ~40 USDC / ~39 EURC at verification; a 1,000-USDC
+/// quote returned only ~37 EURC), so this is long-tail coverage, not a
+/// depth venue. The V3 SwapRouter is the legacy deadline-required
+/// interface and the pool swap callback selector differs from Uniswap's
+/// (0x0e380b8a vs 0xfa461e33 per AchSwap's adapter table), so no execution
+/// router is wired for achswap_v3: detection/validation only until an
+/// L3/L4 execution test proves the leg encoding.
+pub const ARC_MAINNET_ACHSWAP_V2_FACTORY: Address = address!("b0C2B0acb9c13079dDd871eDaF43Aabf6e88C530");
+pub const ARC_MAINNET_ACHSWAP_V2_ROUTER: Address = address!("52FE40c00530db2e43d01652f903870571A14AFD");
+pub const ARC_MAINNET_ACHSWAP_V3_FACTORY: Address = address!("aE54BF4C8078BaAAf7e17f8e01659Ea470a989FC");
+pub const ARC_MAINNET_ACHSWAP_V3_QUOTER_V2: Address = address!("659Da32F3F10566bDB6B55Ad84c182f1D00Ba058");
+/// AchSwap V3 factory deploy block (archive `eth_getCode` binary search,
+/// 2026-12-21).
+pub const ARC_MAINNET_ACHSWAP_V3_FROM_BLOCK: u64 = 18_669_886;
+/// Aero Slipstream CLFactory on Arc mainnet (venue-watch 2026-12-21; the
+/// 2026-10 Aero deployment's main Arc factory per AchSwap's configured-
+/// factories table). Verified on-chain: `allPoolsLength()` = 14 and the
+/// deterministic Aero SwapRouter (`AERO_CL_SWAP_ROUTER`) carries code on
+/// Arc with `factory()` returning this factory. Two earlier Arc Aero
+/// factories (35 and 1 pools) exist but have no verified router, so they
+/// stay unwired for now.
+pub const ARC_MAINNET_AERO_CL_FACTORY: Address = address!("7F83235643181E440433400a027618Cd50879751");
 
 pub const ARC_MAINNET_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::ArcMainnet,
@@ -1376,6 +1406,16 @@ pub const ARC_MAINNET_CONFIG: ChainConfig = ChainConfig {
         DexEntry::onchain_v3("uniswap_v3", ARC_MAINNET_UNIV3_FACTORY, ARC_MAINNET_UNIV3_QUOTER_V2, ARC_MAINNET_UNIV3_FROM_BLOCK),
         // Uniswap V4 — on-chain PoolManager `Initialize` scan.
         DexEntry::onchain_v4("uniswap_v4", ARC_MAINNET_V4_POOL_MANAGER, ARC_MAINNET_V4_FROM_BLOCK),
+        // AchSwap V2 — on-chain allPairs enumeration (6 pairs at wiring).
+        DexEntry::onchain_v2("achswap_v2", ARC_MAINNET_ACHSWAP_V2_FACTORY).with_router(ARC_MAINNET_ACHSWAP_V2_ROUTER),
+        // AchSwap V3 — on-chain PoolCreated scan from the verified factory
+        // deploy block + verified QuoterV2. No execution router (legacy
+        // deadline interface + non-Uniswap callback selector; see the
+        // constant's note).
+        DexEntry::onchain_v3("achswap_v3", ARC_MAINNET_ACHSWAP_V3_FACTORY, ARC_MAINNET_ACHSWAP_V3_QUOTER_V2, ARC_MAINNET_ACHSWAP_V3_FROM_BLOCK),
+        // Aero Slipstream CL — CLFactory allPools enumeration (14 pools at
+        // wiring), deterministic Aero SwapRouter verified on Arc.
+        DexEntry::aero_slipstream("aero_slipstream", ARC_MAINNET_AERO_CL_FACTORY).with_router(AERO_CL_SWAP_ROUTER),
     ],
 };
 
