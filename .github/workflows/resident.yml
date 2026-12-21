@@ -68,6 +68,9 @@ jobs:
       WS_CONFIRM_USD: '0.1'
       WS_CONFIRM_COOLDOWN_SECS: '0'
       WS_FULL_VALIDATE_EVERY_TICKS: '100'
+      # Uniswap V3/V4 discovery goes through The Graph gateway; without
+      # this key those venues silently drop out of the topology.
+      GRAPH_API_KEY: ${{ secrets.GRAPH_API_KEY }}
       REVM_SIM: '1'
       REVM_BATCH_TIMEOUT_SECS: '180'
       REVM_CALL_TIMEOUT_MS: '5000'
