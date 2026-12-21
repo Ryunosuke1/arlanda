@@ -1,0 +1,136 @@
+name: resident
+
+# Arlanda resident monitor (simulation only) on GitHub Actions.
+# 6h job chunks via schedule; never broadcasts: ARBITRAGE_ROUTER /
+# PRIVATE_KEY / SUBMIT_TX are explicitly unset in the run step.
+
+on:
+  schedule:
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  resident:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: unichain-weth
+            chain: unichain
+            profit_token: ''
+            profit_token_usd: ''
+            workers: '16'
+            dex_only: 'uniswap_v3,uniswap_v4,velodrome_slipstream,curve_stableswap_ng,curve_twocrypto_ng,curve_tricrypto_ng,velodrome_v2'
+            rpc_url: 'https://unichain-rpc.publicnode.com'
+            rpc_urls: 'https://unichain-rpc.publicnode.com'
+            ws_rpc_urls: 'wss://unichain-rpc.publicnode.com,wss://unichain.drpc.org'
+            revm_dragon: ''
+          - profile: unichain-usdc
+            chain: unichain
+            profit_token: '0x078D782b760474a361dDA0AF3839290b0EF57AD6'
+            profit_token_usd: '1'
+            workers: '16'
+            dex_only: 'uniswap_v3,uniswap_v4,velodrome_slipstream,curve_stableswap_ng,curve_twocrypto_ng,curve_tricrypto_ng,velodrome_v2'
+            rpc_url: 'https://unichain-rpc.publicnode.com'
+            rpc_urls: 'https://unichain-rpc.publicnode.com'
+            ws_rpc_urls: 'wss://unichain-rpc.publicnode.com,wss://unichain.drpc.org'
+            revm_dragon: ''
+          - profile: monad-wmon
+            chain: monad
+            profit_token: ''
+            profit_token_usd: ''
+            workers: '32'
+            dex_only: ''
+            rpc_url: 'https://rpc.monad.xyz'
+            rpc_urls: 'https://rpc.monad.xyz,https://rpc1.monad.xyz'
+            ws_rpc_urls: 'wss://rpc.monad.xyz,wss://rpc1.monad.xyz'
+            revm_dragon: '1'
+    concurrency:
+      group: resident-${{ matrix.profile }}
+      cancel-in-progress: false
+    env:
+      CHAIN: ${{ matrix.chain }}
+      RPC_URL: ${{ matrix.rpc_url }}
+      RPC_URLS: ${{ matrix.rpc_urls }}
+      WS_RPC_URLS: ${{ matrix.ws_rpc_urls }}
+      RPC_ACTIVE_COUNT: '2'
+      MAX_HOPS: '8'
+      MAX_CANDIDATES: '1024'
+      SEARCH_BUDGET: '500000'
+      WS_SUB: '1'
+      WS_TICKS: '0'
+      WS_TICK_MS: '1000'
+      WS_CONFIRM_USD: '0.1'
+      WS_CONFIRM_COOLDOWN_SECS: '0'
+      WS_FULL_VALIDATE_EVERY_TICKS: '100'
+      REVM_SIM: '1'
+      REVM_BATCH_TIMEOUT_SECS: '180'
+      REVM_CALL_TIMEOUT_MS: '5000'
+      REVM_PARALLEL_WORKERS: ${{ matrix.workers }}
+      REVM_CACHE_PATH: ${{ github.workspace }}/.revm-cache/${{ matrix.profile }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+      - uses: actions/cache@v4
+        with:
+          path: .revm-cache/${{ matrix.profile }}
+          key: revm-cache-${{ matrix.profile }}-${{ github.run_id }}
+          restore-keys: revm-cache-${{ matrix.profile }}-
+      - name: Build
+        run: cargo build --release --no-default-features --features persistent-cache --bin arlanda
+      - name: Run resident (simulation only)
+        env:
+          DEX_ONLY: ${{ matrix.dex_only }}
+          PROFIT_TOKEN: ${{ matrix.profit_token }}
+          PROFIT_TOKEN_USD: ${{ matrix.profit_token_usd }}
+          REVM_DRAGON: ${{ matrix.revm_dragon }}
+        run: |
+          unset ARBITRAGE_ROUTER PRIVATE_KEY SUBMIT_TX E2E_TESTNET MEMPOOL_BACKRUN BG_ROUTE_LOOP LIQUIDATIONS
+          [ -z "$DEX_ONLY" ] && unset DEX_ONLY
+          [ -z "$PROFIT_TOKEN" ] && unset PROFIT_TOKEN PROFIT_TOKEN_USD
+          [ -z "$REVM_DRAGON" ] && unset REVM_DRAGON
+          mkdir -p "$REVM_CACHE_PATH"
+          echo "START $(date -u +%FT%TZ) profile=${{ matrix.profile }} chain=$CHAIN"
+          set +e
+          timeout --signal=TERM 19800 ./target/release/arlanda 2>&1 | tee resident-${{ matrix.profile }}.log
+          code=${PIPESTATUS[0]}
+          echo "resident exit code: $code"
+          if [ "$code" = "124" ] || [ "$code" = "143" ]; then exit 0; fi
+          exit "$code"
+      - name: ALERT summary
+        if: always()
+        run: |
+          {
+            echo "## resident ${{ matrix.profile }}"
+            if grep -q 'ALERT' resident-${{ matrix.profile }}.log 2>/dev/null; then
+              echo '```'
+              grep 'ALERT' resident-${{ matrix.profile }}.log | tail -50
+              echo '```'
+            else
+              echo "No ALERT lines."
+            fi
+            echo 'Last log lines:'
+            echo '```'
+            tail -20 resident-${{ matrix.profile }}.log 2>/dev/null || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: resident-${{ matrix.profile }}-${{ github.run_id }}
+          path: resident-${{ matrix.profile }}.log
+          retention-days: 7
+          if-no-files-found: ignore
