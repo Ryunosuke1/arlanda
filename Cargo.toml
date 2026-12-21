@@ -4,7 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-default = []
+# GPU accelerator (wgpu) is default-on for library users, but the Railway
+# resident never calls it; building with --no-default-features drops the
+# wgpu/naga subtree (~68 crates) from that image's compile.
+default = ["gpu-accelerator"]
+gpu-accelerator = ["dep:wgpu", "dep:bytemuck"]
 ipopt-solver = ["ipopt"]
 # Optional on-disk revm/discovery cache (runtime opt-in via
 # Engine::set_persistent_cache / REVM_CACHE_PATH). Off by default:
@@ -17,16 +21,12 @@ tokio = { version = "1", features = ["full"] }
 thiserror = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["arbitrary_precision"] } # U256 pool fields exceed u64 in topology snapshots
-nalgebra = "0.33"
-sprs = { version = "0.11" }
 tracing = "0.1"
 tracing-subscriber = "0.3"
-clap = { version = "4.5", features = ["derive"] }
 futures = "0.3"
 reqwest = { version = "0.13.3", features = ["json"] }
-wgpu = "22.1.0"
-bytemuck = { version = "1", features = ["derive"] }
-pollster = "0.3"
+wgpu = { version = "22.1.0", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
 once_cell = "1"
 rayon = "1.10"
 wide = "1.4"
@@ -45,6 +45,25 @@ tokio-test = "0.4"
 
 [patch.crates-io]
 ipopt-sys = { path = "vendor/ipopt-sys" }
+
+# Railway resident profile (1 vCPU / 512MB, fetch-bound validation):
+# strip only. LTO measured not worth it here: fat LTO + codegen-units=1
+# (PR #77) tripled build time with no tick/CONFIRM gain, and thin LTO's
+# final-crate codegen alone ran >4min on the VM (vs ~4.5min for the whole
+# baseline build). The wins are the smaller stripped image, dropping the
+# wgpu subtree, and Docker layer caching of dependencies. panic stays
+# unwind: revm parallel workers report panics via JoinHandle Err
+# (src/revm_sim.rs); abort would kill the resident. Local/library
+# release builds are untouched.
+[profile.railway]
+inherits = "release"
+opt-level = 3
+lto = false
+codegen-units = 16
+strip = "symbols"
+debug = false
+panic = "unwind"
+
 
 
 
