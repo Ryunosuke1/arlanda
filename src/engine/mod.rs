@@ -343,6 +343,25 @@ pub struct AnalyticTick {
 
 
 /// True when an `eth_getLogs` error is the provider's per-filter
+/// Venues whose state changes emit logs FROM the pool address itself
+/// (Curve TokenExchange, Velodrome/Slipstream Swap, LB/iZi/Maverick/
+/// KlaySwap swaps) but whose reserves the topology cannot apply from
+/// log payloads. Any log from such a pool marks it dirty: the revm
+/// warm cache and the confirm result cache evict it, even though the
+/// analytic topology stays stale until the next refresh. Singleton-
+/// manager venues (Balancer Vault, Fluid, Pancake Infinity) and
+/// rate-accruing legs (Linear/Aave/Sky/Liquidation) are excluded —
+/// their state can move without a pool-address log.
+fn is_dirty_tracked(dex: DexType) -> bool {
+    matches!(dex,
+        DexType::Curve
+        | DexType::VelodromeV1Volatile | DexType::VelodromeV1Stable
+        | DexType::VelodromeV2Volatile | DexType::VelodromeV2Stable
+        | DexType::VelodromeSlipstream
+        | DexType::KlaySwap | DexType::LiquidityBook
+        | DexType::IziSwap | DexType::Maverick)
+}
+
 fn build_pool_index(pools: &[AnyPool]) -> (HashMap<Address, usize>, HashMap<B256, usize>) {
     let mut idx: HashMap<Address, usize> = HashMap::with_capacity(pools.len());
     let mut v4_idx: HashMap<B256, usize> = HashMap::new();
@@ -363,6 +382,7 @@ fn build_pool_index(pools: &[AnyPool]) -> (HashMap<Address, usize>, HashMap<B256
 async fn subscribe_scoped_logs<W>(
     ws_provider: &W,
     addrs: &[Address],
+    dirty_addrs: &[Address],
     pool_ids: &[B256],
     pool_manager: Address,
     chunk: usize,
@@ -404,6 +424,14 @@ where
             .address(batch.to_vec())
             .event_signature(vec![Sync::SIGNATURE_HASH, Swap::SIGNATURE_HASH]);
         let sub = subscribe(filter, "subscribe_logs").await?;
+        streams.push(sub.into_stream().boxed());
+    }
+    // Dirty-tracked venues: any log from the pool address (no topic
+    // filter — event shapes vary by venue) marks the pool changed for
+    // cache eviction; payloads are not applied to the topology.
+    for batch in dirty_addrs.chunks(chunk) {
+        let filter = Filter::new().address(batch.to_vec());
+        let sub = subscribe(filter, "subscribe_logs(dirty)").await?;
         streams.push(sub.into_stream().boxed());
     }
     if !pool_ids.is_empty() && !pool_manager.is_zero() {
@@ -457,6 +485,7 @@ async fn try_ws_endpoint(
     idx: usize,
     urls: &[String],
     addrs: &[Address],
+    dirty_addrs: &[Address],
     pool_ids: &[B256],
     pool_manager: Address,
     chunk: usize,
@@ -477,7 +506,7 @@ async fn try_ws_endpoint(
         Ok(Err(e)) => return Err(format!("{label}: connect failed: {}", scrub_endpoint(url, e.to_string()))),
         Err(_) => return Err(format!("{label}: connect timed out after {connect_timeout:?}")),
     };
-    match subscribe_scoped_logs(&provider, addrs, pool_ids, pool_manager, chunk).await {
+    match subscribe_scoped_logs(&provider, addrs, dirty_addrs, pool_ids, pool_manager, chunk).await {
         Ok(stream) => {
             tracing::info!("WS connected + subscribed via {label}");
             Ok(WsSession { provider, stream, idx })
@@ -497,6 +526,7 @@ async fn reconnect_ws_rotating(
     urls: &[String],
     rotation: &mut crate::WsEndpointRotation,
     addrs: &[Address],
+    dirty_addrs: &[Address],
     pool_ids: &[B256],
     pool_manager: Address,
     chunk: usize,
@@ -505,7 +535,7 @@ async fn reconnect_ws_rotating(
 ) -> WsSession {
     loop {
         let idx = rotation.next_index();
-        match try_ws_endpoint(idx, urls, addrs, pool_ids, pool_manager, chunk, connect_timeout).await {
+        match try_ws_endpoint(idx, urls, addrs, dirty_addrs, pool_ids, pool_manager, chunk, connect_timeout).await {
             Ok(session) => {
                 rotation.advance_past(idx);
                 tracing::info!(
@@ -647,7 +677,20 @@ fn apply_log_to_pools(
                 true
             } else { false }
     } else { false };
-    if !matched { return None; }
+    if !matched {
+        // Dirty-tracked venue: any log from the pool address means its
+        // state moved. Topology reserves are not updated (payload shapes
+        // vary), but caches must evict the pool + its tokens.
+        if is_dirty_tracked(pools[i].metadata().dex_type) {
+            let mut inv = crate::revm_sim::CacheInvalidation::default();
+            inv.accounts.insert(log.address());
+            for t in pools[i].metadata().tokens {
+                if !t.is_zero() { inv.accounts.insert(t); }
+            }
+            return Some(inv);
+        }
+        return None;
+    }
     let mut inv = crate::revm_sim::CacheInvalidation::default();
     inv.accounts.insert(log.address());
     for t in pools[i].metadata().tokens {
@@ -694,6 +737,25 @@ enum RefreshMode {
     Skip,
 }
 
+/// Identity of a candidate cycle for the confirm result cache: profit
+/// token, executor flavour, solver seed size, and the ordered leg list
+/// (pool, token_in, token_out). Probe sizes derive deterministically
+/// from the seed + env sweep, so equal keys probe equal sizes.
+type CycleCacheKey = (Address, bool, U256, Vec<(Address, Address, Address)>);
+
+/// One cycle's revm validation outcome, cached across CONFIRM rounds.
+/// `sized` holds (gross profit, gas used) per probe size (`None` =
+/// reverted); gross is gas-independent, so the net gate re-derives net
+/// from the CURRENT gas price on every reuse. An entry is evicted as
+/// soon as a WS/poll log touches any dependency account / V4 pool, so a
+/// hit means every leg's on-chain state is unchanged since validation.
+struct CachedCycleValidation {
+    deps_accounts: HashSet<Address>,
+    deps_v4_pools: HashSet<B256>,
+    sized: Vec<Option<(U256, u64)>>,
+    validated_at: Instant,
+}
+
 /// The main execution engine that orchestrates the discovery and optimization flow.
 pub struct Engine<P: Provider + Clone + 'static> {
     pub enumerator: PoolEnumerator<P>,
@@ -712,6 +774,11 @@ pub struct Engine<P: Provider + Clone + 'static> {
     /// validation calldatas are executeCyclePrefunded + dealt input, and
     /// the return is input+profit (gross = return - input).
     revm_dragon: bool,
+    /// Confirm result cache (incremental validation): cycle key →
+    /// per-size gross results. Evicted by dependency intersection with
+    /// each round's changed-account set; cleared on full refresh.
+    /// `CONFIRM_RESULT_CACHE=0` disables.
+    confirm_result_cache: std::sync::Mutex<HashMap<CycleCacheKey, CachedCycleValidation>>,
     #[cfg(feature = "persistent-cache")]
     persistent_cache: Option<crate::persistent_cache::PersistentCacheConfig>,
     #[cfg(feature = "persistent-cache")]
@@ -740,6 +807,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             validation_router: None,
             revm_validator: None,
             revm_dragon: false,
+            confirm_result_cache: std::sync::Mutex::new(HashMap::new()),
             #[cfg(feature = "persistent-cache")]
             persistent_cache: None,
             #[cfg(feature = "persistent-cache")]
@@ -1479,6 +1547,24 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             logs.extend(part);
         }
 
+        // Dirty-tracked venues: any log from the pool address in range
+        // marks it changed (payload not applied; see is_dirty_tracked).
+        let dirty_addrs: Vec<Address> = pools.iter()
+            .filter(|p| is_dirty_tracked(p.metadata().dex_type))
+            .map(|p| p.metadata().id)
+            .filter(|a| !a.is_zero())
+            .collect();
+        if !dirty_addrs.is_empty() {
+            let part = get_logs_chunked(provider, dirty_addrs, chunk, "dirty", move |batch| {
+                Filter::new()
+                    .from_block(from_block + 1)
+                    .to_block(latest)
+                    .address(batch.to_vec())
+            })
+            .await?;
+            logs.extend(part);
+        }
+
         let mut changed = crate::revm_sim::CacheInvalidation::default();
         let mut n_applied = 0usize;
         for log in &logs {
@@ -1563,19 +1649,23 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             let state = self.incremental.lock().await;
             build_pool_index(state.topology.as_deref().unwrap_or_default())
         };
-        // Only V2/V3 pools emit Sync/Swap logs we can apply; other venues in
-        // the topology would only add filter addresses that never match.
-        let addrs: Vec<Address> = {
+        // Only V2/V3 pools emit Sync/Swap logs we can apply. Dirty-tracked
+        // venues (Curve/Velodrome/Slipstream/...) get an address-only
+        // subscription so any state-moving log evicts them from caches.
+        let (addrs, dirty_addrs): (Vec<Address>, Vec<Address>) = {
             let state = self.incremental.lock().await;
-            state
-                .topology
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
+            let topo = state.topology.as_deref().unwrap_or_default();
+            let addrs = topo.iter()
                 .filter(|p| matches!(p, AnyPool::UniswapV2(_) | AnyPool::UniswapV3(_)))
                 .map(|p| p.metadata().id)
                 .filter(|a| !a.is_zero())
-                .collect()
+                .collect();
+            let dirty = topo.iter()
+                .filter(|p| is_dirty_tracked(p.metadata().dex_type))
+                .map(|p| p.metadata().id)
+                .filter(|a| !a.is_zero())
+                .collect();
+            (addrs, dirty)
         };
         let pool_ids: Vec<B256> = v4_idx.keys().copied().collect();
         let pool_manager = crate::constants::uniswap_v4_pool_manager(chain);
@@ -1585,11 +1675,13 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             .filter(|&n| n > 0)
             .unwrap_or(500);
         tracing::info!(
-            "WS subscription: {} pool addresses + {} v4 pool ids, chunk={} ({} subscriptions)",
+            "WS subscription: {} pool addresses + {} dirty-tracked + {} v4 pool ids, chunk={} ({} subscriptions)",
             addrs.len(),
+            dirty_addrs.len(),
             pool_ids.len(),
             chunk,
-            addrs.len().div_ceil(chunk) + pool_ids.len().div_ceil(chunk)
+            addrs.len().div_ceil(chunk) + dirty_addrs.len().div_ceil(chunk)
+                + pool_ids.len().div_ceil(chunk)
         );
 
         // First connect+subscribe is synchronous so bad endpoints fail fast
@@ -1630,7 +1722,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         for attempt in 1..=budget {
             let idx = order[((attempt - 1) as usize) % order.len()];
             match try_ws_endpoint(
-                idx, &ws_urls, &addrs, &pool_ids, pool_manager, chunk, connect_timeout,
+                idx, &ws_urls, &addrs, &dirty_addrs, &pool_ids, pool_manager, chunk, connect_timeout,
             )
             .await
             {
@@ -1690,7 +1782,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                         tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
                         backoff_secs = (backoff_secs * 2).min(60);
                         match subscribe_scoped_logs(
-                            &ws_provider, &addrs, &pool_ids, pool_manager, chunk,
+                            &ws_provider, &addrs, &dirty_addrs, &pool_ids, pool_manager, chunk,
                         )
                         .await
                         {
@@ -1711,7 +1803,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                                     crate::redact_endpoint(&ws_urls[current_idx])
                                 );
                                 let session = reconnect_ws_rotating(
-                                    &ws_urls, &mut rotation, &addrs, &pool_ids,
+                                    &ws_urls, &mut rotation, &addrs, &dirty_addrs, &pool_ids,
                                     pool_manager, chunk, connect_timeout, &mut backoff_secs,
                                 )
                                 .await;
@@ -1818,7 +1910,7 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 // between tries. ws_active stays false throughout, so ticks
                 // keep polling.
                 let session = reconnect_ws_rotating(
-                    &ws_urls, &mut rotation, &addrs, &pool_ids, pool_manager, chunk,
+                    &ws_urls, &mut rotation, &addrs, &dirty_addrs, &pool_ids, pool_manager, chunk,
                     connect_timeout, &mut backoff_secs,
                 )
                 .await;
@@ -2106,13 +2198,111 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 .and_then(|s| s.parse().ok()).unwrap_or(-6);
             let step: i32 = std::env::var("SIZE_SWEEP_STEP").ok()
                 .and_then(|s| s.parse().ok()).filter(|&s| s >= 1).unwrap_or(2);
+            // INCREMENTAL VALIDATION (result cache): a cycle whose leg
+            // pools' on-chain state has not changed since its last revm
+            // validation returns the identical gross per probe size, so
+            // re-running its 5-12 sized calls is pure waste (the bulk of
+            // warm CONFIRM time). Entries are evicted by dependency
+            // intersection with this round's changed set (WS/poll logs);
+            // a full refresh (`changed = None`) clears everything.
+            // Cacheable only when every leg's state changes are visible
+            // to the log stream: V2/V3 (Sync/Swap), V4 unhooked
+            // (PoolManager Swap by PoolId), or a dirty-tracked venue
+            // (any log from the pool address; see is_dirty_tracked).
+            // Balancer/Fluid/PancakeInfinity (singleton managers) and
+            // Linear/Aave/Sky (rate can accrue without a pool log) legs
+            // always revalidate. CONFIRM_RESULT_CACHE=0 disables;
+            // CONFIRM_RESULT_CACHE_TTL_SECS (default 300) bounds entry
+            // age as a safety net.
+            let confirm_t0 = Instant::now();
+            let result_cache_on = std::env::var("CONFIRM_RESULT_CACHE")
+                .map(|v| v != "0").unwrap_or(true);
+            let result_cache_ttl = Duration::from_secs(
+                std::env::var("CONFIRM_RESULT_CACHE_TTL_SECS").ok()
+                    .and_then(|v| v.parse().ok()).unwrap_or(300),
+            );
+            let pool_by_id: HashMap<Address, &AnyPool> =
+                pools.iter().map(|p| (p.metadata().id, p)).collect();
+            // Per-cycle cache key + dependencies (None = not cacheable).
+            let cycle_cache: Vec<Option<(CycleCacheKey, HashSet<Address>, HashSet<B256>)>> =
+                sol.cycles.iter().map(|c| {
+                    if !result_cache_on || c.is_empty() { return None; }
+                    let pa = profit_token.as_evm().ok()?;
+                    let mut legs = Vec::with_capacity(c.len());
+                    let mut deps_accounts = HashSet::new();
+                    let mut deps_v4 = HashSet::new();
+                    for l in c {
+                        let pool = pool_by_id.get(&l.pool_id)?;
+                        let meta = pool.metadata();
+                        match meta.dex_type {
+                            DexType::UniswapV2 | DexType::UniswapV3 => {}
+                            d if is_dirty_tracked(d) => {}
+                            DexType::UniswapV4 => {
+                                if let AnyPool::UniswapV4(v4) = pool {
+                                    if v4.hooks != Address::ZERO { return None; }
+                                    deps_v4.insert(v4.pool_id);
+                                } else { return None; }
+                            }
+                            _ => return None,
+                        }
+                        deps_accounts.insert(l.pool_id);
+                        for t in meta.tokens {
+                            if !t.is_zero() { deps_accounts.insert(t); }
+                        }
+                        legs.push((l.pool_id, l.token_in.as_evm().ok()?, l.token_out.as_evm().ok()?));
+                    }
+                    Some(((pa, self.revm_dragon, c[0].amount_in, legs), deps_accounts, deps_v4))
+                }).collect();
+            // Evict dirty entries, then partition cycles into hits/misses.
+            let mut dirty_evicted = 0usize;
+            let mut cached_sized: HashMap<usize, Vec<Option<(U256, u64)>>> = HashMap::new();
+            if result_cache_on {
+                let mut cache = self.confirm_result_cache.lock().unwrap();
+                match changed {
+                    None => { dirty_evicted = cache.len(); cache.clear(); }
+                    Some(inv) => {
+                        let before = cache.len();
+                        if inv.v4_pool_managers.is_empty() {
+                            cache.retain(|_, e| {
+                                e.deps_accounts.is_disjoint(&inv.accounts)
+                                    && e.deps_v4_pools.is_disjoint(&inv.v4_pools)
+                            });
+                        } else {
+                            // Whole-PM eviction: any V4-dependent entry is dirty.
+                            cache.retain(|_, e| {
+                                e.deps_v4_pools.is_empty()
+                                    && e.deps_accounts.is_disjoint(&inv.accounts)
+                            });
+                        }
+                        dirty_evicted = before - cache.len();
+                    }
+                }
+                for (ci, cc) in cycle_cache.iter().enumerate() {
+                    let Some((key, _, _)) = cc else { continue };
+                    if let Some(e) = cache.get(key) {
+                        if e.validated_at.elapsed() < result_cache_ttl {
+                            cached_sized.insert(ci, e.sized.clone());
+                        }
+                    }
+                }
+            }
             let mut variants: Vec<Vec<TradeInstruction>> = Vec::new();
             let mut variant_cycle: Vec<usize> = Vec::new(); // variant idx → cycle idx
+            let mut cycle_sizes: HashMap<usize, Vec<U256>> = HashMap::new();
             for (ci, c) in sol.cycles.iter().enumerate() {
                 if c.is_empty() || c[0].amount_in.is_zero() { continue; }
                 let has_v4 = c.iter().any(|l| matches!(pool_info.get(&l.pool_id), Some((DexType::UniswapV4, _))));
                 let base = c[0].amount_in;
                 let sizes = cycle_probe_sizes(base, has_v4, min_shift, max_shift, step);
+                // A hit is only valid for the identical probe ladder
+                // (env sweep changes between rounds would change sizes).
+                if let Some(sized) = cached_sized.get(&ci) {
+                    if sized.len() != sizes.len() {
+                        cached_sized.remove(&ci);
+                    }
+                }
+                cycle_sizes.insert(ci, sizes.clone());
+                if cached_sized.contains_key(&ci) { continue; }
                 for s in sizes {
                     let mut v = c.clone();
                     v[0].amount_in = s;
@@ -2200,8 +2390,21 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 .and_then(|s| s.parse().ok()).unwrap_or(25);
             let mut executed = 0usize; // sized calls that returned (didn't revert)
             let mut gross_positive = 0usize;
-            let mut best: HashMap<usize, (U256, usize)> = HashMap::new(); // cycle → (best net, variant idx)
+            // Fresh results grouped per cycle as (gross, gas_used) per
+            // probe size — the exact shape the result cache stores, so
+            // fresh and cached cycles flow through one net gate below.
+            let mut fresh_sized: HashMap<usize, Vec<Option<(U256, u64)>>> = HashMap::new();
+            let mut ladder_pos: HashMap<usize, usize> = HashMap::new();
             for (vi, res) in results.iter().enumerate() {
+                let ci = variant_cycle[vi];
+                let n_sizes = cycle_sizes.get(&ci).map(|v| v.len()).unwrap_or(0);
+                let entry = fresh_sized.entry(ci).or_insert_with(|| vec![None; n_sizes]);
+                // Position of this variant within its cycle's ladder:
+                // variants were pushed cycle-by-cycle in ladder order.
+                let pos = {
+                    let e = ladder_pos.entry(ci).or_insert(0);
+                    let p = *e; *e += 1; p
+                };
                 if let Some((bytes, gas)) = res {
                     executed += 1;
                     let ret = U256::from_be_slice(&bytes[..]);
@@ -2209,25 +2412,66 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                     let gross = if self.revm_dragon {
                         ret.saturating_sub(variants[vi][0].amount_in)
                     } else { ret };
-                    if gross > U256::ZERO { gross_positive += 1; }
-                    let gas_adj = (*gas as u128).saturating_mul(100 + gas_buf_pct) / 100;
-                    let gas_cost_native = U256::from(gas_adj).saturating_mul(U256::from(gas_price));
-                    let gas_cost = scale_wei_by_factor(gas_cost_native, gas_factor);
-                    if gross <= gas_cost { continue; }
-                    let net = gross - gas_cost;
-                    let ci = variant_cycle[vi];
-                    match best.get(&ci) {
-                        Some((bn, _)) if *bn >= net => {}
-                        _ => { best.insert(ci, (net, vi)); }
+                    if pos < entry.len() {
+                        entry[pos] = Some((gross, *gas));
                     }
                 }
             }
+            // Store fresh outcomes (all-revert included: skipping known
+            // phantoms is most of the win) for cacheable cycles.
+            if result_cache_on {
+                let mut cache = self.confirm_result_cache.lock().unwrap();
+                if cache.len() > 8192 { cache.clear(); }
+                for (ci, sized) in &fresh_sized {
+                    if let Some(Some((key, deps_accounts, deps_v4))) = cycle_cache.get(*ci) {
+                        cache.insert(key.clone(), CachedCycleValidation {
+                            deps_accounts: deps_accounts.clone(),
+                            deps_v4_pools: deps_v4.clone(),
+                            sized: sized.clone(),
+                            validated_at: Instant::now(),
+                        });
+                    }
+                }
+            }
+            let revalidated = fresh_sized.len();
+            // Net gate over fresh + cached alike; net is re-derived from
+            // the current gas price, so a cached gross never carries a
+            // stale gas deduction.
+            let mut best: HashMap<usize, (U256, Vec<TradeInstruction>)> = HashMap::new();
+            for (ci, sized) in fresh_sized.iter().chain(cached_sized.iter()) {
+                let Some(sizes) = cycle_sizes.get(ci) else { continue };
+                for (pos, item) in sized.iter().enumerate() {
+                    let Some((gross, gas)) = item else { continue };
+                    if *gross > U256::ZERO { gross_positive += 1; }
+                    let gas_adj = (*gas as u128).saturating_mul(100 + gas_buf_pct) / 100;
+                    let gas_cost_native = U256::from(gas_adj).saturating_mul(U256::from(gas_price));
+                    let gas_cost = scale_wei_by_factor(gas_cost_native, gas_factor);
+                    if *gross <= gas_cost { continue; }
+                    let net = *gross - gas_cost;
+                    match best.get(ci) {
+                        Some((bn, _)) if *bn >= net => {}
+                        _ => {
+                            let mut v = sol.cycles[*ci].clone();
+                            if let (Some(l0), Some(sz)) = (v.first_mut(), sizes.get(pos)) {
+                                l0.amount_in = *sz;
+                            }
+                            best.insert(*ci, (net, v));
+                        }
+                    }
+                }
+            }
+            tracing::info!(
+                "confirm result cache: candidates={} cacheable={} hits={} revalidated={} dirty_evicted={} sized_calls={} elapsed={:?}",
+                sol.cycles.len(), cycle_cache.iter().filter(|c| c.is_some()).count(),
+                cached_sized.len(), revalidated, dirty_evicted,
+                variants.len(), confirm_t0.elapsed()
+            );
             // RANK (A): keep cycles whose best size clears min_net, each carried at
             // its optimal size, sorted by ABSOLUTE net profit descending (the cycle
             // that actually makes the most money first — not the highest rate).
             let mut scored: Vec<(U256, Vec<TradeInstruction>)> = best.into_iter()
                 .filter(|(_, (net, _))| *net > min_net)
-                .map(|(_, (net, vi))| (net, variants[vi].clone()))
+                .map(|(_, (net, v))| (net, v))
                 .collect();
             scored.sort_by_key(|a| std::cmp::Reverse(a.0));
             let estimated_net_profit = scored.iter()
