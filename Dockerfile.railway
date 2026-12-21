@@ -1,5 +1,15 @@
-# Arlanda Railway speed test: ONE resident profile (unichain-weth),
-# simulation only. See docs/railway-speed-test.md.
+# Arlanda Railway resident: ONE profile (unichain-weth), simulation only.
+# See docs/railway-speed-test.md.
+#
+# Build shape for Railway (1 vCPU / 512MB runtime, redeploy on every main
+# merge): dependencies compile in their own layer against a dummy crate, so
+# a src-only merge reuses that layer and rebuilds only the arlanda crate
+# instead of all dependency crates. (Railway cache mounts need a
+# service-id-prefixed mount id, which we do not hardcode in the repo;
+# plain layer caching needs no id.) The binary uses [profile.railway]
+# (strip only; LTO measured not worth it — fat LTO PR #77 ~3x build, thin LTO final codegen >4min, no runtime
+# gain — validation is RPC-fetch-bound) and --no-default-features, which
+# drops the unused wgpu GPU accelerator subtree.
 FROM rust:1-slim-bookworm AS build
 WORKDIR /build
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -7,28 +17,40 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY Cargo.toml Cargo.lock ./
 COPY vendor ./vendor
+# Dummy crate: compile (and cache) dependencies only.
+RUN mkdir -p src && echo '' > src/lib.rs && echo 'fn main() {}' > src/main.rs \
+    && cargo build --profile railway --no-default-features --bin arlanda \
+    && rm -rf src
 COPY src ./src
-COPY examples ./examples
-COPY tests ./tests
-# Main-branch release profile (PR #77 LTO profile intentionally not used:
-# build time ~3x and no measured validation gain; fetch-bound).
-RUN cargo build --release --bin arlanda
+# Fingerprint fix: the dummy lib/main are newer than the copied sources.
+RUN touch src/lib.rs src/main.rs \
+    && cargo build --profile railway --no-default-features --bin arlanda \
+    && cp target/railway/arlanda /arlanda
 
 FROM debian:bookworm-slim
 WORKDIR /app
+# python3 serves the /health endpoint in railway-run.sh (keepalive target
+# for the free-plan sleep that cannot be disabled); it is not removable
+# without replacing that endpoint.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates python3 \
     && rm -rf /var/lib/apt/lists/*
-COPY --from=build /build/target/release/arlanda /app/arlanda
+COPY --from=build /arlanda /app/arlanda
 # revm validation injects router/Dragon bytecode from Foundry artifacts
-# via relative paths (src/main.rs), so keep the layout.
-COPY contracts/out /app/contracts/out
+# via relative paths (src/main.rs), so keep the layout. Only the two
+# artifacts the binary resolves are copied, not all of contracts/out.
+COPY contracts/out/ArbitrageRouter.sol/ArbitrageRouter.json /app/contracts/out/ArbitrageRouter.sol/ArbitrageRouter.json
+COPY contracts/out/DragonArbExecutor.sol/DragonArbExecutor.json /app/contracts/out/DragonArbExecutor.sol/DragonArbExecutor.json
 COPY scripts/railway-run.sh /app/railway-run.sh
 RUN chmod +x /app/railway-run.sh
 
 # unichain-weth profile, mirroring resident-watch/run-watch.sh.
 # Public endpoints only; no secrets. Dangerous vars are also unset in
 # railway-run.sh so a dashboard mistake cannot enable broadcast.
+# WS_TICK_MS=1000: analytic tick work is ~30ms, so a 1s cadence costs
+# ~3% of the single vCPU (period = work + sleep, ~1.03s). CONFIRM runs
+# spawned and does not block ticks. WS_FULL_VALIDATE_EVERY_TICKS=100
+# keeps the periodic full validation at ~100s, as 20 ticks did at 5s.
 ENV CHAIN=unichain \
     DEX_ONLY=uniswap_v3,uniswap_v4,velodrome_slipstream,curve_stableswap_ng,curve_twocrypto_ng,curve_tricrypto_ng,velodrome_v2 \
     RPC_URL=https://unichain-rpc.publicnode.com \
@@ -36,8 +58,8 @@ ENV CHAIN=unichain \
     WS_RPC_URLS=wss://unichain-rpc.publicnode.com,wss://unichain.drpc.org \
     RPC_ACTIVE_COUNT=2 \
     MAX_HOPS=8 MAX_CANDIDATES=1024 SEARCH_BUDGET=500000 \
-    WS_SUB=1 WS_TICKS=0 WS_TICK_MS=5000 \
-    WS_CONFIRM_USD=0.1 WS_CONFIRM_COOLDOWN_SECS=0 WS_FULL_VALIDATE_EVERY_TICKS=20 \
+    WS_SUB=1 WS_TICKS=0 WS_TICK_MS=1000 \
+    WS_CONFIRM_USD=0.1 WS_CONFIRM_COOLDOWN_SECS=0 WS_FULL_VALIDATE_EVERY_TICKS=100 \
     REVM_SIM=1 REVM_BATCH_TIMEOUT_SECS=180 REVM_CALL_TIMEOUT_MS=5000 \
     REVM_PARALLEL_WORKERS=16 \
     RUST_LOG=info
