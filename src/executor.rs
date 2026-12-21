@@ -1817,6 +1817,20 @@ pub fn encode_dragon_cycle_calldata(
                     fee: alloy::primitives::Uint::<24, 1>::from(meta.fee_ppm), data: Bytes::new(),
                 }
             }
+            DexType::VelodromeSlipstream => {
+                // Aero/Velodrome Slipstream: tickSpacing-keyed router
+                // (Dragon kind 13, same form as Ramses CL). Router is
+                // resolved per pool by factory; unknown -> fail closed,
+                // never a chain-default substitute.
+                let AnyPool::VelodromeSlipstream(s) = pool else { return None };
+                IDragonArbExecutor::DragonLeg {
+                    kind: 13,
+                    router: s.router?,
+                    tokenIn: token_in, tokenOut: token_out,
+                    fee: alloy::primitives::Uint::<24, 1>::from(s.tick_spacing as u32),
+                    data: Bytes::new(),
+                }
+            }
             DexType::KlaySwap => {
                 let AnyPool::KlaySwap(ks) = pool else { return None };
                 IDragonArbExecutor::DragonLeg {

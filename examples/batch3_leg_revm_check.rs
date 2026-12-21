@@ -64,6 +64,7 @@ fn parse_chain(s: &str) -> Chain {
         "optimism" => Chain::Optimism,
         "sepolia" => Chain::Sepolia,
         "kava" => Chain::Kava,
+        "arc-mainnet" | "arc_mainnet" | "5042" => Chain::ArcMainnet,
         other => panic!("unsupported CHAIN {other}"),
     }
 }
@@ -272,13 +273,26 @@ async fn main() {
         }
         let meta = pool.metadata();
         let toks: Vec<Address> = meta.tokens.to_vec();
+        println!("pool {:?} {:?} tokens={toks:?} fee_ppm={}", meta.id, meta.dex_type, meta.fee_ppm);
         if toks.len() < 2 {
             continue;
         }
-        // Start token: anchor if present, else tokens[1] for linear
-        // (underlying), else tokens[0].
+        // Start token: PROOF_START override if the pool contains it
+        // (e.g. Arc native USDC 0x3600.. cannot be dealt via a balance
+        // slot, so start from the other side), else anchor if present,
+        // else tokens[1] for linear (underlying), else tokens[0].
+        let proof_start: Option<Address> = std::env::var("PROOF_START").ok()
+            .and_then(|s| s.parse().ok());
+        // PROOF_AVOID_START: never start from this token (Arc native USDC
+        // 0x3600.. has no deal-able balance slot); flip to the other side.
+        let avoid_start: Option<Address> = std::env::var("PROOF_AVOID_START").ok()
+            .and_then(|s| s.parse().ok());
         let is_linear = matches!(pool, AnyPool::Linear(_));
-        let start = if is_linear {
+        let start = if let Some(ps) = proof_start.filter(|ps| toks.contains(ps)) {
+            ps
+        } else if avoid_start.is_some_and(|a| toks.contains(&a)) {
+            if toks[0] == avoid_start.unwrap() { toks[1] } else { toks[0] }
+        } else if is_linear {
             toks[1]
         } else if anchors.contains(&toks[1]) && !anchors.contains(&toks[0]) {
             toks[1]
@@ -327,12 +341,18 @@ async fn main() {
         });
         tried += 1;
 
-        let cycle = vec![
+        // PROOF_SINGLE=1: one leg only (start -> other, profit = other),
+        // for isolating which leg of a roundtrip reverts.
+        let single = std::env::var("PROOF_SINGLE").is_ok_and(|v| v == "1");
+        let profit = if single { other } else { start };
+        let mut cycle = vec![
             TradeInstruction { pool_id: meta.id, token_in: TokenId::evm(start), token_out: TokenId::evm(other), amount_in: amount, amount_out: U256::ZERO },
-            TradeInstruction { pool_id: meta.id, token_in: TokenId::evm(other), token_out: TokenId::evm(start), amount_in: U256::ZERO, amount_out: U256::ZERO },
         ];
+        if !single {
+            cycle.push(TradeInstruction { pool_id: meta.id, token_in: TokenId::evm(other), token_out: TokenId::evm(start), amount_in: U256::ZERO, amount_out: U256::ZERO });
+        }
         let Some(calldata) = arlanda::executor::encode_dragon_cycle_calldata(
-            &cycle, std::slice::from_ref(pool), chain, TokenId::evm(start), DEADLINE,
+            &cycle, std::slice::from_ref(pool), chain, TokenId::evm(profit), DEADLINE,
         ) else {
             println!("[FAIL] pool {:?} {:?}: encoder returned None (no Dragon branch / router unknown)", meta.id, meta.dex_type);
             continue;
@@ -343,16 +363,22 @@ async fn main() {
             println!("[FAIL] pool {:?}: deal failed for start token {start:?}", meta.id);
             continue;
         }
-        let _ = deal(&mut evm, other, dragon, U256::ZERO, &mut slots);
-        let caller_before = balance_of(&mut evm, start, CALLER);
+        // Fresh Dragon per pool, so `other` residue starts at 0; only
+        // re-zero when the balance slot is already known (probing an
+        // unknown token costs 256 slot trials and never matches for
+        // native-balance tokens like Arc USDC 0x3600..).
+        if slots.contains_key(&other) {
+            let _ = deal(&mut evm, other, dragon, U256::ZERO, &mut slots);
+        }
+        let caller_before = balance_of(&mut evm, profit, CALLER);
         match call(&mut evm, dragon, calldata, true) {
             Ok((_, gas)) => {
-                let caller_after = balance_of(&mut evm, start, CALLER);
+                let caller_after = balance_of(&mut evm, profit, CALLER);
                 let got = caller_after - caller_before;
-                let residue = balance_of(&mut evm, other, dragon);
+                let residue = balance_of(&mut evm, if single { start } else { other }, dragon);
                 // got may exceed amount slightly for linear mint/redeem
                 // (interest accrual between supply and withdraw).
-                let loss_ok = got * U256::from(100u64) >= amount * U256::from(95u64);
+                let loss_ok = single || got * U256::from(100u64) >= amount * U256::from(95u64);
                 let ok = loss_ok && residue.is_zero() && !got.is_zero();
                 if ok {
                     passes += 1;

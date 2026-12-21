@@ -1366,14 +1366,17 @@ pub const ARC_MAINNET_UNIV3_FROM_BLOCK: u64 = 1_948_019;
 /// V3 fee-500 pool held ~40 USDC / ~39 EURC at verification; a 1,000-USDC
 /// quote returned only ~37 EURC), so this is long-tail coverage, not a
 /// depth venue. The V3 SwapRouter is the legacy deadline-required
-/// interface and the pool swap callback selector differs from Uniswap's
-/// (0x0e380b8a vs 0xfa461e33 per AchSwap's adapter table), so no execution
-/// router is wired for achswap_v3: detection/validation only until an
-/// L3/L4 execution test proves the leg encoding.
+/// interface (Dragon Kind 1, see `is_deadline_v3_router`); the pool swap
+/// callback selector differs from Uniswap's (0x0e380b8a vs 0xfa461e33 per
+/// AchSwap's adapter table), which only matters pool->router, so routing
+/// through AchSwap's own SwapRouter keeps the callback consistent.
 pub const ARC_MAINNET_ACHSWAP_V2_FACTORY: Address = address!("b0C2B0acb9c13079dDd871eDaF43Aabf6e88C530");
 pub const ARC_MAINNET_ACHSWAP_V2_ROUTER: Address = address!("52FE40c00530db2e43d01652f903870571A14AFD");
 pub const ARC_MAINNET_ACHSWAP_V3_FACTORY: Address = address!("aE54BF4C8078BaAAf7e17f8e01659Ea470a989FC");
 pub const ARC_MAINNET_ACHSWAP_V3_QUOTER_V2: Address = address!("659Da32F3F10566bDB6B55Ad84c182f1D00Ba058");
+/// AchSwap V3 SwapRouter (legacy deadline interface, official docs;
+/// `factory()` re-verified on-chain 2026-12-21).
+pub const ARC_MAINNET_ACHSWAP_V3_ROUTER: Address = address!("EA0129203FBB99ebEea3f78B2d05b924f17FB556");
 /// AchSwap V3 factory deploy block (archive `eth_getCode` binary search,
 /// 2026-12-21).
 pub const ARC_MAINNET_ACHSWAP_V3_FROM_BLOCK: u64 = 18_669_886;
@@ -1409,10 +1412,12 @@ pub const ARC_MAINNET_CONFIG: ChainConfig = ChainConfig {
         // AchSwap V2 — on-chain allPairs enumeration (6 pairs at wiring).
         DexEntry::onchain_v2("achswap_v2", ARC_MAINNET_ACHSWAP_V2_FACTORY).with_router(ARC_MAINNET_ACHSWAP_V2_ROUTER),
         // AchSwap V3 — on-chain PoolCreated scan from the verified factory
-        // deploy block + verified QuoterV2. No execution router (legacy
-        // deadline interface + non-Uniswap callback selector; see the
-        // constant's note).
-        DexEntry::onchain_v3("achswap_v3", ARC_MAINNET_ACHSWAP_V3_FACTORY, ARC_MAINNET_ACHSWAP_V3_QUOTER_V2, ARC_MAINNET_ACHSWAP_V3_FROM_BLOCK),
+        // deploy block + verified QuoterV2, execution via its own legacy
+        // deadline SwapRouter (see the constant's note).
+        // block_page 5,000: rpc.mainnet.arc.io rejects 10,000-block
+        // eth_getLogs ranges ("requested range too large", measured
+        // 2026-12-21; 5,000 works), so the default page discovers 0 pools.
+        DexEntry::onchain_v3("achswap_v3", ARC_MAINNET_ACHSWAP_V3_FACTORY, ARC_MAINNET_ACHSWAP_V3_QUOTER_V2, ARC_MAINNET_ACHSWAP_V3_FROM_BLOCK).with_router(ARC_MAINNET_ACHSWAP_V3_ROUTER).with_block_page(5_000),
         // Aero Slipstream CL — CLFactory allPools enumeration (14 pools at
         // wiring), deterministic Aero SwapRouter verified on Arc.
         DexEntry::aero_slipstream("aero_slipstream", ARC_MAINNET_AERO_CL_FACTORY).with_router(AERO_CL_SWAP_ROUTER),
@@ -2515,6 +2520,9 @@ pub fn is_deadline_v3_router(router: Address) -> bool {
         MANTLE_FLUXION_V3_ROUTER,
         // Ramses CL router on Arbitrum (same selector probe 2026-12-20).
         ARB_RAMSES_CL_ROUTER,
+        // AchSwap V3 SwapRouter on Arc (legacy deadline interface per
+        // official docs, factory() verified 2026-12-21).
+        ARC_MAINNET_ACHSWAP_V3_ROUTER,
     ]
     .contains(&router)
 }
