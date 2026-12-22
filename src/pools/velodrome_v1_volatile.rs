@@ -46,18 +46,24 @@ impl VelodromeV1VolatilePool {
         Ok(())
     }
 
-    pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
+    pub async fn refresh_many<P: Provider + Clone>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
         if pools.is_empty() { return Ok(()); }
-        for batch in pools.chunks_mut(32) {
-            let multicall = batch.iter().fold(provider.multicall().dynamic(), |multicall, pool| {
-                multicall.add_dynamic(IVelodromeV1Pair::new(pool.id, provider).getReserves())
-            });
-            let reserves = multicall.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-            for (pool, res) in batch.iter_mut().zip(reserves) {
-                let pool = &mut **pool;
-                pool.reserve0 = U256::from(res.reserve0);
-                pool.reserve1 = U256::from(res.reserve1);
-                pool.stale = false;
+        // Concurrent 256-pool multicalls (see pools::batched_reserves):
+        // sequential 32-pool batches timed out on 20k+-pool Solidly venues
+        // (Sonic Shadow+Equalizer). A failed batch marks its pools stale.
+        let ids: Vec<Address> = pools.iter().map(|p| p.id).collect();
+        let reserves = crate::pools::batched_reserves(provider, &ids, |provider, batch_ids| async move {
+            let mut mc = provider.multicall().dynamic();
+            for id in &batch_ids {
+                mc = mc.add_dynamic(IVelodromeV1Pair::new(*id, &provider).getReserves());
+            }
+            let res = mc.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+            Ok(res.into_iter().map(|r| (U256::from(r.reserve0), U256::from(r.reserve1))).collect())
+        }).await;
+        for (pool, r) in pools.iter_mut().zip(reserves) {
+            match r {
+                Some((r0, r1)) => { pool.reserve0 = r0; pool.reserve1 = r1; pool.stale = false; }
+                None => pool.stale = true,
             }
         }
         Ok(())

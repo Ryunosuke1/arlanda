@@ -179,27 +179,27 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
 
         // Velodrome refresh many calls
         if !velo_v1_v.is_empty() {
-            timeout(Duration::from_secs(30), crate::pools::VelodromeV1VolatilePool::refresh_many(&self.provider, velo_v1_v.as_mut_slice()))
+            timeout(refresh_timeout(30), crate::pools::VelodromeV1VolatilePool::refresh_many(&self.provider, velo_v1_v.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during VelodromeV1Volatile refresh".to_string()))??;
         }
         if !velo_v1_s.is_empty() {
-            timeout(Duration::from_secs(30), crate::pools::VelodromeV1StablePool::refresh_many(&self.provider, velo_v1_s.as_mut_slice()))
+            timeout(refresh_timeout(30), crate::pools::VelodromeV1StablePool::refresh_many(&self.provider, velo_v1_s.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during VelodromeV1Stable refresh".to_string()))??;
         }
         if !velo_v2_v.is_empty() {
-            timeout(Duration::from_secs(30), crate::pools::VelodromeV2VolatilePool::refresh_many(&self.provider, velo_v2_v.as_mut_slice()))
+            timeout(refresh_timeout(30), crate::pools::VelodromeV2VolatilePool::refresh_many(&self.provider, velo_v2_v.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during VelodromeV2Volatile refresh".to_string()))??;
         }
         if !velo_v2_s.is_empty() {
-            timeout(Duration::from_secs(30), crate::pools::VelodromeV2StablePool::refresh_many(&self.provider, velo_v2_s.as_mut_slice()))
+            timeout(refresh_timeout(30), crate::pools::VelodromeV2StablePool::refresh_many(&self.provider, velo_v2_s.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during VelodromeV2Stable refresh".to_string()))??;
         }
         if !velo_slip.is_empty() {
-            timeout(Duration::from_secs(30), crate::pools::VelodromeSlipstreamPool::refresh_many(&self.provider, velo_slip.as_mut_slice()))
+            timeout(refresh_timeout(30), crate::pools::VelodromeSlipstreamPool::refresh_many(&self.provider, velo_slip.as_mut_slice()))
                 .await
                 .map_err(|_| ArlandaError::RpcError("RPC timeout during VelodromeSlipstream refresh".to_string()))??;
         }

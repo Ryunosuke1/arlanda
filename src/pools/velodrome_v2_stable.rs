@@ -170,21 +170,24 @@ impl Pool for VelodromeV2StablePool {
 }
 
 impl VelodromeV2StablePool {
-    pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
+    pub async fn refresh_many<P: Provider + Clone>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
         if pools.is_empty() { return Ok(()); }
-        for batch in pools.chunks_mut(32) {
-            // Only reserves are fetched. Velodrome V2 pools have no `fee()`
-            // (fee is held by the PoolFactory) and fee_ppm is set at discovery.
-            let mut multicall_res = provider.multicall().dynamic();
-            for pool in batch.iter() {
-                multicall_res = multicall_res.add_dynamic(IVelodromeV2Pair::new(pool.id, provider).getReserves());
+        // Concurrent 256-pool multicalls (see pools::batched_reserves):
+        // sequential 32-pool batches timed out on 20k+-pool Solidly venues
+        // (Sonic Shadow+Equalizer). A failed batch marks its pools stale.
+        let ids: Vec<Address> = pools.iter().map(|p| p.id).collect();
+        let reserves = crate::pools::batched_reserves(provider, &ids, |provider, batch_ids| async move {
+            let mut mc = provider.multicall().dynamic();
+            for id in &batch_ids {
+                mc = mc.add_dynamic(IVelodromeV2Pair::new(*id, &provider).getReserves());
             }
-            let res_results = multicall_res.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-            for (i, pool) in batch.iter_mut().enumerate() {
-                let pool = &mut **pool;
-                pool.reserve0 = res_results[i].reserve0;
-                pool.reserve1 = res_results[i].reserve1;
-                pool.stale = false;
+            let res = mc.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+            Ok(res.into_iter().map(|r| (r.reserve0, r.reserve1)).collect())
+        }).await;
+        for (pool, r) in pools.iter_mut().zip(reserves) {
+            match r {
+                Some((r0, r1)) => { pool.reserve0 = r0; pool.reserve1 = r1; pool.stale = false; }
+                None => pool.stale = true,
             }
         }
         Ok(())

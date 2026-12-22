@@ -136,90 +136,130 @@ impl PoolDiscovery for SolidlySwapFactoryDiscovery {
         };
         tracing::info!("onchain_solidly: factory {:?} {} pools (scanning {} from index {}, use_pools={}), factory fee vol={} stb={} ppm", self.factory, count, n_scan, start, use_pools, fee_vol_ppm, fee_stb_ppm);
 
+        // Batches run concurrently (bounded, order preserved): sequential
+        // batches made Sonic Shadow discovery (18,430 pools) take ~9 min
+        // of pure RPC latency (measured 2026-12-22), dwarfing the refresh
+        // it feeds. 8 in flight matches the other discovery scans.
+        use futures::stream::{self, StreamExt};
+        const CONCURRENCY: usize = 8;
+        let factory = self.factory;
+
         // 1. pool addresses (multicall batches).
+        let ranges: Vec<(u64, u64)> = (start..count)
+            .step_by(BATCH)
+            .map(|i| (i, (i + BATCH as u64).min(count)))
+            .collect();
+        let pair_batches: Vec<Result<Vec<Address>, ArlandaError>> = stream::iter(ranges)
+            .map(|(i, end)| {
+                let provider = provider.clone();
+                async move {
+                    // allPools/allPairs are distinct call types, so each getter needs its own
+                    // (monomorphic) Dynamic multicall builder — both return `address`.
+                    if use_pools {
+                        let mut mc = provider.multicall().dynamic();
+                        for j in i..end { mc = mc.add_dynamic(ISolidlyFactory::new(factory, &provider).allPools(U256::from(j))); }
+                        mc.aggregate().await.map_err(|e| ArlandaError::RpcError(format!("allPools batch: {}", e)))
+                    } else {
+                        let mut mc = provider.multicall().dynamic();
+                        for j in i..end { mc = mc.add_dynamic(ISolidlyFactory::new(factory, &provider).allPairs(U256::from(j))); }
+                        mc.aggregate().await.map_err(|e| ArlandaError::RpcError(format!("allPairs batch: {}", e)))
+                    }
+                }
+            })
+            .buffered(CONCURRENCY)
+            .collect()
+            .await;
         let mut pairs: Vec<Address> = Vec::with_capacity(n_scan as usize);
-        let mut i = start;
-        while i < count {
-            let end = (i + BATCH as u64).min(count);
-            // allPools/allPairs are distinct call types, so each getter needs its own
-            // (monomorphic) Dynamic multicall builder — both return `address`.
-            let res: Vec<Address> = if use_pools {
-                let mut mc = provider.multicall().dynamic();
-                for j in i..end { mc = mc.add_dynamic(ISolidlyFactory::new(self.factory, provider).allPools(U256::from(j))); }
-                mc.aggregate().await.map_err(|e| ArlandaError::RpcError(format!("allPools batch: {}", e)))?
-            } else {
-                let mut mc = provider.multicall().dynamic();
-                for j in i..end { mc = mc.add_dynamic(ISolidlyFactory::new(self.factory, provider).allPairs(U256::from(j))); }
-                mc.aggregate().await.map_err(|e| ArlandaError::RpcError(format!("allPairs batch: {}", e)))?
-            };
-            pairs.extend(res);
-            i = end;
+        for batch in pair_batches {
+            pairs.extend(batch?);
         }
 
-        // 2. token0/token1/stable/getReserves via multicall batches (4 passes per
-        // batch, sequential to stay gentle on public RPCs). A bad batch is dropped,
-        // not fatal.
-        let mut metas: Vec<(Address, Address, Address, bool, U256, U256, u32)> = Vec::with_capacity(pairs.len());
-        for batch in pairs.chunks(BATCH) {
-            let mut mc_t0 = provider.multicall().dynamic();
-            let mut mc_t1 = provider.multicall().dynamic();
-            let mut mc_st = provider.multicall().dynamic();
-            let mut mc_rs = provider.multicall().dynamic();
-            for &addr in batch {
-                mc_t0 = mc_t0.add_dynamic(ISolidlyPair::new(addr, provider).token0());
-                mc_t1 = mc_t1.add_dynamic(ISolidlyPair::new(addr, provider).token1());
-                mc_st = mc_st.add_dynamic(ISolidlyPair::new(addr, provider).stable());
-                mc_rs = mc_rs.add_dynamic(ISolidlyPair::new(addr, provider).getReserves());
-            }
-            let t0s = match mc_t0.aggregate().await { Ok(v) => v, Err(e) => { tracing::warn!("onchain_solidly: token0 batch dropped: {}", e); continue; } };
-            let t1s = match mc_t1.aggregate().await { Ok(v) => v, Err(e) => { tracing::warn!("onchain_solidly: token1 batch dropped: {}", e); continue; } };
-            let sts = match mc_st.aggregate().await { Ok(v) => v, Err(e) => { tracing::warn!("onchain_solidly: stable batch dropped: {}", e); continue; } };
-            let rss = match mc_rs.aggregate().await { Ok(v) => v, Err(e) => { tracing::warn!("onchain_solidly: reserves batch dropped: {}", e); continue; } };
-            // Per-pool fee for Velodrome/Aerodrome; factory defaults for original Solidly.
-            let fees_ppm: Vec<u32> = if use_pools {
-                let mut mc_fee = provider.multicall().dynamic();
-                for (k, &addr) in batch.iter().enumerate() {
-                    mc_fee = mc_fee.add_dynamic(IAerodromeFactory::new(self.factory, provider).getFee(addr, sts[k]));
+        // 2. token0/token1/stable/getReserves via multicall batches (4-5
+        // passes per batch, sequential within a batch, batches concurrent).
+        // A bad batch is dropped, not fatal.
+        type Meta = (Address, Address, Address, bool, U256, U256, u32);
+        let meta_batches: Vec<Vec<Meta>> = stream::iter(pairs.chunks(BATCH).map(|c| c.to_vec()).collect::<Vec<_>>())
+            .map(|batch| {
+                let provider = provider.clone();
+                async move {
+                    let mut mc_t0 = provider.multicall().dynamic();
+                    let mut mc_t1 = provider.multicall().dynamic();
+                    let mut mc_st = provider.multicall().dynamic();
+                    let mut mc_rs = provider.multicall().dynamic();
+                    for &addr in &batch {
+                        mc_t0 = mc_t0.add_dynamic(ISolidlyPair::new(addr, &provider).token0());
+                        mc_t1 = mc_t1.add_dynamic(ISolidlyPair::new(addr, &provider).token1());
+                        mc_st = mc_st.add_dynamic(ISolidlyPair::new(addr, &provider).stable());
+                        mc_rs = mc_rs.add_dynamic(ISolidlyPair::new(addr, &provider).getReserves());
+                    }
+                    let t0s = match mc_t0.aggregate().await { Ok(v) => v, Err(e) => { tracing::warn!("onchain_solidly: token0 batch dropped: {}", e); return vec![]; } };
+                    let t1s = match mc_t1.aggregate().await { Ok(v) => v, Err(e) => { tracing::warn!("onchain_solidly: token1 batch dropped: {}", e); return vec![]; } };
+                    let sts = match mc_st.aggregate().await { Ok(v) => v, Err(e) => { tracing::warn!("onchain_solidly: stable batch dropped: {}", e); return vec![]; } };
+                    let rss = match mc_rs.aggregate().await { Ok(v) => v, Err(e) => { tracing::warn!("onchain_solidly: reserves batch dropped: {}", e); return vec![]; } };
+                    // Per-pool fee for Velodrome/Aerodrome; factory defaults for original Solidly.
+                    let fees_ppm: Vec<u32> = if use_pools {
+                        let mut mc_fee = provider.multicall().dynamic();
+                        for (k, &addr) in batch.iter().enumerate() {
+                            mc_fee = mc_fee.add_dynamic(IAerodromeFactory::new(factory, &provider).getFee(addr, sts[k]));
+                        }
+                        match mc_fee.aggregate().await {
+                            Ok(fs) => fs.iter().map(|f| fee_to_ppm(*f)).collect(),
+                            Err(e) => { tracing::warn!("onchain_solidly: getFee batch dropped: {}", e); return vec![]; }
+                        }
+                    } else if fee_vol_ppm == 0 && fee_stb_ppm == 0 {
+                        // Factory getFee reverts (Ramses-lineage Shadow/Etherex):
+                        // read the per-pair fee() in ppm. Per-call failures leave
+                        // that pool at fee 0 rather than dropping the batch.
+                        let mut mc_fee = provider.multicall().dynamic();
+                        for &addr in &batch {
+                            mc_fee = mc_fee.add_dynamic(ISolidlyPair::new(addr, &provider).fee());
+                        }
+                        match mc_fee.try_aggregate(false).await {
+                            Ok(fs) => fs.iter().map(|f| f.as_ref().map(|v| fee_to_ppm(*v)).unwrap_or(0)).collect(),
+                            Err(e) => { tracing::warn!("onchain_solidly: pair fee batch failed: {}", e); vec![0; batch.len()] }
+                        }
+                    } else {
+                        (0..batch.len()).map(|k| if sts[k] { fee_stb_ppm } else { fee_vol_ppm }).collect()
+                    };
+                    (0..batch.len())
+                        .map(|k| (batch[k], t0s[k], t1s[k], sts[k], rss[k].r0, rss[k].r1, fees_ppm[k]))
+                        .collect()
                 }
-                match mc_fee.aggregate().await {
-                    Ok(fs) => fs.iter().map(|f| fee_to_ppm(*f)).collect(),
-                    Err(e) => { tracing::warn!("onchain_solidly: getFee batch dropped: {}", e); continue; }
-                }
-            } else if fee_vol_ppm == 0 && fee_stb_ppm == 0 {
-                // Factory getFee reverts (Ramses-lineage Shadow/Etherex):
-                // read the per-pair fee() in ppm. Per-call failures leave
-                // that pool at fee 0 rather than dropping the batch.
-                let mut mc_fee = provider.multicall().dynamic();
-                for &addr in batch {
-                    mc_fee = mc_fee.add_dynamic(ISolidlyPair::new(addr, provider).fee());
-                }
-                match mc_fee.try_aggregate(false).await {
-                    Ok(fs) => fs.iter().map(|f| f.as_ref().map(|v| fee_to_ppm(*v)).unwrap_or(0)).collect(),
-                    Err(e) => { tracing::warn!("onchain_solidly: pair fee batch failed: {}", e); vec![0; batch.len()] }
-                }
-            } else {
-                (0..batch.len()).map(|k| if sts[k] { fee_stb_ppm } else { fee_vol_ppm }).collect()
-            };
-            for k in 0..batch.len() {
-                metas.push((batch[k], t0s[k], t1s[k], sts[k], rss[k].r0, rss[k].r1, fees_ppm[k]));
-            }
-        }
+            })
+            .buffered(CONCURRENCY)
+            .collect()
+            .await;
+        let metas: Vec<Meta> = meta_batches.into_iter().flatten().collect();
 
         // 3. decimals for unique tokens (multicall batches; per-token fallback).
         let mut unique: Vec<Address> = metas.iter().flat_map(|(_, a, b, _, _, _, _)| [*a, *b]).collect();
         unique.sort_unstable();
         unique.dedup();
-        let mut decimals: HashMap<Address, u8> = HashMap::new();
-        for batch in unique.chunks(BATCH) {
-            let mut mc = provider.multicall().dynamic();
-            for &t in batch { mc = mc.add_dynamic(IERC20DecS::new(t, provider).decimals()); }
-            match mc.aggregate().await {
-                Ok(ds) => for (k, &t) in batch.iter().enumerate() { decimals.insert(t, ds[k]); },
-                Err(_) => for &t in batch {
-                    if let Ok(d) = IERC20DecS::new(t, provider).decimals().call().await { decimals.insert(t, d); }
-                },
-            }
-        }
+        let dec_batches: Vec<Vec<(Address, u8)>> =
+            stream::iter(unique.chunks(BATCH).map(|c| c.to_vec()).collect::<Vec<_>>())
+                .map(|batch| {
+                    let provider = provider.clone();
+                    async move {
+                        let mut mc = provider.multicall().dynamic();
+                        for &t in &batch { mc = mc.add_dynamic(IERC20DecS::new(t, &provider).decimals()); }
+                        match mc.aggregate().await {
+                            Ok(ds) => batch.iter().copied().zip(ds).collect(),
+                            Err(_) => {
+                                let mut out = Vec::new();
+                                for &t in &batch {
+                                    if let Ok(d) = IERC20DecS::new(t, &provider).decimals().call().await {
+                                        out.push((t, d));
+                                    }
+                                }
+                                out
+                            }
+                        }
+                    }
+                })
+                .buffered(CONCURRENCY)
+                .collect()
+                .await;
+        let decimals: HashMap<Address, u8> = dec_batches.into_iter().flatten().collect();
 
         // 4. build pools, dropping dust + decimals-failed.
         let mut out = Vec::new();

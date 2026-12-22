@@ -15,6 +15,11 @@
 //! is printed for comparison (not the gate: V3/Curve/Balancer in-memory
 //! quotes are approximations).
 //!
+//! Balancer V2 pools (e.g. Berachain BEX `bex_v2`) have no Dragon leg:
+//! those roundtrip directly through `Vault.swap` (approve + swap both
+//! directions from the caller), proving the Vault leg the ArbitrageRouter
+//! sentinel encoding targets.
+//!
 //! Usage: CHAIN=sonic DEX_ONLY=shadow_v2 RPC_URL=<url> \
 //!   [PROOF_POOLS=8] cargo run --example batch3_leg_revm_check
 //! Exit 0 iff at least one pool passes.
@@ -38,6 +43,26 @@ sol! {
         function balanceOf(address account) external view returns (uint256);
         function decimals() external view returns (uint8);
         function symbol() external view returns (string);
+        function approve(address spender, uint256 amount) external returns (bool);
+    }
+    interface IBalancerVaultSwap {
+        enum SwapKind { GIVEN_IN, GIVEN_OUT }
+        struct SingleSwap {
+            bytes32 poolId;
+            SwapKind kind;
+            address assetIn;
+            address assetOut;
+            uint256 amount;
+            bytes userData;
+        }
+        struct FundManagement {
+            address sender;
+            bool fromInternalBalance;
+            address recipient;
+            bool toInternalBalance;
+        }
+        function swap(SingleSwap singleSwap, FundManagement funds, uint256 limit, uint256 deadline)
+            external returns (uint256 amountOut);
     }
 }
 
@@ -71,6 +96,7 @@ fn parse_chain(s: &str) -> Chain {
         "polygon" | "137" => Chain::Polygon,
         "avalanche" | "43114" => Chain::Avalanche,
         "bsc" | "56" => Chain::Bsc,
+        "berachain" | "bera" | "80094" => Chain::Berachain,
         other => panic!("unsupported CHAIN {other}"),
     }
 }
@@ -356,6 +382,63 @@ async fn main() {
         ];
         if !single {
             cycle.push(TradeInstruction { pool_id: meta.id, token_in: TokenId::evm(other), token_out: TokenId::evm(start), amount_in: U256::ZERO, amount_out: U256::ZERO });
+        }
+        // Balancer V2: no Dragon leg — roundtrip via Vault.swap directly.
+        if let AnyPool::Balancer(b) = pool {
+            if b.v3_router.is_some() {
+                println!("[FAIL] pool {:?}: Balancer V3 leg not covered by this harness", meta.id);
+                continue;
+            }
+            let mut evm = make_evm(&rpc, block, ts, Some(base_cache.clone()));
+            if !deal(&mut evm, start, CALLER, amount, &mut slots) {
+                println!("[FAIL] pool {:?}: deal failed for start token {start:?}", meta.id);
+                continue;
+            }
+            if slots.contains_key(&other) {
+                let _ = deal(&mut evm, other, CALLER, U256::ZERO, &mut slots);
+            }
+            let swap = |evm: &mut ForkEvm, asset_in: Address, asset_out: Address, amt: U256|
+                -> Result<(U256, u64), String> {
+                let approve = IERC20Check::approveCall { spender: b.vault, amount: U256::MAX }.abi_encode();
+                call(evm, asset_in, approve, true)?;
+                let data = IBalancerVaultSwap::swapCall {
+                    singleSwap: IBalancerVaultSwap::SingleSwap {
+                        poolId: b.pool_id,
+                        kind: IBalancerVaultSwap::SwapKind::GIVEN_IN,
+                        assetIn: asset_in,
+                        assetOut: asset_out,
+                        amount: amt,
+                        userData: Default::default(),
+                    },
+                    funds: IBalancerVaultSwap::FundManagement {
+                        sender: CALLER,
+                        fromInternalBalance: false,
+                        recipient: CALLER,
+                        toInternalBalance: false,
+                    },
+                    limit: U256::ZERO,
+                    deadline: U256::from(DEADLINE),
+                }.abi_encode();
+                let (out, gas) = call(evm, b.vault, data, true)?;
+                Ok((U256::from_be_slice(&out[out.len() - 32..]), gas))
+            };
+            match swap(&mut evm, start, other, amount) {
+                Ok((out1, gas1)) => match swap(&mut evm, other, start, out1) {
+                    Ok((got, gas2)) => {
+                        let residue = balance_of(&mut evm, other, CALLER);
+                        let ok = got * U256::from(100u64) >= amount * U256::from(95u64)
+                            && got <= amount && residue.is_zero() && !got.is_zero();
+                        if ok { passes += 1; }
+                        println!(
+                            "[{}] pool {:?} Balancer vault={:?} start={start:?} other={other:?} amount={amount} quote_final={quote_final} leg1_out={out1} executed_final={got} residue_other={residue} gas={}",
+                            if ok { "PASS" } else { "FAIL" }, meta.id, b.vault, gas1 + gas2,
+                        );
+                    }
+                    Err(e) => println!("[FAIL] pool {:?} Balancer leg2: {e}", meta.id),
+                },
+                Err(e) => println!("[FAIL] pool {:?} Balancer leg1 amount={amount} quote_final={quote_final}: {e}", meta.id),
+            }
+            continue;
         }
         let Some(calldata) = arlanda::executor::encode_dragon_cycle_calldata(
             &cycle, std::slice::from_ref(pool), chain, TokenId::evm(profit), DEADLINE,

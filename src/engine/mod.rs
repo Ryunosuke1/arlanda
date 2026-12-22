@@ -207,11 +207,11 @@ pub enum Chain {
     /// on-chain factory enumeration (V3 `PoolCreated` scan). Monitor/
     /// detection only — no ArbitrageRouter exists on this chain yet.
     Mantle,
-    /// Berachain mainnet (chain id 80094, BERA gas). Kodiak is the native
-    /// DEX (V2 + V3, a Uniswap V3 fork). BEX (Balancer-fork) pools are not
-    /// wired. Discovery is on-chain factory enumeration (V2 `allPairs`,
-    /// V3 `PoolCreated` scan). Monitor/detection only — no
-    /// ArbitrageRouter exists on this chain yet.
+    /// Berachain mainnet (chain id 80094, BERA gas). Kodiak (V2 + V3, a
+    /// Uniswap V3 fork) and BEX weighted pools (Balancer V2 fork; stable
+    /// pools skipped) are wired. Discovery is on-chain enumeration (V2
+    /// `allPairs`, V3 `PoolCreated`, BEX Vault `PoolRegistered` scans).
+    /// Monitor/detection only — no ArbitrageRouter exists on this chain yet.
     Berachain,
     /// Linea mainnet (chain id 59144, ETH gas, Consensys zkEVM L2).
     /// Uniswap v3 (Linea-specific GFX deployment — NOT the canonical

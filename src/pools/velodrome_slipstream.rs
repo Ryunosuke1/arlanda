@@ -66,28 +66,67 @@ impl VelodromeSlipstreamPool {
         Ok(())
     }
 
-    pub async fn refresh_many<P: Provider>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
+    pub async fn refresh_many<P: Provider + Clone>(provider: &P, pools: &mut [&mut Self]) -> Result<(), ArlandaError> {
         if pools.is_empty() { return Ok(()); }
-        for batch in pools.chunks_mut(32) {
-            let mut multicall_slot0 = provider.multicall().dynamic();
-            let mut multicall_liq = provider.multicall().dynamic();
-            let mut multicall_fee = provider.multicall().dynamic();
-            for pool in batch.iter() {
-                multicall_slot0 = multicall_slot0.add_dynamic(IVelodromeSlipstreamPool::new(pool.id, provider).slot0());
-                multicall_liq = multicall_liq.add_dynamic(IVelodromeSlipstreamPool::new(pool.id, provider).liquidity());
-                multicall_fee = multicall_fee.add_dynamic(IVelodromeSlipstreamPool::new(pool.id, provider).fee());
+        // Concurrent chunks (see pools::batched_reserves for the Sonic
+        // timeout this fixes); a failed chunk marks its pools stale
+        // instead of aborting the family refresh.
+        use futures::stream::{self, StreamExt};
+        const BATCH_SIZE: usize = 64;
+        const CONCURRENCY: usize = 8;
+        let ids: Vec<Address> = pools.iter().map(|p| p.id).collect();
+        let chunks: Vec<(usize, Vec<Address>)> = ids.chunks(BATCH_SIZE)
+            .enumerate().map(|(i, c)| (i * BATCH_SIZE, c.to_vec())).collect();
+        let results = stream::iter(chunks)
+            .map(|(start, chunk)| {
+                let provider = provider.clone();
+                async move {
+                    let res: Result<Vec<(U256, i32, u128, u32)>, ArlandaError> = async {
+                        let mut multicall_slot0 = provider.multicall().dynamic();
+                        let mut multicall_liq = provider.multicall().dynamic();
+                        let mut multicall_fee = provider.multicall().dynamic();
+                        for id in &chunk {
+                            multicall_slot0 = multicall_slot0.add_dynamic(IVelodromeSlipstreamPool::new(*id, &provider).slot0());
+                            multicall_liq = multicall_liq.add_dynamic(IVelodromeSlipstreamPool::new(*id, &provider).liquidity());
+                            multicall_fee = multicall_fee.add_dynamic(IVelodromeSlipstreamPool::new(*id, &provider).fee());
+                        }
+                        let slot0_results = multicall_slot0.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+                        let liq_results = multicall_liq.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+                        let fee_results = multicall_fee.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+                        Ok((0..chunk.len()).map(|i| (
+                            U256::from(slot0_results[i].sqrtPriceX96),
+                            slot0_results[i].tick.as_i32(),
+                            liq_results[i],
+                            fee_results[i].to::<u32>(),
+                        )).collect())
+                    }.await;
+                    (start, chunk.len(), res)
+                }
+            })
+            .buffer_unordered(CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        let mut failed = 0usize;
+        for (start, n, res) in results {
+            match res {
+                Ok(rows) => {
+                    for (k, (sqrt_price, tick, liquidity, fee)) in rows.into_iter().enumerate() {
+                        let pool = &mut *pools[start + k];
+                        pool.sqrt_price_x96 = sqrt_price;
+                        pool.tick = tick;
+                        pool.liquidity = liquidity;
+                        pool.fee_ppm = fee;
+                        pool.stale = false;
+                    }
+                }
+                Err(_) => {
+                    failed += n;
+                    for k in 0..n { pools[start + k].stale = true; }
+                }
             }
-            let slot0_results = multicall_slot0.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-            let liq_results = multicall_liq.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-            let fee_results = multicall_fee.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-            for (i, pool) in batch.iter_mut().enumerate() {
-                let pool = &mut **pool;
-                pool.sqrt_price_x96 = U256::from(slot0_results[i].sqrtPriceX96);
-                pool.tick = slot0_results[i].tick.as_i32();
-                pool.liquidity = liq_results[i];
-                pool.fee_ppm = fee_results[i].to::<u32>();
-                pool.stale = false;
-            }
+        }
+        if failed > 0 {
+            tracing::warn!("Slipstream refresh: {failed} pool(s) marked stale after batch RPC failure");
         }
         Ok(())
     }
