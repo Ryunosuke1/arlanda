@@ -2677,6 +2677,40 @@ mod evm2_path {
         }
     }
 
+    /// Deal exactly `amt` of `token` to the executor by writing its
+    /// ERC20 balance slot in the worker DB cache.
+    ///
+    /// The DB write alone is NOT enough: the worker reuses one Evm
+    /// across jobs, and evm2 retains cached database reads in its
+    /// state overlay across `discard()`. Once the balance slot was
+    /// loaded by an earlier job, later deals written only into the
+    /// DB cache stay invisible and every job executes with the FIRST
+    /// dealt balance — engine gross = return - probe amount then
+    /// books a large probe's whole output as profit at a small probe
+    /// size (Monad fossil ALERT ~21.7 MON, 2026-12-22; the revm path
+    /// is immune because its journal reloads from the DB per call).
+    /// `reload_storage_slot` rereads the slot from the backing DB,
+    /// making the dealt amount both original and current value.
+    fn deal_into<D: DatabaseRef>(
+        evm: &mut Evm<'static, BaseEvmTypes>,
+        db_handle: &Arc<std::sync::Mutex<Evm2CacheDB<FetchAdapter<D>>>>,
+        token: Address,
+        slot_key: U256,
+        amt: [u8; 32],
+    ) where
+        D::Error: std::fmt::Display,
+    {
+        db_handle
+            .lock()
+            .expect("evm2 worker db lock poisoned")
+            .insert_account_storage(
+                &token,
+                &Word::from(slot_key),
+                &Word::from(U256::from_be_bytes(amt)),
+            );
+        let _ = evm.state_mut().reload_storage_slot(&token, &Word::from(slot_key));
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_worker_evm2<P>(
         provider: P,
@@ -2720,14 +2754,7 @@ mod evm2_path {
                 continue;
             }
             if let (Some((token, slot_key)), Some(amt)) = (deal, amount) {
-                db_handle
-                    .lock()
-                    .expect("evm2 worker db lock poisoned")
-                    .insert_account_storage(
-                        &token,
-                        &Word::from(slot_key),
-                        &Word::from(U256::from_be_bytes(amt)),
-                    );
+                deal_into(&mut evm, &db_handle, token, slot_key, amt);
             }
             let tx = TxLegacy {
                 chain_id: None,
@@ -2799,6 +2826,81 @@ mod evm2_path {
             timed_out: 0,
             budget_skipped,
         })
+    }
+
+    #[cfg(test)]
+    mod deal_tests {
+        use super::*;
+        use alloy::consensus::{transaction::Recovered, TxLegacy};
+        use alloy::primitives::TxKind as AlloyTxKind;
+        use evm2::ethereum::{ethereum_tx_registry, TxEnvelope};
+        use evm2::evm::env::BlockEnvExt;
+
+        /// Regression (2026-12-22 Monad fossil ALERT ~21.7 MON): the
+        /// worker reuses one Evm across jobs and deals a different
+        /// input amount before each. evm2 retains cached database
+        /// reads in its state overlay across `discard()`, so a deal
+        /// written only into the DB cache is invisible after the slot
+        /// was first loaded — every later job executes with the FIRST
+        /// dealt balance, and engine gross = return - probe amount
+        /// books the whole output of a large probe as profit at a
+        /// small probe size. Each deal must be visible to the next tx.
+        #[test]
+        fn deal_amount_is_visible_to_each_job() {
+            // Token contract: return storage[1] (the dealt balance).
+            let token = Address::repeat_byte(0x77);
+            let code = vec![0x60, 0x01, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+            let shared = Arc::new(std::sync::Mutex::new(Cache::default()));
+            let adapter = FetchAdapter {
+                inner: SharedFetchDb {
+                    inner: revm::database::EmptyDB::default(),
+                    shared,
+                    fetch_counters: Arc::new(DbCounters::default()),
+                },
+            };
+            let db_handle = Arc::new(std::sync::Mutex::new(Evm2CacheDB::new(adapter)));
+            db_handle.lock().unwrap().insert_account_info(
+                &token,
+                Evm2AccountInfo {
+                    nonce: 1,
+                    code_hash: revm::primitives::keccak256(&code),
+                    code: Some(evm2::bytecode::Bytecode::new_legacy(code.into())),
+                    ..Default::default()
+                },
+            );
+            let mut block_env = BlockEnvExt::default();
+            block_env.gas_limit = U256::from(30_000_000u64);
+            let mut evm = Evm::<'static, BaseEvmTypes>::new(
+                SpecId::PRAGUE,
+                block_env,
+                ethereum_tx_registry(SpecId::PRAGUE),
+                SharedWorkerDb { inner: db_handle.clone() },
+                Precompiles::base(SpecId::PRAGUE),
+            );
+            let slot = U256::from(1u64);
+            for amt in [536u64, 8, 0, 21] {
+                deal_into(&mut evm, &db_handle, token, slot, U256::from(amt).to_be_bytes::<32>());
+                let tx = TxLegacy {
+                    chain_id: None,
+                    nonce: 0,
+                    gas_price: 0,
+                    gas_limit: 1_000_000,
+                    to: AlloyTxKind::Call(token),
+                    value: U256::ZERO,
+                    input: Default::default(),
+                };
+                let result = evm
+                    .transact(&Recovered::new_unchecked(TxEnvelope::Legacy(tx), REVM_CALLER))
+                    .unwrap()
+                    .discard();
+                assert!(result.status);
+                assert_eq!(
+                    U256::from_be_slice(&result.output),
+                    U256::from(amt),
+                    "dealt amount {amt} not visible to tx"
+                );
+            }
+        }
     }
 }
 
