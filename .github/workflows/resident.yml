@@ -72,6 +72,7 @@ jobs:
       # this key those venues silently drop out of the topology.
       GRAPH_API_KEY: ${{ secrets.GRAPH_API_KEY }}
       REVM_SIM: '1'
+      EVM2_VALIDATOR: '1'
       REVM_BATCH_TIMEOUT_SECS: '180'
       REVM_CALL_TIMEOUT_MS: '5000'
       REVM_PARALLEL_WORKERS: ${{ matrix.workers }}
@@ -93,7 +94,7 @@ jobs:
           key: revm-cache-${{ matrix.profile }}-${{ github.run_id }}
           restore-keys: revm-cache-${{ matrix.profile }}-
       - name: Build
-        run: cargo build --release --no-default-features --features persistent-cache --bin arlanda
+        run: cargo build --release --no-default-features --features persistent-cache,evm2-validator --bin arlanda
       - name: Run resident (simulation only)
         env:
           DEX_ONLY: ${{ matrix.dex_only }}
