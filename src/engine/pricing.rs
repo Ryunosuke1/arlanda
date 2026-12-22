@@ -159,7 +159,11 @@ pub(super) fn scale_wei_by_factor(v: U256, factor: f64) -> U256 {
 /// prediction). Shifts -16..=0 step 4 (seed/65,536 .. seed, 5 probes)
 /// bracket that peak without multiplying revm calls.
 pub(super) fn cycle_probe_sizes(base: U256, has_v4: bool, min_shift: i32, max_shift: i32, step: i32) -> Vec<U256> {
-    let (lo, hi, st) = if has_v4 { (-16, 0, 4) } else { (min_shift, max_shift, step.max(1)) };
+    let fine = std::env::var("DEBUG_FINE_LADDER").is_ok();
+    let (lo, hi, st) = if has_v4 && fine { (-20, 4, 1) }
+        else if has_v4 { (-16, 0, 4) }
+        else if fine { (-10, 20, 1) }
+        else { (min_shift, max_shift, step.max(1)) };
     let mut out = Vec::new();
     let mut k = lo;
     while k <= hi {

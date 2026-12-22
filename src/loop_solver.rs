@@ -50,6 +50,9 @@ pub struct LoopSolution {
     /// carry each cycle's own anchor so validation/encoding/gas
     /// conversion use the right token.
     pub anchors: Vec<TokenId>,
+    /// Analytic optimal gross profit per cycle (profit-token base
+    /// units), parallel to `cycles`. Diagnostic only.
+    pub analytic_profits: Vec<Option<f64>>,
     pub raw_instructions: Vec<TradeInstruction>,
 }
 
@@ -209,6 +212,7 @@ impl<'a> LoopSolver<'a> {
             out.raw_instructions.extend(sized.iter().cloned());
             out.cycles.push(sized);
             out.anchors.push(*anchor);
+            out.analytic_profits.push(cand.analytic_profit);
         }
         }
         tracing::info!(

@@ -2460,6 +2460,43 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                     }
                 }
             }
+            // DIAGNOSTIC (DEBUG_GROSS=1): top cycles by max revm gross,
+            // with analytic estimate, legs and full size ladder, to
+            // separate phantom ranking / ladder granularity / gas gate.
+            if std::env::var("DEBUG_GROSS").is_ok() {
+                let mut rows: Vec<(U256, usize)> = Vec::new();
+                for (ci, sized) in fresh_sized.iter().chain(cached_sized.iter()) {
+                    let mg = sized.iter().flatten().map(|(g, _)| *g).max().unwrap_or(U256::ZERO);
+                    rows.push((mg, *ci));
+                }
+                rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+                tracing::info!(
+                    "DEBUG_GROSS gas_price_wei={} gas_factor={} gas_buf_pct={} cycles_with_gross_pos={}",
+                    gas_price, gas_factor, gas_buf_pct,
+                    rows.iter().filter(|r| r.0 > U256::ZERO).count()
+                );
+                for (rank, (mg, ci)) in rows.iter().take(15).enumerate() {
+                    let legs: Vec<String> = sol.cycles[*ci].iter().map(|l| format!(
+                        "{:?} pool={} {:?}->{:?}",
+                        pool_info.get(&l.pool_id).map(|(d, _)| *d),
+                        l.pool_id, l.token_in, l.token_out
+                    )).collect();
+                    let sized = fresh_sized.get(ci).or_else(|| cached_sized.get(ci));
+                    let ladder: Vec<String> = match (sized, cycle_sizes.get(ci)) {
+                        (Some(s), Some(sizes)) => s.iter().enumerate().map(|(pos, it)| match it {
+                            Some((g, gas)) => format!("size={} gross={} gas_used={}", sizes[pos], g, gas),
+                            None => format!("size={} REVERT", sizes[pos]),
+                        }).collect(),
+                        _ => Vec::new(),
+                    };
+                    tracing::info!(
+                        "DEBUG_GROSS rank={} cycle={} analytic_profit={:?} max_gross={} legs=[{}] ladder=[{}]",
+                        rank, ci,
+                        sol.analytic_profits.get(*ci).copied().flatten(),
+                        mg, legs.join(" | "), ladder.join("; ")
+                    );
+                }
+            }
             tracing::info!(
                 "confirm result cache: candidates={} cacheable={} hits={} revalidated={} dirty_evicted={} sized_calls={} elapsed={:?}",
                 sol.cycles.len(), cycle_cache.iter().filter(|c| c.is_some()).count(),
