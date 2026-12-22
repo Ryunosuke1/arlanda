@@ -912,7 +912,15 @@ impl<D: DatabaseRef> DatabaseRef for SharedFetchDb<D> {
         let info = self.inner.basic_ref(address)?;
         if let Some(info) = &info {
             let mut shared = self.shared.lock().expect("shared cache lock poisoned");
-            let acc = shared.accounts.entry(address).or_default();
+            // NotExisting placeholder (like storage_ref): `or_default()`
+            // would create an account whose info() is Some(default) —
+            // empty code hash, zero balance — so the real info below
+            // would never be stored and later basic_ref hits would serve
+            // the placeholder, making contract accounts look like EOAs.
+            let acc = shared
+                .accounts
+                .entry(address)
+                .or_insert_with(revm::database::DbAccount::new_not_existing);
             if acc.info().is_none() {
                 acc.info = info.clone();
                 acc.account_state = revm::database::AccountState::None;
@@ -1059,6 +1067,9 @@ where
                 let gas = r.result.tx_gas_used();
                 match r.result {
                     ExecutionResult::Success { output: Output::Call(b), .. } => {
+                        if std::env::var("EVM2_DIAG").is_ok() {
+                            tracing::warn!("revm diag: idx={} success gas={}", idx, gas);
+                        }
                         Some((b.to_vec(), gas))
                     }
                     _ => None,
@@ -2635,8 +2646,36 @@ mod evm2_path {
         out
     }
 
-    type WorkerDb<P> =
-        Evm2CacheDB<FetchAdapter<SharedFetchDb<WrapDatabaseAsync<AlloyDB<alloy_provider::network::Ethereum, P>>>>>;
+    /// Worker database handed to the Evm. The `Arc<Mutex<..>>` handle is
+    /// retained outside the Evm so the deal injection and the final
+    /// cache reclaim do not depend on `Evm::database_as_mut` downcasting
+    /// to the exact concrete type. That downcast silently returned
+    /// `None` in production (measured 2026-12-22): the worker cache was
+    /// never merged back, so accounts fetched into the shared cache
+    /// kept placeholder info (empty code hash) and every later batch
+    /// reverted early (SafeERC20FailedOperation on WETH) with
+    /// executed=0 — the Actions resident empty-ran while looking alive.
+    struct SharedWorkerDb<D> {
+        inner: Arc<std::sync::Mutex<Evm2CacheDB<FetchAdapter<D>>>>,
+    }
+
+    impl<D: DatabaseRef> DynDatabase for SharedWorkerDb<D>
+    where
+        D::Error: std::fmt::Display,
+    {
+        fn get_account(&mut self, address: &Address) -> DbResult<Option<Evm2AccountInfo>> {
+            self.inner.lock().expect("evm2 worker db lock poisoned").get_account(address)
+        }
+        fn get_code_by_hash(&mut self, code_hash: &B256) -> DbResult<evm2::bytecode::Bytecode> {
+            self.inner.lock().expect("evm2 worker db lock poisoned").get_code_by_hash(code_hash)
+        }
+        fn get_storage(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
+            self.inner.lock().expect("evm2 worker db lock poisoned").get_storage(address, key)
+        }
+        fn get_block_hash(&mut self, number: &Word) -> DbResult<B256> {
+            self.inner.lock().expect("evm2 worker db lock poisoned").get_block_hash(number)
+        }
+    }
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_worker_evm2<P>(
@@ -2657,7 +2696,7 @@ mod evm2_path {
         let adapter = FetchAdapter {
             inner: SharedFetchDb { inner: alloy_db, shared, fetch_counters },
         };
-        let cache_db = Evm2CacheDB::new(adapter);
+        let db_handle = Arc::new(std::sync::Mutex::new(Evm2CacheDB::new(adapter)));
         let mut block_env = BlockEnvExt::default();
         block_env.number = U256::from(block);
         block_env.gas_limit = U256::from(30_000_000u64);
@@ -2665,11 +2704,13 @@ mod evm2_path {
             SpecId::PRAGUE,
             block_env,
             ethereum_tx_registry(SpecId::PRAGUE),
-            cache_db,
+            SharedWorkerDb { inner: db_handle.clone() },
             Precompiles::base(SpecId::PRAGUE),
         );
         let mut results = Vec::with_capacity(jobs.len());
         let mut budget_skipped = 0usize;
+        // EVM2_DIAG=1: log the first few failure reasons per worker.
+        let mut diag_left: i32 = if std::env::var("EVM2_DIAG").is_ok() { 40 } else { 0 };
         for (idx, data, amount) in jobs {
             if let Some(deadline) = budget_deadline
                 && Instant::now() >= deadline
@@ -2678,14 +2719,15 @@ mod evm2_path {
                 results.push((idx, None));
                 continue;
             }
-            if let (Some((token, slot_key)), Some(amt)) = (deal, amount)
-                && let Some(db) = evm.database_as_mut::<WorkerDb<P>>()
-            {
-                db.insert_account_storage(
-                    &token,
-                    &Word::from(slot_key),
-                    &Word::from(U256::from_be_bytes(amt)),
-                );
+            if let (Some((token, slot_key)), Some(amt)) = (deal, amount) {
+                db_handle
+                    .lock()
+                    .expect("evm2 worker db lock poisoned")
+                    .insert_account_storage(
+                        &token,
+                        &Word::from(slot_key),
+                        &Word::from(U256::from_be_bytes(amt)),
+                    );
             }
             let tx = TxLegacy {
                 chain_id: None,
@@ -2701,19 +2743,55 @@ mod evm2_path {
                 Ok(executed) => {
                     let result = executed.discard();
                     if result.status {
+                        if std::env::var("EVM2_DIAG").is_ok() {
+                            tracing::warn!(
+                                "evm2 diag: idx={} success gas={}",
+                                idx,
+                                result.tx_gas_used()
+                            );
+                        }
                         Some((result.output.to_vec(), result.tx_gas_used()))
                     } else {
+                        if diag_left > 0 {
+                            diag_left -= 1;
+                            tracing::warn!(
+                                "evm2 diag: idx={} stop={:?} gas={} output=0x{}",
+                                idx,
+                                result.stop,
+                                result.tx_gas_used(),
+                                result
+                                    .output
+                                    .iter()
+                                    .take(64)
+                                    .map(|b| format!("{b:02x}"))
+                                    .collect::<String>()
+                            );
+                        }
                         None
                     }
                 }
-                Err(_) => None,
+                Err(e) => {
+                    if diag_left > 0 {
+                        diag_left -= 1;
+                        tracing::warn!("evm2 diag: idx={} transact error: {e:?}", idx);
+                    }
+                    None
+                }
             };
             results.push((idx, out));
         }
-        let cache = evm
-            .database_as_mut::<WorkerDb<P>>()
-            .map(|db| std::mem::take(&mut db.cache))
-            .unwrap_or_default();
+        drop(evm);
+        let cache = std::mem::take(
+            &mut db_handle.lock().expect("evm2 worker db lock poisoned").cache,
+        );
+        if std::env::var("EVM2_DIAG").is_ok() {
+            tracing::warn!(
+                "evm2 diag: worker cache accounts={} contracts={} storage_accounts={}",
+                cache.accounts.len(),
+                cache.contracts.len(),
+                cache.storage.len()
+            );
+        }
         Ok(WorkerOutcome {
             results,
             cache: cache_to_revm(cache),
@@ -2762,6 +2840,55 @@ mod tests {
         );
         assert_eq!(parse_hex_u256(&serde_json::json!("0x0")).unwrap(), U256::ZERO);
         assert!(parse_hex_u256(&serde_json::json!(42)).is_err());
+    }
+
+    #[test]
+    fn shared_fetch_basic_ref_stores_real_info_in_shared_cache() {
+        // Regression (2026-12-22 evm2 empty-run): basic_ref used
+        // `entry().or_default()`, whose info() is Some(default) with an
+        // empty code hash, so fetched account info was never stored in
+        // the shared cache and later hits served the placeholder —
+        // contract accounts looked like EOAs (SafeERC20FailedOperation).
+        struct MockDb;
+        impl DatabaseRef for MockDb {
+            type Error = std::convert::Infallible;
+            fn basic_ref(&self, _address: Address) -> Result<Option<AccountInfo>, Self::Error> {
+                let code = Bytecode::new_legacy(vec![0x60, 0x00].into());
+                Ok(Some(AccountInfo {
+                    balance: U256::from(123u64),
+                    nonce: 7,
+                    code_hash: code.hash_slow(),
+                    code: Some(code),
+                    ..Default::default()
+                }))
+            }
+            fn code_by_hash_ref(&self, _hash: B256) -> Result<Bytecode, Self::Error> {
+                Ok(Bytecode::default())
+            }
+            fn storage_ref(&self, _a: Address, _i: U256) -> Result<U256, Self::Error> {
+                Ok(U256::ZERO)
+            }
+            fn block_hash_ref(&self, _n: u64) -> Result<B256, Self::Error> {
+                Ok(B256::ZERO)
+            }
+        }
+        let shared = Arc::new(std::sync::Mutex::new(Cache::default()));
+        let db = SharedFetchDb {
+            inner: MockDb,
+            shared: shared.clone(),
+            fetch_counters: Arc::new(DbCounters::default()),
+        };
+        let addr = Address::repeat_byte(0x42);
+        let info = db.basic_ref(addr).unwrap().unwrap();
+        assert_eq!(info.balance, U256::from(123u64));
+        // Second read must serve the real info from the shared cache,
+        // not a default placeholder.
+        let cached = db.basic_ref(addr).unwrap().unwrap();
+        assert_eq!(cached.balance, U256::from(123u64));
+        assert_eq!(cached.nonce, 7);
+        assert_ne!(cached.code_hash, revm::primitives::KECCAK_EMPTY);
+        let shared = shared.lock().unwrap();
+        assert_eq!(shared.accounts[&addr].info().unwrap().code_hash, cached.code_hash);
     }
 
     #[test]
