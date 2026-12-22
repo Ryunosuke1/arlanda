@@ -263,6 +263,12 @@ pub enum Chain {
     /// nest) are NOT modelled. Monitor/detection only — no
     /// ArbitrageRouter exists on this chain yet.
     HyperEvm,
+    /// Fraxtal mainnet (chain id 252, FRAX gas, Frax OP-Stack L2).
+    /// Fraxswap (V2 fork) + Curve NG factories wired via on-chain factory
+    /// enumeration. The `weth` slot holds WFRAX and the `usdc` slot frxUSD
+    /// (both 18 decimals) — the chain's native pair anchors. Monitor/
+    /// detection only — no ArbitrageRouter exists on this chain yet.
+    Fraxtal,
 }
 
 /// Ecosystem classification for a chain. Used as the single branch point for

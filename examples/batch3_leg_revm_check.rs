@@ -66,6 +66,9 @@ fn parse_chain(s: &str) -> Chain {
         "kava" => Chain::Kava,
         "arc-mainnet" | "arc_mainnet" | "5042" => Chain::ArcMainnet,
         "hyperevm" | "999" => Chain::HyperEvm,
+        "fraxtal" | "252" => Chain::Fraxtal,
+        "robinhood" | "4663" => Chain::Robinhood,
+        "polygon" | "137" => Chain::Polygon,
         other => panic!("unsupported CHAIN {other}"),
     }
 }
