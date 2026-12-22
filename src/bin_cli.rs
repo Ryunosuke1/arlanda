@@ -47,6 +47,7 @@ pub(crate) fn parse_chain() -> Chain {
             "ink" | "57073" => Chain::Ink,
             "xlayer" | "x-layer" | "x_layer" | "196" => Chain::XLayer,
             "soneium" | "1868" => Chain::Soneium,
+            "plasma" | "9745" => Chain::Plasma,
             _ => Chain::Ethereum,
         })
         .unwrap_or(Chain::Ethereum)

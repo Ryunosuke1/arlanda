@@ -6,9 +6,9 @@ comprehensive dApp/chain coverage, fast (ms-class analytic tick), a complete
 library. **Monitor/simulation-only by default** — no private key is read and
 nothing is submitted unless an operator explicitly enables execution.
 
-Coverage: **173 DexEntry** registry entries across Ethereum, Arbitrum,
+Coverage: **178 DexEntry** registry entries across Ethereum, Arbitrum,
 Optimism, Base, Polygon, BSC, Avalanche, zkSync Era, Unichain, Monad, Ink,
-Soneium, Mantle, Sonic, Scroll, Linea, X Layer, Berachain, Kaia, Kava,
+Soneium, Mantle, Sonic, Scroll, Linea, X Layer, Berachain, Kaia, Kava, Plasma,
 Tempo, Arc, Robinhood, Elysium, testnets (Sepolia family, BSC testnet,
 Fuji, Kairos, Amoy), and Cosmos (Osmosis, Neutron). Venue families include
 Uniswap V2/V3/V4 and forks, Solidly/Velodrome/Aerodrome (+Slipstream),
