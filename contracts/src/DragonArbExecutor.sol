@@ -33,6 +33,20 @@ interface IUniswapV2Router {
     ) external returns (uint256[] memory amounts);
 }
 
+/// Camelot-style V2 router (HyperSwap on HyperEVM): NO stock
+/// swapExactTokensForTokens — only the SupportingFeeOnTransfer form with a
+/// referrer argument (selector-verified in bytecode 2026-12-22).
+interface ICamelotV2Router {
+    function swapExactTokensForTokensSupportingFeeOnTransferTokens(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        address referrer,
+        uint256 deadline
+    ) external;
+}
+
 /// KLAYswap (Ozys) exchange/pool (KSLP). Custom AMM — NOT a Uniswap router.
 /// `exchangePos(token, amount)` is an exact-INPUT sell: `token` is the input
 /// token, output (the other side) is sent to msg.sender, net of fee. It is
@@ -273,7 +287,8 @@ contract DragonArbExecutor is LiquidityBookLeg {
         Curve,       // 10: data = sentinel-14/15-style payload (pool, tokenIn, i, j, amountIn); fee != 0 = crypto indices
         Balancer,    // 11: data = sentinel payload (vault, poolId, tokenIn, tokenOut, amountIn, deadline)
         V3Router02,  // 12: Uniswap SwapRouter02 (no deadline in params)
-        Slipstream   // 13: tickSpacing-keyed exactInputSingle w/ deadline; fee = tickSpacing (uint24 cast)
+        Slipstream,  // 13: tickSpacing-keyed exactInputSingle w/ deadline; fee = tickSpacing (uint24 cast)
+        CamelotV2    // 14: Camelot-style V2 (HyperSwap); SupportingFeeOnTransfer form, referrer = address(0)
     }
 
     /// A swap leg. For V2/V3: `router` is the DEX router, `tokenIn`/`tokenOut`
@@ -549,6 +564,12 @@ contract DragonArbExecutor is LiquidityBookLeg {
                 IVelodromeRouter.Route[] memory routes = new IVelodromeRouter.Route[](1);
                 routes[0] = IVelodromeRouter.Route({ from: leg.tokenIn, to: leg.tokenOut, stable: leg.fee != 0, factory: factory });
                 IVelodromeRouter(leg.router).swapExactTokensForTokens(amountIn, 0, routes, address(this), deadline);
+            } else if (leg.kind == Kind.CamelotV2) {
+                address[] memory path = new address[](2);
+                path[0] = leg.tokenIn;
+                path[1] = leg.tokenOut;
+                ICamelotV2Router(leg.router).swapExactTokensForTokensSupportingFeeOnTransferTokens(
+                    amountIn, 0, path, address(this), address(0), deadline);
             } else {
                 address[] memory path = new address[](2);
                 path[0] = leg.tokenIn;

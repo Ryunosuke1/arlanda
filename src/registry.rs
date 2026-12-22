@@ -497,7 +497,10 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
             match (dex.factory, dex.quoter, dex.subgraph_id.split_once('/')) {
                 (Some(factory), Some(quoter), Some((network, slug))) => {
                     tracing::info!("registry: {} (GeckoTerminal V3 {}/{}) discovery enabled", dex.name, network, slug);
-                    out.push(AnyDiscovery::GeckoTerminalV3(GeckoTerminalV3Discovery::new(network, slug, factory, quoter)));
+                    let mut d = GeckoTerminalV3Discovery::new(network, slug, factory, quoter);
+                    if let Some(r) = dex.router { d = d.with_router(r); }
+                    if dex.quote_by_tick_spacing { d = d.with_quote_by_tick_spacing(); }
+                    out.push(AnyDiscovery::GeckoTerminalV3(d));
                 }
                 (_, None, _) => tracing::warn!("registry: {} (GeckoTerminal V3) skipped — no quoter set", dex.name),
                 _ => tracing::warn!("registry: {} (GeckoTerminal V3) skipped — bad slug/factory config", dex.name),
@@ -910,6 +913,22 @@ mod tests {
         assert!(crate::constants::XLAYER_CONFIG.dexes.iter()
             .filter(|d| d.factory.is_some() && d.from_block > 0)
             .all(|d| d.block_page == 100));
+    }
+
+    // HyperEVM: Project X / HyperSwap V3 are GeckoTerminal-enumerated
+    // (official RPC 100 req/min + getLogs cap), HyperSwap V2 is factory
+    // enumeration, Ramses V3 (quoter/router unidentified) and Uniswap V3
+    // (no GeckoTerminal dex / no WHYPE-USDC pool) are quoter-less, skipped.
+    #[test]
+    fn hyperevm_config_yields_gt_v3_and_hyperswap_v2() {
+        let disc = build_discoveries(crate::constants::HYPEREVM_CONFIG.dexes, "k", Chain::HyperEvm);
+        assert_eq!(disc.len(), 3);
+        assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::GeckoTerminalV3(_))).count(), 2);
+        assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::UniswapV2Factory(_))).count(), 1);
+        // Project X router is deadline-form; HyperSwap V2 router is Camelot-form.
+        assert!(crate::constants::is_deadline_v3_router(crate::constants::HYPEREVM_PROJECTX_SWAP_ROUTER));
+        assert!(crate::constants::is_camelot_v2_router(crate::constants::HYPEREVM_HYPERSWAP_V2_ROUTER));
+        assert!(!crate::constants::is_deadline_v3_router(crate::constants::HYPEREVM_HYPERSWAP_SWAP_ROUTER02));
     }
 
     #[test]

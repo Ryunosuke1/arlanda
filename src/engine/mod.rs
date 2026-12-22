@@ -255,6 +255,14 @@ pub enum Chain {
     /// injects DragonArbExecutor (`REVM_DRAGON=1`). Monitor/detection
     /// only — no ArbitrageRouter exists on this chain yet.
     Plasma,
+    /// HyperEVM mainnet (Hyperliquid's EVM; chain id 999, HYPE gas).
+    /// Project X / HyperSwap V2+V3 / Uniswap V3 / Ramses V3 wired via
+    /// GeckoTerminal enumeration + on-chain factory verification (official
+    /// RPC: 100 req/min, `eth_getLogs` range-capped, latest-state only, so
+    /// PoolCreated scans are impractical). Algebra venues (KittenSwap,
+    /// nest) are NOT modelled. Monitor/detection only — no
+    /// ArbitrageRouter exists on this chain yet.
+    HyperEvm,
 }
 
 /// Ecosystem classification for a chain. Used as the single branch point for

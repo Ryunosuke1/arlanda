@@ -127,6 +127,10 @@ fn swap_rocket_reth_sentinel() -> Address { sentinel(23) }
 /// swapExactTokensForTokens selector than Velodrome's. One sentinel,
 /// amountIn == 0 -> dynamic. Added 2026-12-16 (Batch 3 L3 wiring).
 fn swap_solidly_sentinel() -> Address { sentinel(24) }
+/// Camelot-style V2 swap (HyperSwap on HyperEVM): router has no stock
+/// swapExactTokensForTokens, only the SupportingFeeOnTransfer form with a
+/// referrer arg. One sentinel, amountIn == 0 -> dynamic.
+fn swap_camelot_v2_sentinel() -> Address { sentinel(25) }
 
 /// V4 PoolKey components needed to encode a swap, keyed by the pool's synthetic id.
 #[derive(Clone)]
@@ -709,6 +713,13 @@ impl ExecContext {
                     Some(key) => calls.push(enc_v4(key, token_in, leg.amount_in, self.v4_pm)),
                     None => tracing::debug!("encode_cycle: V4 pool {:?} missing PoolKey", leg.pool_id),
                 },
+                DexType::UniswapV2 if constants::is_camelot_v2_router(v2_router) => {
+                    // Camelot form: (router, tokenIn, tokenOut, amountIn, deadline),
+                    // amountIn 0 = dynamic full balance.
+                    let amt = if has_v4 && !leg.amount_in.is_zero() { leg.amount_in } else { U256::ZERO };
+                    let data: Vec<u8> = (v2_router, token_in, token_out, amt, U256::from(block_deadline)).abi_encode_params();
+                    calls.push(IArbitrageRouter::Call3 { target: swap_camelot_v2_sentinel(), data: data.into() });
+                }
                 DexType::UniswapV2 if has_v4 && !leg.amount_in.is_zero() => {
                     let data: Vec<u8> = (v2_router, token_in, token_out, leg.amount_in, U256::from(block_deadline)).abi_encode_params();
                     calls.push(IArbitrageRouter::Call3 { target: swap_v2_fixed_sentinel(), data: data.into() });
@@ -892,8 +903,10 @@ impl ExecContext {
                         None => tracing::debug!("encode_merged: V4 pool {:?} missing PoolKey", leg.pool_id),
                     },
                     DexType::UniswapV2 => {
-                        let data: Vec<u8> = (exec.router.unwrap_or(constants::UNISWAP_V2_ROUTER), token_in, token_out, leg.amount_in, U256::from(block_deadline)).abi_encode_params();
-                        calls.push(IArbitrageRouter::Call3 { target: swap_v2_fixed_sentinel(), data: data.into() });
+                        let router = exec.router.unwrap_or(constants::UNISWAP_V2_ROUTER);
+                        let data: Vec<u8> = (router, token_in, token_out, leg.amount_in, U256::from(block_deadline)).abi_encode_params();
+                        let target = if constants::is_camelot_v2_router(router) { swap_camelot_v2_sentinel() } else { swap_v2_fixed_sentinel() };
+                        calls.push(IArbitrageRouter::Call3 { target, data: data.into() });
                     }
                     DexType::UniswapV3 if self.cl_exec.contains_key(&leg.pool_id) => {
                         match self.cl_exec.get(&leg.pool_id) {
@@ -1757,7 +1770,8 @@ pub fn dragon_init_code_from_artifact(artifact_path: &str, chain: Chain) -> Resu
 /// Kinds: 0 V2, 1 V3 (deadline params, Pancake-style), 2 KlaySwap,
 /// 3 Solidly (original Route), 4 LiquidityBook, 5 Fluid, 6 InfinityCLAMM,
 /// 7 Aave, 8 RocketRETH, 9 SolidlyVelo (Velodrome Route, data=factory),
-/// 10 Curve, 11 Balancer, 12 V3Router02 (no-deadline params). Kinds 5-8
+/// 10 Curve, 11 Balancer, 12 V3Router02 (no-deadline params),
+/// 13 Slipstream/Ramses tickSpacing, 14 CamelotV2. Kinds 5-8
 /// and 10-11 carry the same sentinel payload bytes as the
 /// ArbitrageRouter legs (dynamic amount).
 pub fn encode_dragon_cycle_calldata(
@@ -1778,12 +1792,17 @@ pub fn encode_dragon_cycle_calldata(
         let token_in = leg.token_in.as_evm().ok()?;
         let token_out = leg.token_out.as_evm().ok()?;
         let dl = match meta.dex_type {
-            DexType::UniswapV2 => IDragonArbExecutor::DragonLeg {
-                kind: 0,
-                router: pool_exec.get(&leg.pool_id).and_then(|e| e.router)
-                    .unwrap_or_else(|| constants::uniswap_v2_router(chain)),
-                tokenIn: token_in, tokenOut: token_out, fee: zero24, data: Bytes::new(),
-            },
+            DexType::UniswapV2 => {
+                let router = pool_exec.get(&leg.pool_id).and_then(|e| e.router)
+                    .unwrap_or_else(|| constants::uniswap_v2_router(chain));
+                IDragonArbExecutor::DragonLeg {
+                    // Camelot-style routers (HyperSwap) need Kind 14; the
+                    // stock V2 call would revert on ABI mismatch.
+                    kind: if constants::is_camelot_v2_router(router) { 14 } else { 0 },
+                    router,
+                    tokenIn: token_in, tokenOut: token_out, fee: zero24, data: Bytes::new(),
+                }
+            }
             DexType::UniswapV3 if matches!(pool, AnyPool::UniswapV3(v) if v.quote_by_tick_spacing) => {
                 // Ramses-lineage: tickSpacing-keyed router (kind 13).
                 // Router unknown -> fail closed.

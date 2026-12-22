@@ -261,6 +261,8 @@ pub(crate) fn swap_velo_v2_sentinel() -> Address { let mut b = [0u8; 20]; b[19] 
 pub(crate) fn swap_velo_v2_fixed_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 16; Address::new(b) }
 /// Original Solidly / Ramses-lineage (Route without factory), sentinel 24.
 pub(crate) fn swap_solidly_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 24; Address::new(b) }
+/// Camelot-style V2 (HyperSwap): (router, tokenIn, tokenOut, amountIn, deadline), 0 = dynamic.
+pub(crate) fn swap_camelot_v2_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 25; Address::new(b) }
 
 /// Solidly leg encoder (mirrors executor.rs): Velodrome-style Route when
 /// `route_with_factory`, else original Solidly sentinel 24. Returns None
@@ -732,6 +734,11 @@ pub(crate) fn encode_cycle_calldata(
                 }
             }
 
+            DexType::UniswapV2 if constants::is_camelot_v2_router(v2_router) => {
+                let amt = if has_v4 && !leg.amount_in.is_zero() { leg.amount_in } else { U256::ZERO };
+                let data: Vec<u8> = (v2_router, token_in, token_out, amt, U256::from(block_deadline)).abi_encode_params();
+                calls.push(IArbitrageRouter::Call3 { target: swap_camelot_v2_sentinel(), data: data.into() });
+            }
             DexType::UniswapV2 if has_v4 && !leg.amount_in.is_zero() => {
                 // Fixed-amount: consume exactly leg.amount_in so the V4 settle
                 // reserve is preserved (see has_v4 note above).
@@ -1276,15 +1283,17 @@ pub(crate) fn encode_merged_cycles(
                     }
                 }
                 DexType::UniswapV2 => {
+                    let router = exec.router.unwrap_or(constants::UNISWAP_V2_ROUTER);
                     let data: Vec<u8> = (
-                        exec.router.unwrap_or(constants::UNISWAP_V2_ROUTER),
+                        router,
                         token_in,
                         token_out,
                         leg.amount_in,
                         U256::from(block_deadline),
                     ).abi_encode_params();
+                    let target = if constants::is_camelot_v2_router(router) { swap_camelot_v2_sentinel() } else { swap_v2_fixed_sentinel() };
                     calls.push(IArbitrageRouter::Call3 {
-                        target: swap_v2_fixed_sentinel(),
+                        target,
                         data: data.into(),
                     });
                 }
