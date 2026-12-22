@@ -24,6 +24,42 @@ struct ConfirmStats {
     skipped_in_flight: std::sync::atomic::AtomicU64,
 }
 
+/// Repeat-ALERT suppression for the resident loop. A fossil-pool
+/// distortion validates net>0 on every CONFIRM round for hours
+/// (observed on Monad: 2,651 identical ALERTs in ~2h), which floods
+/// the log and buries any genuinely new candidate. The same cycle
+/// (ordered pool/token legs, amounts ignored) alerts at most once
+/// per `ALERT_COOLDOWN_SECS` (default 3600; 0 disables) unless its
+/// best_net moves by more than 10% since the last alert. Validation
+/// itself is unaffected — only the ALERT line is suppressed, and the
+/// CONFIRM line still reports best_net every round.
+#[derive(Default)]
+struct AlertDedup {
+    last: std::sync::Mutex<std::collections::HashMap<Vec<(Address, TokenId, TokenId)>, (std::time::Instant, U256)>>,
+}
+
+impl AlertDedup {
+    /// True when this report should emit an ALERT line.
+    fn should_alert(&self, cycles: &[Vec<TradeInstruction>], best_net: U256) -> bool {
+        let cooldown = std::time::Duration::from_secs(
+            std::env::var("ALERT_COOLDOWN_SECS").ok()
+                .and_then(|s| s.parse().ok()).unwrap_or(3600),
+        );
+        if cooldown.is_zero() || cycles.is_empty() { return true; }
+        // Signature of the best (first, net-sorted) cycle.
+        let sig: Vec<(Address, TokenId, TokenId)> = cycles[0].iter()
+            .map(|l| (l.pool_id, l.token_in, l.token_out)).collect();
+        let mut last = self.last.lock().unwrap();
+        if let Some((at, prev_net)) = last.get(&sig) {
+            let moved = best_net.max(*prev_net) * U256::from(10)
+                > best_net.min(*prev_net) * U256::from(11);
+            if at.elapsed() < cooldown && !moved { return false; }
+        }
+        last.insert(sig, (std::time::Instant::now(), best_net));
+        true
+    }
+}
+
 /// `WS_SUB=1` mode: spawn a real-time Sync/Swap subscription that keeps the
 /// engine's cached topology fresh via push, then solve on the live topology for
 /// a few ticks without per-call refresh.
@@ -110,6 +146,7 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
     // revm validation; triggers during a validation are skipped + counted.
     let validation_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let confirm_stats = Arc::new(ConfirmStats::default());
+    let alert_dedup = Arc::new(AlertDedup::default());
     let mut i: u64 = 0;
     loop {
         i += 1;
@@ -130,7 +167,9 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
                         "Tick {}: validated in {:?} (no refresh — WS-driven), cycles={}, est_profit={}",
                         i, started.elapsed(), report.instructions.len(), report.estimated_net_profit
                     );
-                    if !report.estimated_net_profit.is_zero() {
+                    if !report.estimated_net_profit.is_zero()
+                        && alert_dedup.should_alert(&report.instructions, report.best_net_profit)
+                    {
                         // Greppable resident-watch alert. This is a validated
                         // net>0 candidate, NOT yet a hand-verified opportunity:
                         // fossil/transfer-tax cycles must be excluded by hand.
@@ -198,6 +237,7 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
                     let engine_c = engine.clone();
                     let in_flight_c = validation_in_flight.clone();
                     let stats_c = confirm_stats.clone();
+                    let dedup_c = alert_dedup.clone();
                     let tick_no = i;
                     tokio::spawn(async move {
                         let c0 = std::time::Instant::now();
@@ -208,7 +248,9 @@ pub(crate) async fn run_ws_mode<P: Provider + Clone + Send + core::marker::Sync 
                                     n, confirm_usd, tick_no, r.instructions.len(),
                                     r.estimated_net_profit, r.best_net_profit, c0.elapsed()
                                 );
-                                if !r.estimated_net_profit.is_zero() {
+                                if !r.estimated_net_profit.is_zero()
+                                    && dedup_c.should_alert(&r.instructions, r.best_net_profit)
+                                {
                                     println!(
                                         "ALERT net_candidate chain={:?} profit_token={:?} cycles={} est_net_profit={} best_net={} tick={} via=confirm",
                                         chain, profit_token, r.instructions.len(),
