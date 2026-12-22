@@ -66,11 +66,13 @@ pub struct GeckoTerminalV3Discovery {
     /// Ramses semantics: quoter keys pools by tickSpacing (not fee) and
     /// the pool fee is dynamic (live `fee()` refreshed into `fee_ppm`).
     pub quote_by_tick_spacing: bool,
+    /// Slipstream CLPool shape: 6-word `slot0` (Velodrome/Aerodrome CL).
+    pub slipstream_slot0: bool,
 }
 
 impl GeckoTerminalV3Discovery {
     pub fn new(network: &str, dex: &str, factory: Address, quoter: Address) -> Self {
-        Self { network: network.to_string(), dex: dex.to_string(), factory, quoter, router: None, quote_by_tick_spacing: false }
+        Self { network: network.to_string(), dex: dex.to_string(), factory, quoter, router: None, quote_by_tick_spacing: false, slipstream_slot0: false }
     }
     pub fn with_router(mut self, router: Address) -> Self {
         self.router = Some(router);
@@ -78,6 +80,12 @@ impl GeckoTerminalV3Discovery {
     }
     pub fn with_quote_by_tick_spacing(mut self) -> Self {
         self.quote_by_tick_spacing = true;
+        self
+    }
+
+    /// Mark pools as Slipstream CLPools (6-word `slot0`).
+    pub fn with_slipstream_slot0(mut self) -> Self {
+        self.slipstream_slot0 = true;
         self
     }
 }
@@ -246,11 +254,20 @@ impl PoolDiscovery for GeckoTerminalV3Discovery {
                             pool.fee().call().await,
                             pool.tickSpacing().call().await,
                         ) else { continue };
+                        // tickSpacing is only load-bearing for
+                        // tickSpacing-keyed quoters; standard V3 pools
+                        // expose it too, but don't drop a verified pool
+                        // over a failed read when it isn't needed.
+                        let tick_spacing = match pool.tickSpacing().call().await {
+                            Ok(ts) => ts.as_i32(),
+                            Err(_) if self.quote_by_tick_spacing => continue,
+                            Err(_) => 0,
+                        };
                         if fac != self.factory {
                             wrong_factory += 1;
                             continue;
                         }
-                        meta.insert(p, (t0, t1, fee.try_into().unwrap_or(0), ts.as_i32()));
+                        meta.insert(p, (t0, t1, fee.try_into().unwrap_or(0), tick_spacing));
                     }
                 }
             }
@@ -312,6 +329,9 @@ impl PoolDiscovery for GeckoTerminalV3Discovery {
                 p = p.with_quote_key(tick_spacing as u32)
                     .with_quote_by_tick_spacing()
                     .with_dynamic_fee();
+            }
+            if self.slipstream_slot0 {
+                p = p.with_slipstream_slot0();
             }
             pools.push(AnyPool::UniswapV3(p));
         }
