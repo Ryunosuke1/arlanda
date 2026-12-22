@@ -2690,7 +2690,11 @@ mod evm2_path {
     /// size (Monad fossil ALERT ~21.7 MON, 2026-12-22; the revm path
     /// is immune because its journal reloads from the DB per call).
     /// `reload_storage_slot` rereads the slot from the backing DB,
-    /// making the dealt amount both original and current value.
+    /// making the dealt amount both original and current value. The
+    /// reread goes through the State's own overlay CacheDB, which
+    /// caches the first read too, so the dealt amount must also be
+    /// written there or the reload just returns the stale value
+    /// (measured: reload alone still saw the first deal).
     fn deal_into<D: DatabaseRef>(
         evm: &mut Evm<'static, BaseEvmTypes>,
         db_handle: &Arc<std::sync::Mutex<Evm2CacheDB<FetchAdapter<D>>>>,
@@ -2708,6 +2712,10 @@ mod evm2_path {
                 &Word::from(slot_key),
                 &Word::from(U256::from_be_bytes(amt)),
             );
+        let value = Word::from(U256::from_be_bytes(amt));
+        evm.state_mut()
+            .overlay_db_mut()
+            .insert_account_storage(&token, &Word::from(slot_key), &value);
         let _ = evm.state_mut().reload_storage_slot(&token, &Word::from(slot_key));
     }
 
