@@ -1002,6 +1002,13 @@ fn run_worker<P>(
 where
     P: alloy_provider::Provider + Clone + Send + Sync + 'static,
 {
+    #[cfg(feature = "evm2-validator")]
+    if std::env::var("EVM2_VALIDATOR").is_ok_and(|v| v == "1") {
+        let _ = (&call_timeout, attribution_enabled, &access_counters);
+        return evm2_path::run_worker_evm2(
+            provider, block, shared, tgt, jobs, deal, budget_deadline, fetch_counters,
+        );
+    }
     let alloy_db = WrapDatabaseAsync::new(AlloyDB::new(provider, block.into()))
         .ok_or("revm AlloyDB needs a tokio runtime")?;
     let shared_db = SharedFetchDb { inner: alloy_db, shared, fetch_counters };
@@ -2514,6 +2521,209 @@ pub async fn validate_multicalls(
     Ok(out)
 }
 
+/// evm2 (alloy-rs/evm2) parallel execution path — spike, feature
+/// `evm2-validator`, selected at runtime with `EVM2_VALIDATOR=1`.
+/// Flag off (or env unset) the revm path above is untouched.
+///
+/// CacheDB equivalence check (the spike's first branch point):
+/// evm2 ships its own `CacheDB`/`Cache` with public `accounts` /
+/// `contracts` / `storage` maps, `Cache::merge`, and
+/// `insert_account_storage` (deal injection), so evict / merge /
+/// snapshot / deal all have direct equivalents. This spike therefore
+/// keeps the existing revm `Cache` as the shared/warm representation
+/// and converts the worker-local evm2 cache back into a revm `Cache`
+/// at batch end, so invalidation, persistence and merging upstream
+/// need no changes.
+///
+/// Known gaps vs the revm path (deliberate spike scope):
+/// - No inspector: per-call deadline (`REVM_CALL_TIMEOUT_MS`), revert
+///   tracing and V4 slot attribution do not run on this path.
+///   Attribution falls back to slot derivation only.
+/// - Block env is number-only (revm path also uses defaults besides
+///   the fork block); timestamp/basefee-sensitive legs see zeros on
+///   both paths.
+/// - Spec is pinned to Prague to match revm's mainnet default.
+#[cfg(feature = "evm2-validator")]
+mod evm2_path {
+    use super::*;
+    use alloy::consensus::{transaction::Recovered, TxLegacy};
+    use alloy::primitives::TxKind as AlloyTxKind;
+    use evm2::ethereum::{ethereum_tx_registry, TxEnvelope};
+    use evm2::evm::{CacheDB as Evm2CacheDB, DbResult, DynDatabase};
+    use evm2::evm::env::BlockEnvExt;
+    use evm2::interpreter::Word;
+    use evm2::{AccountInfo as Evm2AccountInfo, BaseEvmTypes, Evm, Precompiles, SpecId};
+
+    /// Adapts the revm `DatabaseRef` fetch stack (shared cache + RPC)
+    /// to evm2's `DynDatabase`. Reads that miss the worker-local evm2
+    /// cache land here and populate the shared revm cache exactly as
+    /// on the revm path.
+    struct FetchAdapter<D> {
+        inner: SharedFetchDb<D>,
+    }
+
+    fn to_evm2_info(info: AccountInfo) -> Evm2AccountInfo {
+        Evm2AccountInfo {
+            balance: Word::from(info.balance),
+            nonce: info.nonce,
+            code_hash: info.code_hash,
+            code: info
+                .code
+                .map(|c| evm2::bytecode::Bytecode::new_legacy(c.original_bytes())),
+            ..Default::default()
+        }
+    }
+
+    impl<D: DatabaseRef> DynDatabase for FetchAdapter<D>
+    where
+        D::Error: std::fmt::Display,
+    {
+        fn get_account(&mut self, address: &Address) -> DbResult<Option<Evm2AccountInfo>> {
+            self.inner
+                .basic_ref(*address)
+                .map(|info| info.map(to_evm2_info))
+                .map_err(|e| evm2::DatabaseError::new(std::io::Error::other(e.to_string()), true))
+        }
+        fn get_code_by_hash(&mut self, code_hash: &B256) -> DbResult<evm2::bytecode::Bytecode> {
+            self.inner
+                .code_by_hash_ref(*code_hash)
+                .map(|c| evm2::bytecode::Bytecode::new_legacy(c.original_bytes()))
+                .map_err(|e| evm2::DatabaseError::new(std::io::Error::other(e.to_string()), true))
+        }
+        fn get_storage(&mut self, address: &Address, key: &Word) -> DbResult<Word> {
+            self.inner
+                .storage_ref(*address, U256::from(*key))
+                .map(Word::from)
+                .map_err(|e| evm2::DatabaseError::new(std::io::Error::other(e.to_string()), true))
+        }
+        fn get_block_hash(&mut self, number: &Word) -> DbResult<B256> {
+            self.inner
+                .block_hash_ref(U256::from(*number).to::<u64>())
+                .map_err(|e| evm2::DatabaseError::new(std::io::Error::other(e.to_string()), true))
+        }
+    }
+
+    /// Convert the worker-local evm2 cache back to the revm `Cache`
+    /// representation the rest of the validator merges/persists.
+    fn cache_to_revm(cache: evm2::evm::Cache) -> Cache {
+        let mut out = Cache::default();
+        for (hash, code) in cache.contracts {
+            out.contracts.insert(hash, Bytecode::new_legacy(code.original_bytes()));
+        }
+        for (addr, storage) in cache.storage {
+            let acc = out.accounts.entry(addr).or_insert_with(revm::database::DbAccount::new_not_existing);
+            for (slot, val) in storage.slots {
+                acc.storage.insert(U256::from(slot), U256::from(val));
+            }
+        }
+        for (addr, info) in cache.accounts {
+            if let Some(info) = info {
+                let acc = out.accounts.entry(addr).or_default();
+                acc.info = AccountInfo {
+                    balance: U256::from(info.balance),
+                    nonce: info.nonce,
+                    code_hash: info.code_hash,
+                    code: info.code.map(|c| Bytecode::new_legacy(c.original_bytes())),
+                    ..Default::default()
+                };
+                acc.account_state = revm::database::AccountState::None;
+            }
+        }
+        out.block_hashes.extend(
+            cache.block_hashes.into_iter().map(|(n, h)| (U256::from(n), h)),
+        );
+        out
+    }
+
+    type WorkerDb<P> =
+        Evm2CacheDB<FetchAdapter<SharedFetchDb<WrapDatabaseAsync<AlloyDB<alloy_provider::network::Ethereum, P>>>>>;
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_worker_evm2<P>(
+        provider: P,
+        block: u64,
+        shared: Arc<std::sync::Mutex<Cache>>,
+        tgt: Address,
+        jobs: Vec<(usize, Vec<u8>, Option<[u8; 32]>)>,
+        deal: Option<(Address, U256)>,
+        budget_deadline: Option<Instant>,
+        fetch_counters: Arc<DbCounters>,
+    ) -> Result<WorkerOutcome, String>
+    where
+        P: alloy_provider::Provider + Clone + Send + Sync + 'static,
+    {
+        let alloy_db = WrapDatabaseAsync::new(AlloyDB::new(provider, block.into()))
+            .ok_or("revm AlloyDB needs a tokio runtime")?;
+        let adapter = FetchAdapter {
+            inner: SharedFetchDb { inner: alloy_db, shared, fetch_counters },
+        };
+        let cache_db = Evm2CacheDB::new(adapter);
+        let mut block_env = BlockEnvExt::default();
+        block_env.number = U256::from(block);
+        block_env.gas_limit = U256::from(30_000_000u64);
+        let mut evm = Evm::<'static, BaseEvmTypes>::new(
+            SpecId::PRAGUE,
+            block_env,
+            ethereum_tx_registry(SpecId::PRAGUE),
+            cache_db,
+            Precompiles::base(SpecId::PRAGUE),
+        );
+        let mut results = Vec::with_capacity(jobs.len());
+        let mut budget_skipped = 0usize;
+        for (idx, data, amount) in jobs {
+            if let Some(deadline) = budget_deadline
+                && Instant::now() >= deadline
+            {
+                budget_skipped += 1;
+                results.push((idx, None));
+                continue;
+            }
+            if let (Some((token, slot_key)), Some(amt)) = (deal, amount)
+                && let Some(db) = evm.database_as_mut::<WorkerDb<P>>()
+            {
+                db.insert_account_storage(
+                    &token,
+                    &Word::from(slot_key),
+                    &Word::from(U256::from_be_bytes(amt)),
+                );
+            }
+            let tx = TxLegacy {
+                chain_id: None,
+                nonce: 0,
+                gas_price: 0,
+                gas_limit: 15_000_000,
+                to: AlloyTxKind::Call(tgt),
+                value: U256::ZERO,
+                input: data.into(),
+            };
+            let recovered = Recovered::new_unchecked(TxEnvelope::Legacy(tx), REVM_CALLER);
+            let out = match evm.transact(&recovered) {
+                Ok(executed) => {
+                    let result = executed.discard();
+                    if result.status {
+                        Some((result.output.to_vec(), result.tx_gas_used()))
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            };
+            results.push((idx, out));
+        }
+        let cache = evm
+            .database_as_mut::<WorkerDb<P>>()
+            .map(|db| std::mem::take(&mut db.cache))
+            .unwrap_or_default();
+        Ok(WorkerOutcome {
+            results,
+            cache: cache_to_revm(cache),
+            attributed: SlotAttribution::default(),
+            timed_out: 0,
+            budget_skipped,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2783,6 +2993,78 @@ mod tests {
         input[0] ^= 0xff;
         assert_eq!(parse_v4_pool_id(&input), None);
         assert_eq!(parse_v4_pool_id(&input[..40]), None);
+    }
+
+
+    /// evm2 spike correctness: identical bytecode/state/calldata must
+    /// give identical (success, output, gas) on revm and evm2.
+    #[cfg(feature = "evm2-validator")]
+    #[test]
+    fn evm2_matches_revm_on_synthetic_contracts() {
+        use alloy::consensus::{transaction::Recovered, TxLegacy};
+        use alloy::primitives::TxKind as AlloyTxKind;
+        use evm2::ethereum::{ethereum_tx_registry, TxEnvelope};
+        use evm2::evm::env::BlockEnvExt;
+        use evm2::evm::InMemoryDB;
+        use evm2::interpreter::Word;
+        use evm2::{AccountInfo as Evm2AccountInfo, BaseEvmTypes, Evm, Precompiles, SpecId};
+
+        let contract = Address::repeat_byte(0x42);
+        // (code, slot1 value, expect success)
+        let cases: Vec<(Vec<u8>, u64, bool)> = vec![
+            // return storage[1] + 2
+            (vec![0x60,0x01,0x54,0x60,0x02,0x01,0x60,0x00,0x52,0x60,0x20,0x60,0x00,0xf3], 40, true),
+            // sstore storage[2] = storage[1] * 3; return it
+            (vec![0x60,0x01,0x54,0x60,0x03,0x02,0x80,0x60,0x02,0x55,0x60,0x00,0x52,0x60,0x20,0x60,0x00,0xf3], 14, true),
+            // revert
+            (vec![0x60,0x00,0x60,0x00,0xfd], 0, false),
+            // keccak256 of 32 zero bytes, return hash
+            (vec![0x60,0x20,0x60,0x00,0x20,0x60,0x00,0x52,0x60,0x20,0x60,0x00,0xf3], 0, true),
+        ];
+        for (code, slot1, expect_ok) in cases {
+            // revm
+            let mut cache_db = CacheDB::new(revm::database::EmptyDB::default());
+            cache_db.insert_account_info(contract, AccountInfo {
+                nonce: 1,
+                code_hash: revm::primitives::keccak256(&code),
+                code: Some(Bytecode::new_legacy(code.clone().into())),
+                ..Default::default()
+            });
+            let _ = cache_db.insert_account_storage(contract, U256::from(1), U256::from(slot1));
+            let mut evm = Context::mainnet().with_db(cache_db).build_mainnet();
+            let tx = TxEnv::builder().caller(REVM_CALLER).kind(TxKind::Call(contract))
+                .gas_limit(1_000_000).gas_price(0).build().unwrap();
+            let r = evm.transact(tx).unwrap().result;
+            let revm_out = match &r {
+                ExecutionResult::Success { output: Output::Call(b), .. } =>
+                    (true, b.to_vec(), r.tx_gas_used()),
+                _ => (false, Vec::new(), r.tx_gas_used()),
+            };
+
+            // evm2
+            let mut db = InMemoryDB::default();
+            db.insert_account_info(&contract, Evm2AccountInfo {
+                nonce: 1,
+                code_hash: revm::primitives::keccak256(&code),
+                code: Some(evm2::bytecode::Bytecode::new_legacy(code.clone().into())),
+                ..Default::default()
+            });
+            db.insert_account_storage(&contract, &Word::ONE, &Word::from(slot1));
+            let mut block_env = BlockEnvExt::default();
+            block_env.gas_limit = U256::from(30_000_000u64);
+            let mut evm2_evm = Evm::<'static, BaseEvmTypes>::new(
+                SpecId::PRAGUE, block_env, ethereum_tx_registry(SpecId::PRAGUE),
+                db, Precompiles::base(SpecId::PRAGUE));
+            let tx = TxLegacy { chain_id: None, nonce: 0, gas_price: 0,
+                gas_limit: 1_000_000, to: AlloyTxKind::Call(contract),
+                value: U256::ZERO, input: Default::default() };
+            let result = evm2_evm
+                .transact(&Recovered::new_unchecked(TxEnvelope::Legacy(tx), REVM_CALLER))
+                .unwrap().discard();
+            let evm2_out = (result.status, result.output.to_vec(), result.tx_gas_used());
+            assert_eq!(revm_out.0, expect_ok);
+            assert_eq!(revm_out, evm2_out, "revm/evm2 mismatch");
+        }
     }
 
     #[test]

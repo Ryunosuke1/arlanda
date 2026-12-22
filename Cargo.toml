@@ -14,6 +14,11 @@ ipopt-solver = ["ipopt"]
 # Engine::set_persistent_cache / REVM_CACHE_PATH). Off by default:
 # library users who never restart pay nothing.
 persistent-cache = []
+# evm2 (alloy-rs/evm2) parallel validator spike. Off by default; when
+# compiled in, EVM2_VALIDATOR=1 selects the evm2 execution path in
+# src/revm_sim.rs. Version pinned: evm2 has a single 1.0.0 release
+# and an actively churning API.
+evm2-validator = ["dep:evm2"]
 
 [dependencies]
 alloy = { version = "2", features = ["full"] }
@@ -36,6 +41,9 @@ alloy-rpc-client = "2"
 alloy-transport = "2"
 alloy-json-rpc = "2"
 tower = "0.5"
+# Minimal features: no GMP/mcl/blst/aws-lc native deps. Precompiles
+# beyond ecrecover fall back to pure-Rust ark implementations.
+evm2 = { version = "=1.0.0", default-features = false, features = ["std", "map-foldhash", "asm-keccak", "secp256k1"], optional = true }
 
 
 ipopt = { version = "0.6.0", optional = true }
@@ -45,6 +53,12 @@ tokio-test = "0.4"
 
 [patch.crates-io]
 ipopt-sys = { path = "vendor/ipopt-sys" }
+# evm2 1.0.0 requires alloy-eip7928 ^0.4.12, whose CodeChange::new_code
+# became private; revm-state 12.0.1 (revm 40) still reads the field and
+# fails to compile against it. Vendored copy is identical except the
+# two call sites use the new_code() accessor. Drop this patch when
+# revm is bumped past the fix.
+revm-state = { path = "vendor/revm-state" }
 
 # Railway resident profile (1 vCPU / 512MB, fetch-bound validation):
 # strip only. LTO measured not worth it here: fat LTO + codegen-units=1
