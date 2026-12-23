@@ -246,6 +246,15 @@ pub enum Chain {
     /// Official RPC caps `eth_getLogs` at 1,000 blocks. Monitor/detection
     /// only — no ArbitrageRouter exists on this chain yet.
     Soneium,
+    /// Plasma mainnet (chain id 9745, XPL gas, stablecoin-focused L1).
+    /// Uniswap V3 (GFX deployment, Oku Trade frontend), Curve NG factories
+    /// and Fluid DEX wired. The V3 factory's full `PoolCreated` history
+    /// spans ~41M blocks against a ~10k-block `eth_getLogs` cap on the
+    /// official RPC, so V3 discovery is GeckoTerminal-seeded (factory-
+    /// verified) like Monad. No Uniswap V4 PoolManager — validation
+    /// injects DragonArbExecutor (`REVM_DRAGON=1`). Monitor/detection
+    /// only — no ArbitrageRouter exists on this chain yet.
+    Plasma,
 }
 
 /// Ecosystem classification for a chain. Used as the single branch point for
@@ -2457,6 +2466,11 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             // the current gas price, so a cached gross never carries a
             // stale gas deduction.
             let mut best: HashMap<usize, (U256, Vec<TradeInstruction>)> = HashMap::new();
+            // DEBUG_GROSS=1: track the largest validated gross and the gas
+            // cost at that size, so a net=0 round still reports how far
+            // the best distortion sits below gas (distortion/gas ratio).
+            let mut max_gross = U256::ZERO;
+            let mut max_gross_gas_cost = U256::ZERO;
             for (ci, sized) in fresh_sized.iter().chain(cached_sized.iter()) {
                 let Some(sizes) = cycle_sizes.get(ci) else { continue };
                 for (pos, item) in sized.iter().enumerate() {
@@ -2465,6 +2479,10 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                     let gas_adj = (*gas as u128).saturating_mul(100 + gas_buf_pct) / 100;
                     let gas_cost_native = U256::from(gas_adj).saturating_mul(U256::from(gas_price));
                     let gas_cost = scale_wei_by_factor(gas_cost_native, gas_factor);
+                    if *gross > max_gross {
+                        max_gross = *gross;
+                        max_gross_gas_cost = gas_cost;
+                    }
                     if *gross <= gas_cost { continue; }
                     let net = *gross - gas_cost;
                     match best.get(ci) {
@@ -2502,6 +2520,12 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 "on-chain validated {} net-profitable cycles (revm size-search, local; {}/{} sized calls executed, {} gross>0, best_net={} wei, gas_price={} gwei)",
                 final_cycles.len(), executed, variants.len(), gross_positive, best_net, gas_price / 1_000_000_000
             );
+            if std::env::var("DEBUG_GROSS").is_ok() {
+                tracing::info!(
+                    "DEBUG_GROSS max_gross={} wei gas_cost_at_max={} wei gas_price_wei={}",
+                    max_gross, max_gross_gas_cost, gas_price
+                );
+            }
             if final_cycles.is_empty() {
                 return Err(ArlandaError::NoArbitrageFound);
             }

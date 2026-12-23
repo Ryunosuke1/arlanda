@@ -2195,6 +2195,60 @@ pub const SONEIUM_CONFIG: ChainConfig = ChainConfig {
     ],
 };
 
+// --- Plasma mainnet (chain id 9745) ---
+// Stablecoin-focused L1, XPL gas (head ~41.0M at wiring time, gas price
+// ~9.0M wei). All addresses verified on-chain 2026-12-22 against official
+// sources (code presence + live reads):
+// - WXPL is the wrapped native (symbol WXPL, 18 decimals); the usdc slot
+//   holds USDT0 (symbol USDT0, 6 decimals), the canonical Plasma
+//   stablecoin and the deepest quote asset on every venue below.
+// - Uniswap V3 (GFX Labs deployment, Uniswap governance official list;
+//   Oku Trade frontend): router/quoter `factory()` match the factory,
+//   router `WETH9()` == WXPL, live pools' `factory()` match too.
+//   Factory deploy block 430,127 (archive eth_getCode binary search).
+//   Full PoolCreated scan would be ~4,050 windows at the official RPC's
+//   ~10k-block eth_getLogs cap (50k returns HTTP 413; ~1.25s/req from
+//   the VM), so discovery is GeckoTerminal-seeded (`plasma/
+//   oku-trade-plasma`, factory-verified) like Monad — GT lists ~19
+//   pools, the flagship USDT0/WXPL pair at $0.39M/$1.11M reserve.
+// - Curve NG factories (official docs.curve.finance deployments.json,
+//   plasma section): stableswap / twocrypto / tricrypto.
+// - Fluid DEX (official Instadapp deployments.md): DexReservesResolver
+//   at the same deterministic address as Ethereum/Arbitrum/Base/Polygon.
+// RPC: only the official endpoint answered from the VM (publicnode/dRPC/
+// thirdweb Plasma endpoints refused); it is rate-limited, so resident
+// profiles should expect ~1s+ request latency.
+pub const PLASMA_WXPL: Address = address!("6100E367285b01F48D07953803A2d8dCA5D19873");
+pub const PLASMA_USDT0: Address = address!("B8CE59FC3717ada4C02eaDF9682A9e934F625ebb");
+pub const PLASMA_UNISWAP_V3_FACTORY: Address = address!("cb2436774C3e191c85056d248EF4260ce5f27A9D");
+pub const PLASMA_UNISWAP_V3_ROUTER: Address = address!("807F4E281B7A3B324825C64ca53c69F0b418dE40");
+pub const PLASMA_UNISWAP_V3_QUOTER_V2: Address = address!("aa52bB8110fE38D0d2d2AF0B85C3A3eE622CA455");
+pub const PLASMA_CURVE_STABLE_FACTORY: Address = address!("8271e06E5887FE5ba05234f5315c19f3Ec90E8aD");
+pub const PLASMA_CURVE_TWOCRYPTO_FACTORY: Address = address!("e7FBd704B938cB8fe26313C3464D4b7B7348c88C");
+pub const PLASMA_CURVE_TRICRYPTO_FACTORY: Address = address!("6E28493348446503db04A49621d8e6C9A40015FB");
+
+pub const PLASMA_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Plasma,
+    weth: PLASMA_WXPL,
+    usdc: PLASMA_USDT0,
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://rpc.plasma.to"],
+    dexes: &[
+        DexEntry::geckoterminal_v3(
+            "uniswap_v3",
+            "plasma/oku-trade-plasma",
+            PLASMA_UNISWAP_V3_FACTORY,
+            Some(PLASMA_UNISWAP_V3_QUOTER_V2),
+        )
+        .with_router(PLASMA_UNISWAP_V3_ROUTER),
+        DexEntry::curve_onchain("curve_stableswap_ng", PLASMA_CURVE_STABLE_FACTORY),
+        DexEntry::curve_twocrypto_onchain("curve_twocrypto_ng", PLASMA_CURVE_TWOCRYPTO_FACTORY),
+        DexEntry::curve_crypto_onchain("curve_tricrypto_ng", PLASMA_CURVE_TRICRYPTO_FACTORY),
+        DexEntry::fluid("fluid_dex", FLUID_DEX_RESERVES_RESOLVER),
+    ],
+};
+
 /// Get the configuration for a specific chain.
 pub fn get_config(chain: Chain) -> &'static ChainConfig {
     match chain {
@@ -2234,6 +2288,7 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Ink => &INK_CONFIG,
         Chain::XLayer => &XLAYER_CONFIG,
         Chain::Soneium => &SONEIUM_CONFIG,
+        Chain::Plasma => &PLASMA_CONFIG,
     }
 }
 
@@ -2301,6 +2356,8 @@ pub fn uniswap_v3_router(chain: Chain) -> Address {
         Chain::ArcMainnet => ARC_MAINNET_UNIV3_SWAP_ROUTER,
         // Uniswap SwapRouter02 on X Layer (factory()/WETH9() verified 2026-12-15).
         Chain::XLayer => XLAYER_UNISWAP_V3_ROUTER,
+        // Uniswap SwapRouter02 on Plasma (factory()/WETH9() verified 2026-12-22).
+        Chain::Plasma => PLASMA_UNISWAP_V3_ROUTER,
         _ => address!("68b3465833fb72a70ecdf485e0e4c7bd8665fc45"),
     }
 }
