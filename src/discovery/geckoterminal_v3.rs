@@ -112,10 +112,17 @@ fn parse_page(json: &str) -> Result<Vec<Address>, ArlandaError> {
 }
 
 impl GeckoTerminalV3Discovery {
-    /// Page through the DEX's pool list. Stops on a short/empty page.
-    /// Retries 429 (free-tier ~30 req/min) with backoff; a hard failure on
-    /// page 1 is an error, on later pages it truncates (partial discovery).
     async fn fetch_candidates(&self) -> Result<Vec<Address>, ArlandaError> {
+        fetch_gt_candidates(&self.network, &self.dex).await
+    }
+}
+
+/// Page through a DEX's GeckoTerminal pool list. Stops on a short/empty
+/// page. Retries 429 (free-tier ~30 req/min) with backoff; a hard failure
+/// on page 1 is an error, on later pages it truncates (partial discovery).
+/// Shared by the V3-fork and Algebra GT discoveries; callers MUST verify
+/// candidates on-chain (the API is an untrusted enumerator).
+pub(crate) async fn fetch_gt_candidates(network: &str, dex: &str) -> Result<Vec<Address>, ArlandaError> {
         let base = std::env::var("GECKOTERMINAL_API_BASE")
             .ok()
             .filter(|s| !s.is_empty())
@@ -134,7 +141,7 @@ impl GeckoTerminalV3Discovery {
         for page in 1..=max_pages {
             let url = format!(
                 "{}/networks/{}/dexes/{}/pools?page={}",
-                base.trim_end_matches('/'), self.network, self.dex, page
+                base.trim_end_matches('/'), network, dex, page
             );
             let mut body: Option<String> = None;
             let mut last_err = String::new();
@@ -159,12 +166,12 @@ impl GeckoTerminalV3Discovery {
             let Some(body) = body else {
                 if page == 1 {
                     return Err(ArlandaError::RpcError(format!(
-                        "geckoterminal: {}/{} page 1 failed: {}", self.network, self.dex, last_err
+                        "geckoterminal: {}/{} page 1 failed: {}", network, dex, last_err
                     )));
                 }
                 tracing::warn!(
                     "geckoterminal: {}/{} page {} failed ({}) — partial discovery ({} candidates)",
-                    self.network, self.dex, page, last_err, candidates.len()
+                    network, dex, page, last_err, candidates.len()
                 );
                 break;
             };
@@ -180,7 +187,6 @@ impl GeckoTerminalV3Discovery {
         candidates.sort_unstable();
         candidates.dedup();
         Ok(candidates)
-    }
 }
 
 impl PoolDiscovery for GeckoTerminalV3Discovery {
