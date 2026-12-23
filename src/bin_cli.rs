@@ -49,6 +49,7 @@ pub(crate) fn parse_chain() -> Chain {
             "soneium" | "1868" => Chain::Soneium,
             "plasma" | "9745" => Chain::Plasma,
             "hyperevm" | "hyperliquid" | "999" => Chain::HyperEvm,
+            "fraxtal" | "252" => Chain::Fraxtal,
             _ => Chain::Ethereum,
         })
         .unwrap_or(Chain::Ethereum)

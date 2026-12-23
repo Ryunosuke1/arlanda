@@ -247,8 +247,19 @@ pub const ARBITRUM_CONFIG: ChainConfig = ChainConfig {
             .with_router(ARB_RAMSES_CL_ROUTER),
         DexEntry::onchain_solidly("ramses_v2", ARB_RAMSES_V2_FACTORY)
             .with_router(ARB_RAMSES_V2_ROUTER),
+        // Curve NG factories — addresses read from Curve's AddressProvider
+        // (0x5ffe…5E98, ids 11/12/13) and verified on-chain 2026-12-22:
+        // stableswap pool_count=329, twocrypto=144, tricrypto=57.
+        DexEntry::curve_onchain("curve_stableswap_ng", ARB_CURVE_STABLE_FACTORY),
+        DexEntry::curve_twocrypto_onchain("curve_twocrypto_ng", CURVE_TWOCRYPTO_NG_FACTORY),
+        DexEntry::curve_crypto_onchain("curve_tricrypto_ng", ARB_CURVE_TRICRYPTO_FACTORY),
     ],
 };
+
+/// Curve factories on Arbitrum (AddressProvider ids 12/11; twocrypto is the
+/// canonical CURVE_TWOCRYPTO_NG_FACTORY). See ARBITRUM_CONFIG note.
+pub const ARB_CURVE_STABLE_FACTORY: Address = address!("9af14d26075f142eb3f292d5065eb3faa646167b");
+pub const ARB_CURVE_TRICRYPTO_FACTORY: Address = address!("bc0797015fcfc47d9c1856639cae50d0e69fbee8");
 
 pub const ARB_RAMSES_CL_FACTORY: Address = address!("AA2cd7477c451E703f3B9Ba5663334914763edF8");
 pub const ARB_RAMSES_CL_QUOTER_V2: Address = address!("AA20EFF7ad2F523590dE6c04918DaAE0904E3b20");
@@ -305,6 +316,10 @@ pub const OPTIMISM_CONFIG: ChainConfig = ChainConfig {
         DexEntry::onchain_v4("uniswap_v4", OPTIMISM_V4_POOL_MANAGER, OPTIMISM_V4_FROM_BLOCK),
         DexEntry::with_env("velodrome_slipstream", DexFamily::Slipstream, "BsBDqDf6rJJyxKACZrCHAa8Gaf384cmL2hxfLaDuB8XM", None, "VELODROME_SUBGRAPH_URL"),
         DexEntry::with_env("velodrome_v2", DexFamily::SolidlyV2, "A4Y1A82YhSLTn998BVVELC8eWzhi992k4ZitByvssxqA", None, "VELODROME_V2_SUBGRAPH_URL"),
+        // Balancer V2 (incl. Beets pools on the canonical Vault) — on-chain
+        // `PoolRegistered` scan from the Vault's first-code block; GraphQL
+        // API fallback already maps Optimism (discovery::balancer).
+        DexEntry::balancer("balancer_v2", BALANCER_V2_VAULT, OPTIMISM_BALANCER_FROM_BLOCK),
         DexEntry::linear("linear_mint_redeem"),
     ],
 };
@@ -800,6 +815,17 @@ pub const POLYGON_CONFIG: ChainConfig = ChainConfig {
         // 2026-12-15 once a public archive getLogs endpoint was verified —
         // see the endpoint note above).
         DexEntry::onchain_v4("uniswap_v4", POLYGON_V4_POOL_MANAGER, POLYGON_V4_FROM_BLOCK),
+        // Ramses CL (RamsesX) — factory verified 2026-12-22 via the top
+        // pool's `factory()` (USDC.e/USDC ts=1, fee=14) and archive
+        // `eth_getCode` first-code block; GeckoTerminal lists 6 pools
+        // (~$1.8M/24h). Quoter/router NOT yet verified (official docs
+        // unreachable from the operator VM; the 5 sibling contracts
+        // deployed with the factory all revert on both quote selectors),
+        // so the quoter comes from POLYGON_RAMSES_QUOTER and the entry is
+        // skipped until it is set. TickSpacing-keyed quote ABI expected
+        // (Ramses periphery style, as Robinhood/Elysium).
+        DexEntry::onchain_v3_env("ramses_v3", POLYGON_RAMSES_CL_FACTORY, None, POLYGON_RAMSES_CL_FROM_BLOCK, "POLYGON_RAMSES_QUOTER")
+            .with_quote_by_tick_spacing(),
     ],
 };
 
@@ -833,6 +859,14 @@ pub const POLYGON_V4_POOL_MANAGER: Address = address!("67366782805870060151383f4
 /// (none in [deploy, deploy+500k); first observed 69,208,323), so starting
 /// at deployment is exact and costs only the empty windows in between.
 pub const POLYGON_V4_FROM_BLOCK: u64 = 66_980_384;
+/// Ramses CL factory on Polygon (see POLYGON_CONFIG note; deployer
+/// 0xaaa5…b9de, same block as 5 sibling contracts, none a quoter).
+pub const POLYGON_RAMSES_CL_FACTORY: Address = address!("2bef16a0081565e72100d73cbe19b1bd2d802380");
+/// Factory first-code block (archive `eth_getCode` binary search
+/// 2026-12-22). PoolCreated scan from here is ~17M blocks / 10k windows
+/// on the public QuickNode endpoint — expensive; a GeckoTerminal-seeded
+/// variant may be preferable once the quoter is verified.
+pub const POLYGON_RAMSES_CL_FROM_BLOCK: u64 = 82_177_771;
 
 // --- Ethereum Sepolia (testnet) ---
 pub const SEPOLIA_CONFIG: ChainConfig = ChainConfig {
@@ -1242,8 +1276,27 @@ pub const ROBINHOOD_CONFIG: ChainConfig = ChainConfig {
         // ROBINHOOD_V4_FROM_BLOCK). This also surfaces Fables' hooked pools;
         // delta-overriding hooks are skipped unless V4_INCLUDE_HOOKED is set.
         DexEntry::onchain_v4("uniswap_v4", ROBINHOOD_V4_POOL_MANAGER, ROBINHOOD_V4_FROM_BLOCK),
+        // Ramses CL — standard PoolCreated event, tickSpacing-keyed quoter
+        // (verified 2026-12-22: factory getPool(WETH,USDG,ts) live for
+        // ts 1/5/10/50, quoter quotes both directions at ts 1/5/50; the
+        // ts-10 pool has zero liquidity and its quote reverts). ~674 pools
+        // from the first PoolCreated at block 16,079,383 (2M-window log
+        // scan); the public RPC accepts 500k-block getLogs windows.
+        // Router execution leg NOT yet fork-verified (factory() reverts on
+        // quoter/router, Ramses periphery style).
+        DexEntry::onchain_v3("ramses_v3", ROBINHOOD_RAMSES_CL_FACTORY, ROBINHOOD_RAMSES_CL_QUOTER_V2, ROBINHOOD_RAMSES_CL_FROM_BLOCK)
+            .with_quote_by_tick_spacing()
+            .with_router(ROBINHOOD_RAMSES_CL_ROUTER)
+            .with_block_page(500_000),
     ],
 };
+
+/// Ramses CL on Robinhood Chain (factory/quoter/router cross-checked
+/// on-chain 2026-12-22; see ROBINHOOD_CONFIG note).
+pub const ROBINHOOD_RAMSES_CL_FACTORY: Address = address!("e0c4ceb92d08ca985bb70fe0a22feb121a9854a8");
+pub const ROBINHOOD_RAMSES_CL_QUOTER_V2: Address = address!("4730e03eb4a58a5e20244062d5f9a99bcf5770a6");
+pub const ROBINHOOD_RAMSES_CL_ROUTER: Address = address!("fcbbe2af83f94e7e2a9c35a535b3a04719afd2ae");
+pub const ROBINHOOD_RAMSES_CL_FROM_BLOCK: u64 = 16_000_000;
 
 // --- Elysium mainnet (Kinetiq Hyperliquid L2; chain id 99901, HYPE gas) ---
 // Launched 2026-11-09 as an Arbitrum Orbit chain settling to HyperEVM, with
@@ -2351,6 +2404,45 @@ pub const PLASMA_CONFIG: ChainConfig = ChainConfig {
     ],
 };
 
+// --- Fraxtal mainnet (chain id 252) ---
+// Frax OP-Stack L2, FRAX gas (head ~45.6M at wiring). Addresses from Frax
+// docs (docs.frax.com frax-tokens / Fraxswap) + Curve AddressProvider
+// (0x5ffe…5E98 ids 11/12/13), verified on-chain 2026-12-22:
+// Fraxswap factory allPairsLength=432, router WETH()=WFRAX (fc…02);
+// Curve pool_counts stableswap=100, twocrypto=92, tricrypto=58.
+// weth slot = WFRAX, usdc slot = frxUSD (both 18 dec, Frax docs) — the
+// chain's anchor pair; WETH predeploy (4200…06) exists but is not the
+// gas/anchor token. RPCs: official rpc.frax.com + publicnode (both
+// answered eth_chainId=0xfc; rpc.frax.com drops connections under load).
+pub const FRAXTAL_WFRAX: Address = address!("fc00000000000000000000000000000000000002");
+pub const FRAXTAL_FRXUSD: Address = address!("fc00000000000000000000000000000000000001");
+pub const FRAXTAL_FRAXSWAP_FACTORY: Address = address!("e30521fe7f3beb6ad556887b50739d6c7ca667e6");
+pub const FRAXTAL_FRAXSWAP_ROUTER: Address = address!("7ae2a0f3d9ef911a0a3f726fa9fbfca25dc18f7a");
+pub const FRAXTAL_CURVE_STABLE_FACTORY: Address = address!("d2002373543ce3527023c75e7518c274a51ce712");
+pub const FRAXTAL_CURVE_TRICRYPTO_FACTORY: Address = address!("c9fe0c63af9a39402e8a5514f9c43af0322b665f");
+
+pub const FRAXTAL_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Fraxtal,
+    weth: FRAXTAL_WFRAX,
+    usdc: FRAXTAL_FRXUSD,
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &[
+        "https://rpc.frax.com",
+        "https://fraxtal-rpc.publicnode.com",
+    ],
+    dexes: &[
+        // Fraxswap — Uniswap V2 fork (TWAMM feature aside, pair/reserve
+        // interface is V2; execution router verified WETH()=WFRAX).
+        DexEntry::onchain_v2("fraxswap_v2", FRAXTAL_FRAXSWAP_FACTORY).with_router(FRAXTAL_FRAXSWAP_ROUTER),
+        // Curve NG factories (AddressProvider ids 12/13/11; twocrypto is
+        // the canonical CURVE_TWOCRYPTO_NG_FACTORY).
+        DexEntry::curve_onchain("curve_stableswap_ng", FRAXTAL_CURVE_STABLE_FACTORY),
+        DexEntry::curve_twocrypto_onchain("curve_twocrypto_ng", CURVE_TWOCRYPTO_NG_FACTORY),
+        DexEntry::curve_crypto_onchain("curve_tricrypto_ng", FRAXTAL_CURVE_TRICRYPTO_FACTORY),
+    ],
+};
+
 /// Get the configuration for a specific chain.
 pub fn get_config(chain: Chain) -> &'static ChainConfig {
     match chain {
@@ -2392,6 +2484,7 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Soneium => &SONEIUM_CONFIG,
         Chain::Plasma => &PLASMA_CONFIG,
         Chain::HyperEvm => &HYPEREVM_CONFIG,
+        Chain::Fraxtal => &FRAXTAL_CONFIG,
     }
 }
 
@@ -2658,6 +2751,12 @@ pub const ETHEREUM_BALANCER_FROM_BLOCK: u64 = 12_272_146;
 pub const ARBITRUM_BALANCER_FROM_BLOCK: u64 = 224_873;
 pub const POLYGON_BALANCER_FROM_BLOCK: u64 = 15_832_990;
 pub const AVALANCHE_BALANCER_FROM_BLOCK: u64 = 26_386_141;
+/// Optimism Vault first-code block (archive `eth_getCode` binary search,
+/// 2026-12-22; code present, 24,512 B). Public OP endpoints are flaky for
+/// wide historical getLogs from the operator VM, so the full scan is
+/// ~15k 10k-windows — bound with BALANCER_FROM_BLOCK/TO_BLOCK or use
+/// BALANCER_DISCOVERY=api where reachable.
+pub const OPTIMISM_BALANCER_FROM_BLOCK: u64 = 7_003_431;
 /// Balancer V3 Vault (live balances) + Router (single-token exact-in quote). V3
 /// STABLE pools (where Balancer's stable liquidity migrated) use the pool address
 /// as the id and quote via the Router, not the V2 Vault.
