@@ -68,6 +68,14 @@ pub const BASE_AERO_CL_FACTORY: Address = address!("9cb220581b91b0c83223012fe696
 pub const ROBINHOOD_AERO_CL_FACTORY: Address = address!("c63d7338c178e805c544b8f897066bd3bbcbe136");
 /// Aero Slipstream CLFactory on Elysium (31 pools).
 pub const ELYSIUM_AERO_CL_FACTORY: Address = address!("efd7a089d3057f05189b05f74ffcf30610c42891");
+/// Aero (MetaDEX03) Slipstream CLFactory on Ink — the post-merger factory,
+/// distinct from the legacy Velodrome superchain leaf factory wired as
+/// `velodrome_cl` in INK_CONFIG. Verified on-chain 2026-12-23: the
+/// deterministic Aero SwapRouter (`AERO_CL_SWAP_ROUTER`) on Ink returns
+/// `factory()` == this address and `WETH9()` == the WETH predeploy, and
+/// `allPoolsLength()` = 44. Legacy Slipstream leg is compatible as-is
+/// (same CLFactory enumeration + tickSpacing-keyed SwapRouter).
+pub const INK_AERO_CL_FACTORY: Address = address!("7660bf2adefc687c22906112ca323d60a00358cf");
 /// Velodrome Superchain LeafCLPoolFactory on Unichain (same address on
 /// Mode/Lisk/Fraxtal/Metal/Superseed/Ink/Soneium/Swell/Celo per
 /// velodrome-finance/superchain-slipstream; 0 pools on Unichain at
@@ -127,6 +135,7 @@ pub fn slipstream_router_for_factory(chain: Chain, factory: Address) -> Option<A
         | (Chain::Arbitrum, ARBITRUM_AERO_CL_FACTORY)
         | (Chain::Base, BASE_AERO_CL_FACTORY)
         | (Chain::ArcMainnet, ARC_MAINNET_AERO_CL_FACTORY)
+        | (Chain::Ink, INK_AERO_CL_FACTORY)
         | (Chain::Robinhood, ROBINHOOD_AERO_CL_FACTORY) => Some(AERO_CL_SWAP_ROUTER),
         (Chain::Base, BASE_AERO_LEGACY_CL_FACTORY) => Some(BASE_AERO_LEGACY_CL_ROUTER),
         (Chain::Base, BASE_AERO_GAUGECAPS_CL_FACTORY) => Some(BASE_AERO_GAUGECAPS_CL_ROUTER),
@@ -1722,6 +1731,25 @@ pub const AVAX_UNIV3_FROM_BLOCK: u64 = 40_000_000;
 pub const AVAX_SUSHISWAP_V3_FACTORY: Address = address!("3e603c14af37ebdad31709c4f848fc6ad5bec715");
 pub const AVAX_SUSHISWAP_V3_QUOTER_V2: Address = address!("b1e835dc2785b52265711e17fccb0fd018226a6e");
 pub const AVAX_SUSHISWAP_V3_FROM_BLOCK: u64 = 35_000_000;
+// Pharaoh Exchange (official docs.phar.gg contract-addresses; verified
+// on-chain 2026-12-23, head ~103.86M): the V3 factory is a Ramses-lineage
+// CL factory — `getPool(token0, token1, int24 tickSpacing)` (WAVAX/USDC
+// live at ts 5/10/50/100, ts-10 pool fee 900ppm) and the QuoterV2 keys by
+// tickSpacing (1 WAVAX -> 5.686 USDC at ts 10; fee-keyed ABI reverts), so
+// it rides the existing Ramses `quote_by_tick_spacing` leg. Discovery is
+// GeckoTerminal-seeded (`avax/pharaoh-exchange-v3`, factory-verified):
+// Avalanche public RPCs cap eth_getLogs at 100 blocks (api.avax) or gate
+// archive ranges (publicnode), so a PoolCreated scan from the factory's
+// deploy block 68,700,645 (archive eth_getCode binary search via
+// api.avax) is impractical — same standing limitation as the
+// V3 scans above. The legacy PairFactory is Solidly: allPairsLength=456,
+// pair `stable()` answers, router `getAmountsOut` takes the 3-field Route
+// {from,to,stable} (4-field reverts), router `factory()` matches.
+pub const AVAX_PHARAOH_V3_FACTORY: Address = address!("AE6E5c62328ade73ceefD42228528b70c8157D0d");
+pub const AVAX_PHARAOH_V3_QUOTER_V2: Address = address!("B7297301b7CC659BB96D51754643A0Df6eEA2138");
+pub const AVAX_PHARAOH_V3_SWAP_ROUTER: Address = address!("c8B8fCbDb5C019D7802fFb0b39603395D7d3915c");
+pub const AVAX_PHARAOH_V2_FACTORY: Address = address!("85448bF2F589ab1F56225DF5167c63f57758f8c1");
+pub const AVAX_PHARAOH_V2_ROUTER: Address = address!("9CEE04bDcE127DA7E448A333f006DEFb3d5e38cC");
 
 pub const AVALANCHE_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Avalanche,
@@ -1760,6 +1788,19 @@ pub const AVALANCHE_CONFIG: ChainConfig = ChainConfig {
             .with_router(LFJ_LB_V22_ROUTER),
         DexEntry::liquidity_book("traderjoe_lb_v21", LFJ_LB_V21_FACTORY, LFJ_LB_V21_QUOTER)
             .with_router(LFJ_LB_V21_ROUTER),
+        // Pharaoh V3 (Ramses CL, tickSpacing-keyed) — GeckoTerminal-seeded,
+        // factory-verified (see AVAX_PHARAOH_* note).
+        DexEntry::geckoterminal_v3(
+            "pharaoh_v3",
+            "avax/pharaoh-exchange-v3",
+            AVAX_PHARAOH_V3_FACTORY,
+            Some(AVAX_PHARAOH_V3_QUOTER_V2),
+        )
+        .with_quote_by_tick_spacing()
+        .with_router(AVAX_PHARAOH_V3_SWAP_ROUTER),
+        // Pharaoh legacy Solidly V2 — factory enumeration (456 pairs).
+        DexEntry::onchain_solidly("pharaoh_v2", AVAX_PHARAOH_V2_FACTORY)
+            .with_router(AVAX_PHARAOH_V2_ROUTER),
         DexEntry::linear("linear_mint_redeem"),
     ],
 };
@@ -2223,6 +2264,11 @@ pub const INK_CONFIG: ChainConfig = ChainConfig {
             .with_router(INK_UNISWAP_V3_ROUTER)
             .with_block_page(50_000),
         DexEntry::onchain_v2("uniswap_v2", INK_UNISWAP_V2_FACTORY),
+        // Aero MetaDEX03 Slipstream CL (post-merger factory, 44 pools at
+        // wiring) — CLFactory allPools enumeration, same leg as the other
+        // Aero chains; distinct from the legacy velodrome_cl leaf above.
+        DexEntry::aero_slipstream("aero_slipstream", INK_AERO_CL_FACTORY)
+            .with_router(AERO_CL_SWAP_ROUTER),
         // Tydro (Aave V3 white-label) aToken linear legs.
         DexEntry::linear("linear_mint_redeem"),
     ],
@@ -2320,6 +2366,22 @@ pub const SONEIUM_UNISWAP_V3_ROUTER: Address = address!("7e40db01736f88464e5f4e4
 pub const SONEIUM_UNISWAP_V3_FROM_BLOCK: u64 = 3_254_740;
 pub const SONEIUM_UNISWAP_V2_FACTORY: Address = address!("97febbc2adbd5644ba22736e962564b23f5828ce");
 pub const SONEIUM_UNISWAP_V2_ROUTER: Address = address!("273f68c234fa55b550b40e563c4a488e0d334320");
+// Kyo Finance (official docs.kyo.finance contract-addresses; verified
+// on-chain 2026-12-23): ve(3,3) veDEX whose pools are plain Uniswap
+// V2/V3 forks — V2 factory allPairsLength=1,177, pair `stable()` reverts
+// (not Solidly), router `factory()` matches; V3 factory matches the live
+// WETH/USDC.e pool's `factory()` (fee 3000 / ts 60), getPool live at fee
+// 100/500/3000/10000, QuoterV2 fee-keyed quote works (0.01 WETH ->
+// 15.139 USDC.e), SwapRouter `factory()` matches. V3 factory deploy
+// block 1,820,393 (archive eth_getCode binary search); the official RPC
+// caps eth_getLogs at 1,000 blocks, so the PoolCreated scan is ~32k
+// windows unbounded — bound with V3_FROM_BLOCK or a keyed RPC.
+pub const SONEIUM_KYO_V2_FACTORY: Address = address!("C3d4fA777308412CbA0520c4034Ad3567de852dF");
+pub const SONEIUM_KYO_V2_ROUTER: Address = address!("3c56C7C1Bfd9dbC14Ab04935f409d49D3b7A802E");
+pub const SONEIUM_KYO_V3_FACTORY: Address = address!("137841043180BBA8EF52828F9030D1b7fE065F95");
+pub const SONEIUM_KYO_V3_QUOTER_V2: Address = address!("60eb4B04932797374a291380349008dc8cc40426");
+pub const SONEIUM_KYO_V3_ROUTER: Address = address!("0dC73Fe1341365929Ed8a89Dd47097A9FDD254D0");
+pub const SONEIUM_KYO_V3_FROM_BLOCK: u64 = 1_820_393;
 
 pub const SONEIUM_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Soneium,
@@ -2345,6 +2407,13 @@ pub const SONEIUM_CONFIG: ChainConfig = ChainConfig {
             .with_block_page(1_000),
         DexEntry::onchain_v2("uniswap_v2", SONEIUM_UNISWAP_V2_FACTORY)
             .with_router(SONEIUM_UNISWAP_V2_ROUTER),
+        // Kyo V2 (plain UniV2 fork, 1,177 pairs) + V3 (standard fee-keyed
+        // UniV3 fork; see SONEIUM_KYO_* note for the scan bound).
+        DexEntry::onchain_v2("kyo_v2", SONEIUM_KYO_V2_FACTORY)
+            .with_router(SONEIUM_KYO_V2_ROUTER),
+        DexEntry::onchain_v3("kyo_v3", SONEIUM_KYO_V3_FACTORY, SONEIUM_KYO_V3_QUOTER_V2, SONEIUM_KYO_V3_FROM_BLOCK)
+            .with_router(SONEIUM_KYO_V3_ROUTER)
+            .with_block_page(1_000),
         // Sake Finance (Aave fork) aToken linear legs.
         DexEntry::linear("linear_mint_redeem"),
     ],
@@ -2818,6 +2887,10 @@ pub fn is_deadline_v3_router(router: Address) -> bool {
         // selector 0x414bf389 present, 0x04e45aaf absent in bytecode;
         // zero-amount probe reverts 'AS', verified 2026-12-22).
         HYPEREVM_PROJECTX_SWAP_ROUTER,
+        // Kyo V3 SwapRouter on Soneium (original SwapRouter: deadline
+        // selector 0x414bf389 present, 0x04e45aaf absent in bytecode,
+        // verified 2026-12-23; no-deadline leg reverts empty in fork).
+        SONEIUM_KYO_V3_ROUTER,
     ]
     .contains(&router)
 }

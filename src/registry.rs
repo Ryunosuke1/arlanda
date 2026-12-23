@@ -891,10 +891,12 @@ mod tests {
     // CLPoolCreated scan, emitted as UniswapV3Factory) + Uniswap V4
     // (on-chain Initialize scan) + InkySwap V2 (factory enumeration).
     // 2026-12-16 batch added Curve x2 + Uniswap V3/V2 + Tydro linear (9).
+    // 2026-12-23 added Aero MetaDEX03 Slipstream enum (10).
     #[test]
     fn ink_config_yields_velodrome_v4_and_inkyswap() {
         let disc = build_discoveries(crate::constants::INK_CONFIG.dexes, "k", Chain::Ink);
-        assert_eq!(disc.len(), 9);
+        assert_eq!(disc.len(), 10);
+        assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::SlipstreamOnchain(_))).count(), 1);
         assert!(matches!(disc[0], AnyDiscovery::SolidlySwapFactory(_)));
         assert!(matches!(disc[1], AnyDiscovery::UniswapV3Factory(_)));
         assert!(matches!(disc[2], AnyDiscovery::UniswapV4Onchain(_)));
