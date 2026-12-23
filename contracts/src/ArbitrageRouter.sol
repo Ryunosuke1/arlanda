@@ -47,6 +47,20 @@ interface IUniswapV2Router {
     ) external returns (uint256[] memory amounts);
 }
 
+/// Camelot-style V2 router (HyperSwap on HyperEVM): NO stock
+/// swapExactTokensForTokens — only the SupportingFeeOnTransfer form with a
+/// referrer argument (selector-verified in bytecode 2026-12-22).
+interface ICamelotV2Router {
+    function swapExactTokensForTokensSupportingFeeOnTransferTokens(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        address referrer,
+        uint256 deadline
+    ) external;
+}
+
 /// Balancer V2 Vault — single-pool swap entry point. `assetIn`/`assetOut` are
 /// `IAsset` (an address wrapper) in Balancer's ABI; `address` is wire-compatible.
 interface IBalancerVault {
@@ -376,6 +390,10 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
     /// amountIn, deadline); amountIn == 0 -> dynamic full balance.
     /// Added 2026-12-16 (Batch 3 L3 wiring: Shadow/Etherex/Equalizer).
     address constant SWAP_SOLIDLY = address(uint160(24));
+    /// Sentinel: Camelot-style V2 swap (HyperSwap). `data` =
+    /// (router, tokenIn, tokenOut, amountIn, deadline);
+    /// amountIn == 0 -> dynamic full balance; referrer = address(0).
+    address constant SWAP_CAMELOT_V2 = address(uint160(25));
     /// Transient-storage slot holding the Infinity Vault expected to call
     /// `lockAcquired` (set immediately before `vault.lock`, cleared in the
     /// callback). Authenticates the callback without a constructor arg.
@@ -506,6 +524,8 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
                 _execRocketReth(calls[i].data);
             } else if (calls[i].target == SWAP_SOLIDLY) {
                 _execSolidlySwap(calls[i].data);
+            } else if (calls[i].target == SWAP_CAMELOT_V2) {
+                _execCamelotV2Swap(calls[i].data);
             } else if (calls[i].target == SWAP_LIQUIDITY_BOOK) {
                 _execLiquidityBookSwap(calls[i].data);
             } else {
@@ -740,6 +760,24 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
         ISolidlyRouter.Route[] memory routes = new ISolidlyRouter.Route[](1);
         routes[0] = ISolidlyRouter.Route({ from: tokenIn, to: tokenOut, stable: stable });
         ISolidlyRouter(router).swapExactTokensForTokens(amountIn, 0, routes, address(this), deadline);
+    }
+
+    /// Camelot-style V2 swap (sentinel 25). data:
+    /// (router, tokenIn, tokenOut, amountIn, deadline);
+    /// amountIn == 0 -> dynamic full balance.
+    function _execCamelotV2Swap(bytes memory data) internal {
+        (address router, address tokenIn, address tokenOut, uint256 amountIn, uint256 deadline) =
+            abi.decode(data, (address, address, address, uint256, uint256));
+        if (amountIn == 0) {
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IERC20(tokenIn).forceApprove(router, amountIn);
+        address[] memory path = new address[](2);
+        path[0] = tokenIn;
+        path[1] = tokenOut;
+        ICamelotV2Router(router).swapExactTokensForTokensSupportingFeeOnTransferTokens(
+            amountIn, 0, path, address(this), address(0), deadline);
     }
 
     /// Execute a Velodrome Slipstream (CL) swap via its SwapRouter's

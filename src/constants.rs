@@ -1334,6 +1334,108 @@ pub const ELYSIUM_CONFIG: ChainConfig = ChainConfig {
     ],
 };
 
+// --- HyperEVM mainnet (Hyperliquid EVM; chain id 999, HYPE gas) ---
+// AMM volume is concentrated in Project X (~$53M/day at wiring), nest and
+// KittenSwap (both Algebra — NOT modelled, no leg type), HyperSwap V3/V2
+// and Ramses V3. The official RPC allows 100 req/min/IP, is latest-state
+// only and caps `eth_getLogs` ranges (1,000 blocks measured 2026-12-22),
+// so V3 discovery is GeckoTerminal enumeration + on-chain `factory()`
+// verification (the Monad pattern), never a PoolCreated scan. V2 is
+// factory enumeration (allPairs, no logs).
+//
+// Addresses verified on-chain 2026-12-22 (code present + factory()/WETH9()
+// cross-checks + live quotes; sources: HyperSwap docs contracts pages,
+// Uniswap official HyperEVM deployment docs, PerpMe integration docs for
+// Project X — which publishes no docs of its own — and explorer labels
+// for Ramses):
+//   - WHYPE 0x5555…5555 (18 dec) fills the weth slot; native USDC
+//     0xb88339CB… (6 dec) the usdc slot.
+//   - HyperSwap V2: 3,357 pairs. Camelot-style: per-pair
+//     token0/1FeePercent (300 = 0.3% on every sampled pair incl.
+//     WHYPE/USDC, so the V2 model's fixed 0.3% holds on samples; the
+//     factory owner can reconfigure per pair — revm validation is exact
+//     regardless). Its router has NO stock swapExactTokensForTokens:
+//     only the SupportingFeeOnTransfer form with a referrer arg
+//     (selector-verified in bytecode), hence the Camelot V2 leg
+//     (Dragon Kind 14 / sentinel 25, referrer = 0).
+//   - HyperSwap V3 + SwapRouter02 (no-deadline exactInputSingle,
+//     selector-verified) + QuoterV2 (live WHYPE/USDC quote OK; that
+//     pool's active liquidity was 0 at wiring — venue is long-tail).
+//   - Project X: V3 fork, fee tiers 100..20000 (WHYPE/USDC live at
+//     100/500/1000/3000/10000/20000; 500 is the deep pool). Classic
+//     SwapRouter (deadline-form exactInputSingle, selector-verified +
+//     'AS' revert probe) — see `is_deadline_v3_router`. QuoterV2
+//     factory()/WETH9() cross-check + both-direction quotes OK.
+//   - Uniswap V3: official deployment; no WHYPE/USDC pool at any
+//     standard tier at wiring (quoter reverts), long-tail only.
+//   - Ramses V3: tickSpacing-keyed `getPool` (WHYPE/USDC ts=5 live,
+//     dynamic fee), same semantics as Elysium. Quoter/router NOT yet
+//     identified (no official address page found; deterministic
+//     Ramses quoter addresses from other chains carry no code here),
+//     so the entry is quoter-less and skipped until wired — pools are
+//     NOT in the simulation set yet. Do not guess an address.
+pub const HYPEREVM_WHYPE: Address = address!("5555555555555555555555555555555555555555");
+pub const HYPEREVM_USDC: Address = address!("b88339CB7199b77E23DB6E890353E22632Ba630f");
+pub const HYPEREVM_HYPERSWAP_V2_FACTORY: Address = address!("724412C00059bf7d6ee7d4a1d0D5cd4de3ea1C48");
+pub const HYPEREVM_HYPERSWAP_V2_ROUTER: Address = address!("b4a9C4e6Ea8E2191d2FA5B380452a634Fb21240A");
+pub const HYPEREVM_HYPERSWAP_V3_FACTORY: Address = address!("B1c0fa0B789320044A6F623cFe5eBda9562602E3");
+pub const HYPEREVM_HYPERSWAP_V3_QUOTER_V2: Address = address!("03A918028f22D9E1473B7959C927AD7425A45C7C");
+pub const HYPEREVM_HYPERSWAP_SWAP_ROUTER02: Address = address!("6D99e7f6747AF2cDbB5164b6DD50e40D4fDe1e77");
+pub const HYPEREVM_PROJECTX_V3_FACTORY: Address = address!("Ff7B3e8C00e57ea31477c32A5B52a58Eea47b072");
+pub const HYPEREVM_PROJECTX_V3_QUOTER_V2: Address = address!("239F11a7A3E08f2B8110D4CA9F6B95d4c8865258");
+pub const HYPEREVM_PROJECTX_SWAP_ROUTER: Address = address!("1EbDFC75FfE3ba3de61E7138a3E8706aC841Af9B");
+pub const HYPEREVM_UNIV3_FACTORY: Address = address!("f0db7b58379503491d857dB50AC9ece64c653918");
+pub const HYPEREVM_UNIV3_QUOTER_V2: Address = address!("7DfD4F31be6814D2906BDE155c3e1B146EAc1468");
+pub const HYPEREVM_UNIV3_SWAP_ROUTER02: Address = address!("7AdF4701AbCDBc5Dcf5Cb58B526f897e048F0D11");
+pub const HYPEREVM_RAMSES_V3_FACTORY: Address = address!("07E60782535752be279929e2DFfDd136Db2e6b45");
+
+pub const HYPEREVM_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::HyperEvm,
+    weth: HYPEREVM_WHYPE,
+    usdc: HYPEREVM_USDC,
+    usds: None,
+    susds: None,
+    // dRPC first (archive + WS; the official endpoint is 100 req/min and
+    // latest-state only, which breaks revm fork reads at a past block).
+    // RPC_URLS (csv) overrides at runtime.
+    default_rpc_endpoints: &[
+        "https://hyperliquid.drpc.org",
+        "wss://hyperliquid.drpc.org",
+        "https://rpc.hyperliquid.xyz/evm",
+        "https://rpc.hypurrscan.io",
+        "https://rpc.purroofgroup.com",
+    ],
+    dexes: &[
+        // Project X — the chain's main AMM venue. GeckoTerminal
+        // enumeration + factory verification; deadline-form router.
+        DexEntry::geckoterminal_v3("project_x", "hyperevm/project-x", HYPEREVM_PROJECTX_V3_FACTORY, Some(HYPEREVM_PROJECTX_V3_QUOTER_V2))
+            .with_router(HYPEREVM_PROJECTX_SWAP_ROUTER),
+        // HyperSwap V3 — GeckoTerminal enumeration + factory verification.
+        DexEntry::geckoterminal_v3("hyperswap_v3", "hyperevm/hyperswap-v3", HYPEREVM_HYPERSWAP_V3_FACTORY, Some(HYPEREVM_HYPERSWAP_V3_QUOTER_V2))
+            .with_router(HYPEREVM_HYPERSWAP_SWAP_ROUTER02),
+        // HyperSwap V2 — on-chain allPairs enumeration (3,357 pairs at
+        // wiring; ONCHAIN_V2_MAX_POOLS caps to the newest N). Camelot
+        // router form — see header comment.
+        DexEntry::onchain_v2("hyperswap_v2", HYPEREVM_HYPERSWAP_V2_FACTORY)
+            .with_router(HYPEREVM_HYPERSWAP_V2_ROUTER),
+        // Uniswap V3 — official deployment, long-tail on this chain.
+        // GeckoTerminal lists NO uniswap dex for hyperevm (dexes list
+        // checked 2026-12-22; both slug guesses 404) and no WHYPE/USDC
+        // pool exists at any standard tier, so there is no enumeration
+        // path yet: quoter-less = skipped, row documents the venue.
+        // QuoterV2/SwapRouter02 constants above are verified for when a
+        // discovery path (seeded pools / indexer) is wired.
+        DexEntry::geckoterminal_v3("uniswap_v3", "hyperevm/uniswap-v3-hyperevm", HYPEREVM_UNIV3_FACTORY, None)
+            .with_router(HYPEREVM_UNIV3_SWAP_ROUTER02),
+        // Ramses V3 — quoter/router unidentified (see header comment):
+        // quoter-less entries are skipped by the registry, so this row
+        // documents the venue without simulating it. Wire the quoter
+        // (+ router, tickSpacing semantics) once verified on-chain.
+        DexEntry::geckoterminal_v3("ramses_v3", "hyperevm/ramses-v3-hyperevm", HYPEREVM_RAMSES_V3_FACTORY, None)
+            .with_quote_by_tick_spacing(),
+    ],
+};
+
 // --- Circle Arc mainnet (EVM L1; chain id 5042, native USDC gas, 18 dec) ---
 // Public mainnet launched 2026-09-16 with Uniswap v2/v3/v4 live from day one.
 // This is a SEPARATE variant from `Chain::Arc` (the public testnet, chain id
@@ -2289,6 +2391,7 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::XLayer => &XLAYER_CONFIG,
         Chain::Soneium => &SONEIUM_CONFIG,
         Chain::Plasma => &PLASMA_CONFIG,
+        Chain::HyperEvm => &HYPEREVM_CONFIG,
     }
 }
 
@@ -2358,6 +2461,9 @@ pub fn uniswap_v3_router(chain: Chain) -> Address {
         Chain::XLayer => XLAYER_UNISWAP_V3_ROUTER,
         // Uniswap SwapRouter02 on Plasma (factory()/WETH9() verified 2026-12-22).
         Chain::Plasma => PLASMA_UNISWAP_V3_ROUTER,
+        // Uniswap SwapRouter02 on HyperEVM (official deployment docs;
+        // factory()/WETH9() verified 2026-12-22).
+        Chain::HyperEvm => HYPEREVM_UNIV3_SWAP_ROUTER02,
         _ => address!("68b3465833fb72a70ecdf485e0e4c7bd8665fc45"),
     }
 }
@@ -2380,6 +2486,10 @@ pub fn uniswap_v2_router(chain: Chain) -> Address {
         Chain::Elysium => ELYSIUM_UNIV2_ROUTER,
         // Arc mainnet's first-party Uniswap V2 Router02 (chain-specific).
         Chain::ArcMainnet => ARC_MAINNET_UNIV2_ROUTER,
+        // HyperSwap V2 router on HyperEVM (Camelot form — execution
+        // encoding routes it via the Camelot V2 leg, see
+        // `is_camelot_v2_router`).
+        Chain::HyperEvm => HYPEREVM_HYPERSWAP_V2_ROUTER,
         _ => UNISWAP_V2_ROUTER,
     }
 }
@@ -2605,8 +2715,23 @@ pub fn is_deadline_v3_router(router: Address) -> bool {
         // AchSwap V3 SwapRouter on Arc (legacy deadline interface per
         // official docs, factory() verified 2026-12-21).
         ARC_MAINNET_ACHSWAP_V3_ROUTER,
+        // Project X classic SwapRouter on HyperEVM (deadline-form
+        // selector 0x414bf389 present, 0x04e45aaf absent in bytecode;
+        // zero-amount probe reverts 'AS', verified 2026-12-22).
+        HYPEREVM_PROJECTX_SWAP_ROUTER,
     ]
     .contains(&router)
+}
+
+/// True for Camelot-style V2 routers whose only swap entry is
+/// `swapExactTokensForTokensSupportingFeeOnTransferTokens(amountIn,
+/// amountOutMin, path, to, referrer, deadline)` — no stock
+/// `swapExactTokensForTokens` (selector-verified in bytecode
+/// 2026-12-22 for HyperSwap). Execution encoding must route these
+/// through the Camelot V2 leg (Dragon Kind 14 / sentinel 25,
+/// referrer = address(0)) or the call reverts on ABI mismatch.
+pub fn is_camelot_v2_router(router: Address) -> bool {
+    [HYPEREVM_HYPERSWAP_V2_ROUTER].contains(&router)
 }
 /// PancakeSwap V3 factory first-code block (binary-searched) — PoolCreated scan.
 pub const PANCAKESWAP_V3_FROM_BLOCK: u64 = 16_950_686;

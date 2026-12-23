@@ -37,6 +37,7 @@ sol! {
         function token0() external view returns (address);
         function token1() external view returns (address);
         function fee() external view returns (uint24);
+        function tickSpacing() external view returns (int24);
     }
     #[sol(rpc)]
     interface IERC20DecGt {
@@ -58,11 +59,26 @@ pub struct GeckoTerminalV3Discovery {
     pub factory: Address,
     /// The fork's QuoterV2, attached to every discovered pool.
     pub quoter: Address,
+    /// Swap router attached to every discovered pool (execution leg).
+    /// `None` = chain default; forks (Project X, HyperSwap) set their own
+    /// or the leg would hit a sibling venue's router and revert.
+    pub router: Option<Address>,
+    /// Ramses semantics: quoter keys pools by tickSpacing (not fee) and
+    /// the pool fee is dynamic (live `fee()` refreshed into `fee_ppm`).
+    pub quote_by_tick_spacing: bool,
 }
 
 impl GeckoTerminalV3Discovery {
     pub fn new(network: &str, dex: &str, factory: Address, quoter: Address) -> Self {
-        Self { network: network.to_string(), dex: dex.to_string(), factory, quoter }
+        Self { network: network.to_string(), dex: dex.to_string(), factory, quoter, router: None, quote_by_tick_spacing: false }
+    }
+    pub fn with_router(mut self, router: Address) -> Self {
+        self.router = Some(router);
+        self
+    }
+    pub fn with_quote_by_tick_spacing(mut self) -> Self {
+        self.quote_by_tick_spacing = true;
+        self
     }
 }
 
@@ -179,52 +195,56 @@ impl PoolDiscovery for GeckoTerminalV3Discovery {
         // A chunk whose aggregate fails (one bad candidate reverting) falls
         // back to per-pool calls so only the bad candidate is dropped.
         const CHUNK: usize = 50;
-        let mut meta: HashMap<Address, (Address, Address, u32)> = HashMap::new();
+        let mut meta: HashMap<Address, (Address, Address, u32, i32)> = HashMap::new();
         let mut wrong_factory = 0usize;
         for chunk in candidates.chunks(CHUNK) {
             let mut mc_fac = provider.multicall().dynamic();
             let mut mc_t0 = provider.multicall().dynamic();
             let mut mc_t1 = provider.multicall().dynamic();
             let mut mc_fee = provider.multicall().dynamic();
+            let mut mc_ts = provider.multicall().dynamic();
             for &p in chunk {
                 let pool = IV3PoolMeta::new(p, provider);
                 mc_fac = mc_fac.add_dynamic(pool.factory());
                 mc_t0 = mc_t0.add_dynamic(pool.token0());
                 mc_t1 = mc_t1.add_dynamic(pool.token1());
                 mc_fee = mc_fee.add_dynamic(pool.fee());
+                mc_ts = mc_ts.add_dynamic(pool.tickSpacing());
             }
             let batch = async {
                 let facs: Vec<Address> = mc_fac.aggregate().await.ok()?;
                 let t0s: Vec<Address> = mc_t0.aggregate().await.ok()?;
                 let t1s: Vec<Address> = mc_t1.aggregate().await.ok()?;
                 let fees: Vec<alloy::primitives::Uint<24, 1>> = mc_fee.aggregate().await.ok()?;
-                Some((facs, t0s, t1s, fees))
+                let tss: Vec<alloy::primitives::Signed<24, 1>> = mc_ts.aggregate().await.ok()?;
+                Some((facs, t0s, t1s, fees, tss))
             }.await;
             match batch {
-                Some((facs, t0s, t1s, fees)) => {
+                Some((facs, t0s, t1s, fees, tss)) => {
                     for (i, &p) in chunk.iter().enumerate() {
                         if facs[i] != self.factory {
                             wrong_factory += 1;
                             continue;
                         }
                         let fee: u32 = fees[i].try_into().unwrap_or(0);
-                        meta.insert(p, (t0s[i], t1s[i], fee));
+                        meta.insert(p, (t0s[i], t1s[i], fee, tss[i].as_i32()));
                     }
                 }
                 None => {
                     for &p in chunk {
                         let pool = IV3PoolMeta::new(p, provider);
-                        let (Ok(fac), Ok(t0), Ok(t1), Ok(fee)) = (
+                        let (Ok(fac), Ok(t0), Ok(t1), Ok(fee), Ok(ts)) = (
                             pool.factory().call().await,
                             pool.token0().call().await,
                             pool.token1().call().await,
                             pool.fee().call().await,
+                            pool.tickSpacing().call().await,
                         ) else { continue };
                         if fac != self.factory {
                             wrong_factory += 1;
                             continue;
                         }
-                        meta.insert(p, (t0, t1, fee.try_into().unwrap_or(0)));
+                        meta.insert(p, (t0, t1, fee.try_into().unwrap_or(0), ts.as_i32()));
                     }
                 }
             }
@@ -245,7 +265,7 @@ impl PoolDiscovery for GeckoTerminalV3Discovery {
 
         // Decimals per unique token (same policy as onchain_v3: a token whose
         // decimals() fails drops its pools rather than defaulting to 18).
-        let mut unique: Vec<Address> = meta.values().flat_map(|(a, b, _)| [*a, *b]).collect();
+        let mut unique: Vec<Address> = meta.values().flat_map(|(a, b, _, _)| [*a, *b]).collect();
         unique.sort_unstable();
         unique.dedup();
         let mut decimals: HashMap<Address, Option<u8>> = HashMap::new();
@@ -271,7 +291,7 @@ impl PoolDiscovery for GeckoTerminalV3Discovery {
 
         let mut pools = Vec::with_capacity(meta.len());
         let mut dropped = 0usize;
-        for (pool, (t0, t1, fee)) in meta {
+        for (pool, (t0, t1, fee, tick_spacing)) in meta {
             let (Some(d0), Some(d1)) = (
                 decimals.get(&t0).copied().flatten(),
                 decimals.get(&t1).copied().flatten(),
@@ -279,10 +299,15 @@ impl PoolDiscovery for GeckoTerminalV3Discovery {
                 dropped += 1;
                 continue;
             };
-            pools.push(AnyPool::UniswapV3(
-                UniswapV3Pool::new(chain, pool, t0, t1, d0, d1, U256::ZERO, 0, 0, fee)
-                    .with_quoter(self.quoter),
-            ));
+            let mut p = UniswapV3Pool::new(chain, pool, t0, t1, d0, d1, U256::ZERO, 0, 0, fee)
+                .with_quoter(self.quoter);
+            if let Some(r) = self.router { p = p.with_router(r); }
+            if self.quote_by_tick_spacing {
+                p = p.with_quote_key(tick_spacing as u32)
+                    .with_quote_by_tick_spacing()
+                    .with_dynamic_fee();
+            }
+            pools.push(AnyPool::UniswapV3(p));
         }
         if dropped > 0 {
             tracing::warn!("geckoterminal: dropped {} pool(s) whose token decimals() failed", dropped);
