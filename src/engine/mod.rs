@@ -756,6 +756,23 @@ struct CachedCycleValidation {
     validated_at: Instant,
 }
 
+/// A cached validation may only be served when it cannot produce an
+/// ALERT: every probe size reverted or returned zero gross. A
+/// gross-positive entry is always revalidated fresh, so a net>0
+/// candidate is never reported from cache alone. Dependency eviction
+/// cannot guarantee freshness for fossil pools (no logs ever touch
+/// them, so the entry survives until TTL and the same gross is
+/// re-served every round — observed on Monad as thousands of
+/// identical ALERTs from executed=0 rounds). Gross-positive cycles
+/// are rare (single digits per round), so revalidating them costs
+/// almost nothing; the cache win is skipping known phantoms.
+fn cache_entry_servable(sized: &[Option<(U256, u64)>]) -> bool {
+    sized.iter().all(|s| match s {
+        None => true,
+        Some((g, _)) => g.is_zero(),
+    })
+}
+
 /// The main execution engine that orchestrates the discovery and optimization flow.
 pub struct Engine<P: Provider + Clone + 'static> {
     pub enumerator: PoolEnumerator<P>,
@@ -2280,7 +2297,9 @@ impl<P: Provider + Clone + 'static> Engine<P> {
                 for (ci, cc) in cycle_cache.iter().enumerate() {
                     let Some((key, _, _)) = cc else { continue };
                     if let Some(e) = cache.get(key) {
-                        if e.validated_at.elapsed() < result_cache_ttl {
+                        if e.validated_at.elapsed() < result_cache_ttl
+                            && cache_entry_servable(&e.sized)
+                        {
                             cached_sized.insert(ci, e.sized.clone());
                         }
                     }
@@ -2975,5 +2994,17 @@ mod tests {
         // Unrelated errors must not trigger chunk shrinking.
         assert!(!is_get_logs_cap_error("error sending request for url"));
         assert!(!is_get_logs_cap_error("-32000 execution reverted"));
+    }
+
+    #[test]
+    fn test_cache_entry_servable_only_when_no_gross() {
+        // All-revert / zero-gross entries are the cache win: servable.
+        assert!(cache_entry_servable(&[None, None]));
+        assert!(cache_entry_servable(&[Some((U256::ZERO, 100)), None]));
+        assert!(cache_entry_servable(&[]));
+        // Any gross-positive probe must revalidate fresh so a net>0
+        // ALERT is never served from cache (Monad residual ALERT).
+        assert!(!cache_entry_servable(&[None, Some((U256::from(1), 100))]));
+        assert!(!cache_entry_servable(&[Some((U256::from(1), 100))]));
     }
 }
