@@ -36,6 +36,7 @@ pub mod venus_liquidation;
 pub mod fluid;
 pub mod pancake_infinity;
 pub mod onchain_slipstream;
+pub mod algebra;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveryConfig {
@@ -125,6 +126,9 @@ pub enum AnyDiscovery {
     /// Slipstream CLFactory allPools enumeration (Aero cross-chain /
     /// Velodrome Superchain; chains without a usable subgraph).
     SlipstreamOnchain(onchain_slipstream::SlipstreamOnchainDiscovery),
+    /// Algebra CL (QuickSwap V3 / Camelot V3 / KittenSwap / nest) —
+    /// GeckoTerminal enumeration + on-chain factory verification.
+    Algebra(algebra::AlgebraDiscovery),
 }
 
 impl AnyDiscovery {
@@ -167,6 +171,7 @@ impl AnyDiscovery {
             Self::Fluid(d) => d.discover(provider, chain).await,
             Self::PancakeInfinity(d) => d.discover(provider, chain).await,
             Self::SlipstreamOnchain(d) => d.discover(provider, chain).await,
+            Self::Algebra(d) => d.discover(provider, chain).await,
         }?;
 
         if let Some(allowed) = &config.allowed_tokens {

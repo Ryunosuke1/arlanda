@@ -39,6 +39,8 @@ use crate::discovery::curve_factory::{CurveStableNgFactoryDiscovery, CurveTricry
 use crate::discovery::fluid::FluidDiscovery;
 use crate::discovery::pancake_infinity::PancakeInfinityDiscovery;
 use crate::discovery::onchain_slipstream::SlipstreamOnchainDiscovery;
+use crate::discovery::algebra::AlgebraDiscovery;
+use crate::pools::AlgebraVariant;
 
 /// The swap-math family a DEX belongs to. This is the only thing that needs a
 /// Rust implementation; every fork of a family is expressed purely as a
@@ -114,6 +116,14 @@ pub enum DexFamily {
     /// PancakeSwap Infinity CLAMM; `factory` carries the CLPoolManager
     /// singleton (Initialize scan from `from_block`), `quoter` the CLQuoter.
     PancakeInfinity,
+    /// Algebra CL (QuickSwap V3 / Camelot V3 / THENA Fusion / KittenSwap /
+    /// nest) — GeckoTerminal enumeration + on-chain factory verification;
+    /// `subgraph_id` carries the "network/dex" GT slugs, `factory` the
+    /// expected factory, `quoter`/`router` the venue periphery, and
+    /// `algebra_variant`/`algebra_deployer` the ABI generation. NOT a V3
+    /// fork at the ABI level (no fee-tier pool key, globalState instead
+    /// of slot0, dynamic/directional fee — see pools::algebra).
+    Algebra,
 }
 
 /// One DEX deployment on a chain. `const`-constructible so it can live in a
@@ -158,6 +168,13 @@ pub struct DexEntry {
     /// `{from,to,stable,factory}`, false = original Solidly/Ramses
     /// `{from,to,stable}`. Ignored by non-Solidly families.
     pub solidly_route_factory: bool,
+    /// Algebra ABI generation (`globalState` shape / quoter form).
+    /// Ignored by non-Algebra families.
+    pub algebra_variant: Option<AlgebraVariant>,
+    /// Algebra deployer param carried by quoter/router calls, when the
+    /// venue's periphery requires it (`Some(Address::ZERO)` on
+    /// KittenSwap). Ignored by non-Algebra families.
+    pub algebra_deployer: Option<Address>,
 }
 
 impl DexEntry {
@@ -168,7 +185,7 @@ impl DexEntry {
         subgraph_id: &'static str,
         quoter: Option<Address>,
     ) -> Self {
-        Self { name, family, subgraph_id, quoter, router: None, env_override: None, factory: None, from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false }
+        Self { name, family, subgraph_id, quoter, router: None, env_override: None, factory: None, from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None }
     }
 
     /// Like [`new`](Self::new) but with an env var that overrides the subgraph URL.
@@ -179,14 +196,14 @@ impl DexEntry {
         quoter: Option<Address>,
         env_override: &'static str,
     ) -> Self {
-        Self { name, family, subgraph_id, quoter, router: None, env_override: Some(env_override), factory: None, from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false }
+        Self { name, family, subgraph_id, quoter, router: None, env_override: Some(env_override), factory: None, from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None }
     }
 
     /// On-chain V2-fork enumeration from a factory (no subgraph needed).
     pub const fn onchain_v2(name: &'static str, factory: Address) -> Self {
         Self {
             name, family: DexFamily::UniswapV2, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -195,7 +212,7 @@ impl DexEntry {
     pub const fn onchain_v3(name: &'static str, factory: Address, quoter: Address, from_block: u64) -> Self {
         Self {
             name, family: DexFamily::UniswapV3, subgraph_id: "", quoter: Some(quoter),
-            router: None, env_override: None, factory: Some(factory), from_block, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: Some(factory), from_block, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -213,7 +230,7 @@ impl DexEntry {
     ) -> Self {
         Self {
             name, family: DexFamily::UniswapV3, subgraph_id: "", quoter,
-            router: None, env_override: Some(env), factory: Some(factory), from_block, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: Some(env), factory: Some(factory), from_block, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -230,7 +247,7 @@ impl DexEntry {
     ) -> Self {
         Self {
             name, family: DexFamily::UniswapV3GeckoTerminal, subgraph_id: slug, quoter,
-            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -242,7 +259,28 @@ impl DexEntry {
     pub const fn geckoterminal_v4(name: &'static str, slug: &'static str, pool_manager: Address) -> Self {
         Self {
             name, family: DexFamily::UniswapV4GeckoTerminal, subgraph_id: slug, quoter: None,
-            router: None, env_override: None, factory: Some(pool_manager), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: Some(pool_manager), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
+        }
+    }
+
+    /// Algebra CL discovery via GeckoTerminal enumeration + on-chain
+    /// factory verification. `slug` is "network/dex" (e.g.
+    /// "polygon_pos/quickswap_v3"). `quoter` may be `None` while the
+    /// venue periphery is unverified (THENA Fusion) — the entry is then
+    /// skipped until a quoter/router pair is wired, same policy as
+    /// `geckoterminal_v3`. Attach the SwapRouter via `with_router`
+    /// (required: execution must hit this venue's router).
+    pub const fn algebra_gt(
+        name: &'static str,
+        slug: &'static str,
+        factory: Address,
+        quoter: Option<Address>,
+        variant: AlgebraVariant,
+        deployer: Option<Address>,
+    ) -> Self {
+        Self {
+            name, family: DexFamily::Algebra, subgraph_id: slug, quoter,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: Some(variant), algebra_deployer: deployer,
         }
     }
 
@@ -256,7 +294,7 @@ impl DexEntry {
     pub const fn onchain_v4(name: &'static str, pool_manager: Address, from_block: u64) -> Self {
         Self {
             name, family: DexFamily::UniswapV4, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(pool_manager), from_block, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: Some(pool_manager), from_block, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -267,7 +305,7 @@ impl DexEntry {
     pub const fn onchain_slipstream(name: &'static str, factory: Address, quoter: Address, from_block: u64) -> Self {
         Self {
             name, family: DexFamily::Slipstream, subgraph_id: "", quoter: Some(quoter),
-            router: None, env_override: None, factory: Some(factory), from_block, quote_by_tick_spacing: true, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: Some(factory), from_block, quote_by_tick_spacing: true, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -275,7 +313,7 @@ impl DexEntry {
     pub const fn klayswap(name: &'static str, factory: Address) -> Self {
         Self {
             name, family: DexFamily::KlaySwap, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -284,7 +322,7 @@ impl DexEntry {
     pub const fn onchain_solidly(name: &'static str, factory: Address) -> Self {
         Self {
             name, family: DexFamily::SolidlyV2, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -294,7 +332,7 @@ impl DexEntry {
     pub const fn syncswap(name: &'static str, master: Address) -> Self {
         Self {
             name, family: DexFamily::SyncSwap, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(master), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: Some(master), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -304,7 +342,7 @@ impl DexEntry {
     pub const fn izumi(name: &'static str, subgraph_url: &'static str, quoter: Address, env: &'static str) -> Self {
         Self {
             name, family: DexFamily::Izumi, subgraph_id: subgraph_url, quoter: Some(quoter),
-            router: None, env_override: Some(env), factory: None, from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: Some(env), factory: None, from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -313,7 +351,7 @@ impl DexEntry {
     pub const fn maverick(name: &'static str, factory: Address, quoter: Address) -> Self {
         Self {
             name, family: DexFamily::Maverick, subgraph_id: "", quoter: Some(quoter),
-            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -323,7 +361,7 @@ impl DexEntry {
     pub const fn liquidity_book(name: &'static str, factory: Address, quoter: Address) -> Self {
         Self {
             name, family: DexFamily::LiquidityBook, subgraph_id: "", quoter: Some(quoter),
-            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -332,7 +370,7 @@ impl DexEntry {
     pub const fn sky(name: &'static str) -> Self {
         Self {
             name, family: DexFamily::Sky, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: None, from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: None, from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -342,7 +380,7 @@ impl DexEntry {
     pub const fn linear(name: &'static str) -> Self {
         Self {
             name, family: DexFamily::Linear, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: None, from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: None, from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -354,7 +392,7 @@ impl DexEntry {
     pub const fn balancer(name: &'static str, vault: Address, from_block: u64) -> Self {
         Self {
             name, family: DexFamily::Balancer, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(vault), from_block, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: Some(vault), from_block, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -363,7 +401,7 @@ impl DexEntry {
     pub const fn curve_onchain(name: &'static str, factory: Address) -> Self {
         Self {
             name, family: DexFamily::Curve, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -371,7 +409,7 @@ impl DexEntry {
     pub const fn curve_crypto_onchain(name: &'static str, factory: Address) -> Self {
         Self {
             name, family: DexFamily::CurveCrypto, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -379,7 +417,7 @@ impl DexEntry {
     pub const fn curve_twocrypto_onchain(name: &'static str, factory: Address) -> Self {
         Self {
             name, family: DexFamily::CurveTwocrypto, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -388,7 +426,7 @@ impl DexEntry {
     pub const fn fluid(name: &'static str, resolver: Address) -> Self {
         Self {
             name, family: DexFamily::Fluid, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(resolver), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: Some(resolver), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -397,7 +435,7 @@ impl DexEntry {
     pub const fn pancake_infinity(name: &'static str, pool_manager: Address, quoter: Address, from_block: u64) -> Self {
         Self {
             name, family: DexFamily::PancakeInfinity, subgraph_id: "", quoter: Some(quoter),
-            router: None, env_override: None, factory: Some(pool_manager), from_block, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: Some(pool_manager), from_block, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -408,7 +446,7 @@ impl DexEntry {
     pub const fn aero_slipstream(name: &'static str, factory: Address) -> Self {
         Self {
             name, family: DexFamily::SlipstreamEnum, subgraph_id: "", quoter: None,
-            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false,
+            router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -517,6 +555,27 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                     out.push(AnyDiscovery::GeckoTerminalV4(GeckoTerminalV4Discovery::new(network, slug, pool_manager)));
                 }
                 _ => tracing::warn!("registry: {} (GeckoTerminal V4) skipped — bad slug/pool-manager config", dex.name),
+            }
+            continue;
+        }
+        // Algebra: GT enumeration + factory verification, like the GT V3
+        // entries; needs quoter + router + variant to be usable.
+        if dex.family == DexFamily::Algebra {
+            match (dex.factory, dex.quoter, dex.router, dex.algebra_variant, dex.subgraph_id.split_once('/')) {
+                (Some(factory), Some(quoter), Some(router), Some(variant), Some((network, slug))) => {
+                    tracing::info!("registry: {} (Algebra {:?} {}/{}) discovery enabled", dex.name, variant, network, slug);
+                    out.push(AnyDiscovery::Algebra(AlgebraDiscovery {
+                        network: network.to_string(),
+                        dex: slug.to_string(),
+                        factory,
+                        variant,
+                        deployer: dex.algebra_deployer,
+                        quoter,
+                        router,
+                    }));
+                }
+                (_, None, _, _, _) => tracing::warn!("registry: {} (Algebra) skipped — quoter/router unverified", dex.name),
+                _ => tracing::warn!("registry: {} (Algebra) skipped — bad slug/factory/router/variant config", dex.name),
             }
             continue;
         }
@@ -758,7 +817,7 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                 continue;
             }
             DexFamily::Sky | DexFamily::Linear => unreachable!("Sky/Linear handled before the factory/subgraph split"),
-            DexFamily::UniswapV3GeckoTerminal | DexFamily::UniswapV4GeckoTerminal => unreachable!("GeckoTerminal handled before the factory/subgraph split"),
+            DexFamily::UniswapV3GeckoTerminal | DexFamily::UniswapV4GeckoTerminal | DexFamily::Algebra => unreachable!("GeckoTerminal/Algebra handled before the factory/subgraph split"),
         };
         tracing::info!("registry: {} ({:?}) discovery enabled", dex.name, dex.family);
         out.push(disc);
@@ -917,18 +976,43 @@ mod tests {
 
     // HyperEVM: Project X / HyperSwap V3 are GeckoTerminal-enumerated
     // (official RPC 100 req/min + getLogs cap), HyperSwap V2 is factory
-    // enumeration, Ramses V3 (quoter/router unidentified) and Uniswap V3
-    // (no GeckoTerminal dex / no WHYPE-USDC pool) are quoter-less, skipped.
+    // enumeration, nest / KittenSwap are Algebra GT discoveries, Ramses
+    // V3 (quoter/router unidentified) and Uniswap V3 (no GeckoTerminal
+    // dex / no WHYPE-USDC pool) are quoter-less, skipped.
     #[test]
     fn hyperevm_config_yields_gt_v3_and_hyperswap_v2() {
         let disc = build_discoveries(crate::constants::HYPEREVM_CONFIG.dexes, "k", Chain::HyperEvm);
-        assert_eq!(disc.len(), 3);
+        assert_eq!(disc.len(), 5);
         assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::GeckoTerminalV3(_))).count(), 2);
+        assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::Algebra(_))).count(), 2);
         assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::UniswapV2Factory(_))).count(), 1);
         // Project X router is deadline-form; HyperSwap V2 router is Camelot-form.
         assert!(crate::constants::is_deadline_v3_router(crate::constants::HYPEREVM_PROJECTX_SWAP_ROUTER));
         assert!(crate::constants::is_camelot_v2_router(crate::constants::HYPEREVM_HYPERSWAP_V2_ROUTER));
         assert!(!crate::constants::is_deadline_v3_router(crate::constants::HYPEREVM_HYPERSWAP_SWAP_ROUTER02));
+    }
+
+    // Algebra entries: QuickSwap V3 (Polygon) + Camelot V3 (Arbitrum)
+    // build Algebra discoveries; THENA Fusion (BSC) is quoter-less
+    // (periphery unverified) and must be skipped, not simulated.
+    #[test]
+    fn algebra_entries_build_discoveries_except_thena() {
+        for (config, chain, expected) in [
+            (&crate::constants::POLYGON_CONFIG, Chain::Polygon, 1),
+            (&crate::constants::ARBITRUM_CONFIG, Chain::Arbitrum, 1),
+            (&crate::constants::BSC_CONFIG, Chain::Bsc, 0),
+        ] {
+            let entries: Vec<_> = config.dexes.iter()
+                .filter(|d| d.family == DexFamily::Algebra)
+                .collect();
+            assert_eq!(entries.len(), 1, "{:?}", chain);
+            assert!(entries[0].algebra_variant.is_some());
+            let disc = build_discoveries(config.dexes, "k", chain);
+            assert_eq!(
+                disc.iter().filter(|d| matches!(d, AnyDiscovery::Algebra(_))).count(),
+                expected, "{:?}", chain
+            );
+        }
     }
 
     #[test]

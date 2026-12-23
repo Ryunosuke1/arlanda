@@ -131,6 +131,13 @@ fn swap_solidly_sentinel() -> Address { sentinel(24) }
 /// swapExactTokensForTokens, only the SupportingFeeOnTransfer form with a
 /// referrer arg. One sentinel, amountIn == 0 -> dynamic.
 fn swap_camelot_v2_sentinel() -> Address { sentinel(25) }
+/// Algebra CL swap (QuickSwap V3 / Camelot V3 / KittenSwap / nest): the
+/// venue SwapRouter's exactInputSingle carries no fee/tickSpacing pool
+/// key; Integral-with-deployer venues (KittenSwap) insert a deployer
+/// address. One sentinel, amountIn == 0 -> dynamic. Data:
+/// (router, tokenIn, tokenOut, deployer, hasDeployer, amountIn, deadline).
+/// Dragon Kind 15 carries the same payload bytes.
+pub fn swap_algebra_sentinel() -> Address { sentinel(26) }
 
 /// V4 PoolKey components needed to encode a swap, keyed by the pool's synthetic id.
 #[derive(Clone)]
@@ -224,6 +231,16 @@ pub struct PoolExec {
     /// Solidly execution: (router, factory, route_with_factory) for THIS
     /// pool's fork. Router `None` inside = unknown, leg skipped.
     pub solidly: Option<(Option<Address>, Option<Address>, bool)>,
+    /// Algebra execution: venue SwapRouter + deployer param (`Some` iff
+    /// the router params carry a deployer field, KittenSwap-style).
+    pub algebra: Option<AlgebraExec>,
+}
+
+/// Algebra execution metadata (see `swap_algebra_sentinel`).
+#[derive(Clone, Copy)]
+pub struct AlgebraExec {
+    pub router: Address,
+    pub deployer: Option<Address>,
 }
 
 fn sky_pair_key(a: Address, b: Address) -> (Address, Address) { if a <= b { (a, b) } else { (b, a) } }
@@ -293,6 +310,17 @@ pub fn build_pool_exec(pools: &[AnyPool]) -> HashMap<Address, PoolExec> {
                             pool_key_fee: p.pool_key_fee,
                             parameters: p.parameters,
                         }),
+                        ..Default::default()
+                    });
+                }
+            }
+            AnyPool::Algebra(p) => {
+                // Router unknown -> no exec entry: encode fails closed
+                // rather than hitting a sibling venue's router.
+                if let Some(router) = p.router() {
+                    m.insert(p.id(), PoolExec {
+                        router: Some(router),
+                        algebra: Some(AlgebraExec { router, deployer: p.deployer }),
                         ..Default::default()
                     });
                 }
@@ -561,6 +589,28 @@ pub fn enc_infinity(
         amount_in.unwrap_or(U256::ZERO),
     ).abi_encode_params();
     IArbitrageRouter::Call3 { target: swap_infinity_sentinel(), data: data.into() }
+}
+
+/// Algebra CL leg. Calldata mirrors the router's `_execAlgebraSwap`
+/// decode: `(router, tokenIn, tokenOut, deployer, hasDeployer, amountIn,
+/// deadline)`; `amount_in = None` -> 0 = dynamic (full balance).
+pub fn enc_algebra(
+    exec: &AlgebraExec,
+    token_in: Address,
+    token_out: Address,
+    amount_in: Option<U256>,
+    deadline: u64,
+) -> IArbitrageRouter::Call3 {
+    let data: Vec<u8> = (
+        exec.router,
+        token_in,
+        token_out,
+        exec.deployer.unwrap_or(Address::ZERO),
+        exec.deployer.is_some(),
+        amount_in.unwrap_or(U256::ZERO),
+        U256::from(deadline),
+    ).abi_encode_params();
+    IArbitrageRouter::Call3 { target: swap_algebra_sentinel(), data: data.into() }
 }
 
 fn enc_v4(key: &V4Key, token_in: Address, amount_in: U256, v4_pm: Address) -> IArbitrageRouter::Call3 {
@@ -849,6 +899,15 @@ impl ExecContext {
                         None => tracing::debug!("encode_cycle: Infinity pool {:?} missing exec (no Vault for chain?)", leg.pool_id),
                     }
                 }
+                // Algebra CL — venue SwapRouter exactInputSingle, no pool
+                // key (sentinel 26), same fixed/dynamic rule as Fluid.
+                DexType::Algebra => {
+                    let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
+                    match exec.algebra {
+                        Some(a) => calls.push(enc_algebra(&a, token_in, token_out, amt, block_deadline)),
+                        None => tracing::debug!("encode_cycle: Algebra pool {:?} missing exec (router unknown?)", leg.pool_id),
+                    }
+                }
                 _ => {
                     let swap_data: Vec<u8> = (token_in, token_out, leg.amount_in, leg.amount_out).abi_encode_params();
                     calls.push(IArbitrageRouter::Call3 { target: leg.pool_id, data: swap_data.into() });
@@ -962,6 +1021,10 @@ impl ExecContext {
                     DexType::PancakeInfinity => match exec.infinity {
                         Some(p) => calls.push(enc_infinity(&p, token_in, Some(leg.amount_in))),
                         None => tracing::debug!("encode_merged: Infinity missing exec"),
+                    },
+                    DexType::Algebra => match exec.algebra {
+                        Some(a) => calls.push(enc_algebra(&a, token_in, token_out, Some(leg.amount_in), block_deadline)),
+                        None => tracing::debug!("encode_merged: Algebra missing exec"),
                     },
                     DexType::VelodromeV2Volatile | DexType::VelodromeV2Stable => {
                         let stable = matches!(dex_type, DexType::VelodromeV2Stable);
@@ -1771,7 +1834,7 @@ pub fn dragon_init_code_from_artifact(artifact_path: &str, chain: Chain) -> Resu
 /// 3 Solidly (original Route), 4 LiquidityBook, 5 Fluid, 6 InfinityCLAMM,
 /// 7 Aave, 8 RocketRETH, 9 SolidlyVelo (Velodrome Route, data=factory),
 /// 10 Curve, 11 Balancer, 12 V3Router02 (no-deadline params),
-/// 13 Slipstream/Ramses tickSpacing, 14 CamelotV2. Kinds 5-8
+/// 13 Slipstream/Ramses tickSpacing, 14 CamelotV2, 15 Algebra. Kinds 5-8
 /// and 10-11 carry the same sentinel payload bytes as the
 /// ArbitrageRouter legs (dynamic amount).
 pub fn encode_dragon_cycle_calldata(
@@ -1962,6 +2025,14 @@ pub fn encode_dragon_cycle_calldata(
                         }
                     }
                     _ => return None,
+                }
+            }
+            DexType::Algebra => {
+                let exec = pool_exec.get(&leg.pool_id).and_then(|e| e.algebra)?;
+                let call = enc_algebra(&exec, token_in, token_out, None, deadline);
+                IDragonArbExecutor::DragonLeg {
+                    kind: 15, router: exec.router, tokenIn: token_in, tokenOut: token_out,
+                    fee: zero24, data: call.data,
                 }
             }
             _ => return None,

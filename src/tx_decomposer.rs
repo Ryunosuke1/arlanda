@@ -630,7 +630,8 @@ pub fn estimate_cycle_gas(
         let dex = pool_info.get(&leg.pool_id).map(|&(d, _)| d).unwrap_or(DexType::UniswapV2);
         gas += match dex {
             DexType::UniswapV2 => g_v2,
-            DexType::UniswapV3 | DexType::VelodromeSlipstream => g_v3,
+            // Algebra router swap is V3-shaped work (CL swap + plugin fee).
+            DexType::UniswapV3 | DexType::VelodromeSlipstream | DexType::Algebra => g_v3,
             DexType::UniswapV4 => g_v4,
             DexType::LiquidityBook => g_lb,
             DexType::Fluid => g_fluid,

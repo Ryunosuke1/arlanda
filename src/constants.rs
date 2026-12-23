@@ -2,6 +2,7 @@ use alloy::primitives::{address, Address};
 use std::collections::HashSet;
 use crate::engine::Chain;
 use crate::registry::{DexEntry, DexFamily};
+use crate::pools::AlgebraVariant;
 
 /// Configuration for a specific blockchain network.
 #[derive(Debug, Clone, Copy)]
@@ -22,6 +23,45 @@ pub struct ChainConfig {
     /// `subgraph_id`. Built into discoveries by [`crate::registry::build_discoveries`].
     pub dexes: &'static [DexEntry],
 }
+
+// --- Algebra venues (QuickSwap V3 / Camelot V3 / THENA Fusion /
+// KittenSwap / nest) ---
+// Algebra is a non-standard CL family (no fee-tier pool key, globalState
+// instead of slot0, dynamic/directional fee) that mid-tier arb bots
+// generally skip — exactly the long tail Arlanda covers. All addresses
+// verified on-chain 2026-12-23: pool `factory()` matches, quoter
+// `factory()` matches + live quotes both directions, router `factory()`
+// matches + exactInputSingle selector present in bytecode (classic
+// 0xbc651188; KittenSwap Integral-with-deployer 0x1679c792).
+/// QuickSwap V3 (Algebra classic) factory on Polygon.
+pub const POLYGON_QUICKSWAP_V3_FACTORY: Address = address!("411b0fAcC3489691f28ad58c47006AF5E3Ab3A28");
+/// QuickSwap V3 quoter (flat quoteExactInputSingle -> (amountOut, fee)).
+pub const POLYGON_QUICKSWAP_V3_QUOTER: Address = address!("a15F0D7377B2A0C0c10db057f641beD21028FC89");
+/// QuickSwap V3 SwapRouter (classic exactInputSingle, no deployer).
+pub const POLYGON_QUICKSWAP_V3_ROUTER: Address = address!("f5b509bB0909a69B1c207E495f687a596C168E12");
+/// Camelot V3 (Algebra, directional fee) factory on Arbitrum.
+pub const ARB_CAMELOT_V3_FACTORY: Address = address!("1a3c9B1d2F0529D97f2afC5136Cc23e58f1FD35B");
+/// Camelot V3 quoter (flat classic form despite 8-word globalState).
+pub const ARB_CAMELOT_V3_QUOTER: Address = address!("0Fc73040b26E9bC8514fA028D998E73A254Fa76E");
+/// Camelot V3 SwapRouter (classic exactInputSingle, no deployer).
+pub const ARB_CAMELOT_V3_ROUTER: Address = address!("1F721E2E82F6676FCE4eA07A5958cF098D339e18");
+/// THENA Fusion (Algebra classic) factory on BSC — verified via pool
+/// `factory()`. Quoter/router NOT yet identified (official docs carry no
+/// contracts page; not found 2026-12-23), so the entry is quoter-less
+/// and skipped until the periphery is wired.
+pub const BSC_THENA_FUSION_FACTORY: Address = address!("306f06c147f064a010530292a1eb6737c3e378e4");
+/// nest (Algebra Integral) factory on HyperEVM (proxy; official docs).
+pub const HYPEREVM_NEST_FACTORY: Address = address!("F77Bd082c627aA54591cF2f2EaA811fd1AB3b1F3");
+/// nest QuoterV2 (struct params WITHOUT deployer, 6-word return).
+pub const HYPEREVM_NEST_QUOTER_V2: Address = address!("Bea20609A4772311c5b81F814Cd4f9ECaEF5DFAd");
+/// nest SwapRouter (classic exactInputSingle, no deployer).
+pub const HYPEREVM_NEST_ROUTER: Address = address!("aA26B8e5Cadd04430c32787eCC3AA325e99681e9");
+/// KittenSwap Algebra (Integral) factory on HyperEVM.
+pub const HYPEREVM_KITTENSWAP_FACTORY: Address = address!("5f95E92c338e6453111Fc55ee66D4AafccE661A7");
+/// KittenSwap QuoterV2 (struct params WITH deployer = address(0)).
+pub const HYPEREVM_KITTENSWAP_QUOTER_V2: Address = address!("c58874216AFe47779ADED27B8AAd77E8Bd6eBEBb");
+/// KittenSwap SwapRouter (Integral exactInputSingle with deployer).
+pub const HYPEREVM_KITTENSWAP_ROUTER: Address = address!("4e73E421480a7E0C24fB3c11019254edE194f736");
 
 // --- Batch-2 venues: Fluid DEX / PancakeSwap Infinity / Aero Slipstream ---
 // All addresses verified on-chain 2026-12-15 (code existence + live
@@ -253,6 +293,12 @@ pub const ARBITRUM_CONFIG: ChainConfig = ChainConfig {
         DexEntry::curve_onchain("curve_stableswap_ng", ARB_CURVE_STABLE_FACTORY),
         DexEntry::curve_twocrypto_onchain("curve_twocrypto_ng", CURVE_TWOCRYPTO_NG_FACTORY),
         DexEntry::curve_crypto_onchain("curve_tricrypto_ng", ARB_CURVE_TRICRYPTO_FACTORY),
+        // Camelot V3 — Algebra CL with direction-dependent dynamic fee
+        // (feeZto/feeOtz, ~$1.06M/day). GT enumeration + factory
+        // verification. (Camelot AMMv4 is a separate deployment, not
+        // this entry.)
+        DexEntry::algebra_gt("camelot_v3", "arbitrum/camelot-v3", ARB_CAMELOT_V3_FACTORY, Some(ARB_CAMELOT_V3_QUOTER), AlgebraVariant::DirectionalFee, None)
+            .with_router(ARB_CAMELOT_V3_ROUTER),
     ],
 };
 
@@ -815,6 +861,11 @@ pub const POLYGON_CONFIG: ChainConfig = ChainConfig {
         // 2026-12-15 once a public archive getLogs endpoint was verified —
         // see the endpoint note above).
         DexEntry::onchain_v4("uniswap_v4", POLYGON_V4_POOL_MANAGER, POLYGON_V4_FROM_BLOCK),
+        // QuickSwap V3 — Algebra classic CL (Polygon's main Algebra
+        // venue, ~$2.66M/day). GT enumeration + factory verification;
+        // dynamic fee read from globalState, exact quotes via quoter.
+        DexEntry::algebra_gt("quickswap_v3", "polygon_pos/quickswap_v3", POLYGON_QUICKSWAP_V3_FACTORY, Some(POLYGON_QUICKSWAP_V3_QUOTER), AlgebraVariant::Classic, None)
+            .with_router(POLYGON_QUICKSWAP_V3_ROUTER),
         // Ramses CL (RamsesX) — factory verified 2026-12-22 via the top
         // pool's `factory()` (USDC.e/USDC ts=1, fee=14) and archive
         // `eth_getCode` first-code block; GeckoTerminal lists 6 pools
@@ -1471,6 +1522,15 @@ pub const HYPEREVM_CONFIG: ChainConfig = ChainConfig {
         // router form — see header comment.
         DexEntry::onchain_v2("hyperswap_v2", HYPEREVM_HYPERSWAP_V2_FACTORY)
             .with_router(HYPEREVM_HYPERSWAP_V2_ROUTER),
+        // nest + KittenSwap — Algebra Integral CL venues (combined TVL
+        // ~$21.8M at wiring). Both GT-enumerated + factory-verified;
+        // nest periphery has no deployer param, KittenSwap's carries
+        // deployer = address(0). NOTE: GT slug is kittenswap-algebra;
+        // kittenswap-v3 is the deprecated slot0-style CL, not Algebra.
+        DexEntry::algebra_gt("nest", "hyperevm/nest", HYPEREVM_NEST_FACTORY, Some(HYPEREVM_NEST_QUOTER_V2), AlgebraVariant::Integral, None)
+            .with_router(HYPEREVM_NEST_ROUTER),
+        DexEntry::algebra_gt("kittenswap_algebra", "hyperevm/kittenswap-algebra", HYPEREVM_KITTENSWAP_FACTORY, Some(HYPEREVM_KITTENSWAP_QUOTER_V2), AlgebraVariant::Integral, Some(Address::ZERO))
+            .with_router(HYPEREVM_KITTENSWAP_ROUTER),
         // Uniswap V3 — official deployment, long-tail on this chain.
         // GeckoTerminal lists NO uniswap dex for hyperevm (dexes list
         // checked 2026-12-22; both slug guesses 404) and no WHYPE/USDC
@@ -1667,6 +1727,12 @@ pub const BSC_CONFIG: ChainConfig = ChainConfig {
         DexEntry::pancake_infinity("pancakeswap_infinity_cl", PANCAKE_INFINITY_CL_POOL_MANAGER, PANCAKE_INFINITY_CL_QUOTER, BSC_PANCAKE_INFINITY_FROM_BLOCK),
         // Fluid DEX T1 — resolver enumeration + estimateSwapIn quotes.
         DexEntry::fluid("fluid_dex", FLUID_DEX_RESERVES_RESOLVER),
+        // THENA Fusion — Algebra classic CL (~$180k/day). Factory
+        // verified via pool factory(); quoter/router NOT yet identified
+        // (2026-12-23), so quoter-less = skipped, row documents the
+        // venue (same policy as HyperEVM Ramses). Wire periphery once
+        // verified on-chain.
+        DexEntry::algebra_gt("thena_fusion", "bsc/thena-fusion", BSC_THENA_FUSION_FACTORY, None, AlgebraVariant::Classic, None),
     ],
 };
 
