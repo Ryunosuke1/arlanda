@@ -47,6 +47,37 @@ interface ICamelotV2Router {
     ) external;
 }
 
+/// Algebra SwapRouter, classic params (QuickSwap V3 / Camelot V3 / nest):
+/// no fee/tickSpacing pool key. Selector 0xbc651188.
+interface IAlgebraRouter {
+    struct ExactInputSingleParams {
+        address tokenIn;
+        address tokenOut;
+        address recipient;
+        uint256 deadline;
+        uint256 amountIn;
+        uint256 amountOutMinimum;
+        uint160 limitSqrtPrice;
+    }
+    function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
+}
+
+/// Algebra Integral SwapRouter with deployer in params (KittenSwap).
+/// Selector 0x1679c792.
+interface IAlgebraRouterIntegral {
+    struct ExactInputSingleParams {
+        address tokenIn;
+        address tokenOut;
+        address deployer;
+        address recipient;
+        uint256 deadline;
+        uint256 amountIn;
+        uint256 amountOutMinimum;
+        uint160 limitSqrtPrice;
+    }
+    function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
+}
+
 /// KLAYswap (Ozys) exchange/pool (KSLP). Custom AMM — NOT a Uniswap router.
 /// `exchangePos(token, amount)` is an exact-INPUT sell: `token` is the input
 /// token, output (the other side) is sent to msg.sender, net of fee. It is
@@ -288,7 +319,8 @@ contract DragonArbExecutor is LiquidityBookLeg {
         Balancer,    // 11: data = sentinel payload (vault, poolId, tokenIn, tokenOut, amountIn, deadline)
         V3Router02,  // 12: Uniswap SwapRouter02 (no deadline in params)
         Slipstream,  // 13: tickSpacing-keyed exactInputSingle w/ deadline; fee = tickSpacing (uint24 cast)
-        CamelotV2    // 14: Camelot-style V2 (HyperSwap); SupportingFeeOnTransfer form, referrer = address(0)
+        CamelotV2,   // 14: Camelot-style V2 (HyperSwap); SupportingFeeOnTransfer form, referrer = address(0)
+        Algebra      // 15: Algebra CL; data = sentinel-26 payload (router, tokenIn, tokenOut, deployer, hasDeployer, amountIn, deadline)
     }
 
     /// A swap leg. For V2/V3: `router` is the DEX router, `tokenIn`/`tokenOut`
@@ -490,6 +522,7 @@ contract DragonArbExecutor is LiquidityBookLeg {
             if (leg.kind == Kind.RocketRETH) { _execRocketReth(leg.data); continue; }
             if (leg.kind == Kind.Curve) { _execCurve(leg.data, leg.fee != 0); continue; }
             if (leg.kind == Kind.Balancer) { _execBalancer(leg.data); continue; }
+            if (leg.kind == Kind.Algebra) { _execAlgebraSwap(leg.data); continue; }
 
             if (leg.kind == Kind.KlaySwap) {
                 // KLAYswap: call the pool (leg.router) directly. The native-KAIA
@@ -576,6 +609,46 @@ contract DragonArbExecutor is LiquidityBookLeg {
                 path[1] = leg.tokenOut;
                 IUniswapV2Router(leg.router).swapExactTokensForTokens(amountIn, 0, path, address(this), deadline);
             }
+        }
+    }
+
+    /// Algebra CL swap. data: (router, tokenIn, tokenOut, deployer,
+    /// hasDeployer, amountIn, deadline) — ArbitrageRouter sentinel-26
+    /// payload; amountIn == 0 -> dynamic full balance.
+    function _execAlgebraSwap(bytes memory data) internal {
+        (address router, address tokenIn, address tokenOut, address deployer,
+            bool hasDeployer, uint256 amountIn, uint256 deadline) =
+            abi.decode(data, (address, address, address, address, bool, uint256, uint256));
+        if (amountIn == 0) {
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IERC20(tokenIn).forceApprove(router, amountIn);
+        if (hasDeployer) {
+            IAlgebraRouterIntegral(router).exactInputSingle(
+                IAlgebraRouterIntegral.ExactInputSingleParams({
+                    tokenIn: tokenIn,
+                    tokenOut: tokenOut,
+                    deployer: deployer,
+                    recipient: address(this),
+                    deadline: deadline,
+                    amountIn: amountIn,
+                    amountOutMinimum: 0,
+                    limitSqrtPrice: 0
+                })
+            );
+        } else {
+            IAlgebraRouter(router).exactInputSingle(
+                IAlgebraRouter.ExactInputSingleParams({
+                    tokenIn: tokenIn,
+                    tokenOut: tokenOut,
+                    recipient: address(this),
+                    deadline: deadline,
+                    amountIn: amountIn,
+                    amountOutMinimum: 0,
+                    limitSqrtPrice: 0
+                })
+            );
         }
     }
 

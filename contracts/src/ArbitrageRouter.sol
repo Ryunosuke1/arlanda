@@ -15,7 +15,8 @@ import {IUnlockCallback} from "@uniswap/v4-core/src/interfaces/callback/IUnlockC
 import {Currency} from "@uniswap/v4-core/src/types/Currency.sol";
 import {BalanceDelta} from "@uniswap/v4-core/src/types/BalanceDelta.sol";
 import {PoolKey} from "@uniswap/v4-core/src/types/PoolKey.sol";
-import {SwapParams as V4SwapParams} from "@uniswap/v4-core/src/types/PoolOperation.sol";
+// NOTE: the pinned v4-core submodule has no types/PoolOperation.sol;
+// SwapParams lives inside IPoolManager there (identical ABI shape).
 import {IERC20} from "@openzeppelin/contracts/interfaces/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {Call3, IArbitrageRouter} from "./interfaces/IArbitrageRouter.sol";
@@ -59,6 +60,38 @@ interface ICamelotV2Router {
         address referrer,
         uint256 deadline
     ) external;
+}
+
+/// Algebra SwapRouter, classic params (QuickSwap V3 / Camelot V3 / nest):
+/// NO fee/tickSpacing pool key (one pool per pair, dynamic fee), deadline
+/// included. Selector 0xbc651188, bytecode-verified 2026-12-23.
+interface IAlgebraRouter {
+    struct ExactInputSingleParams {
+        address tokenIn;
+        address tokenOut;
+        address recipient;
+        uint256 deadline;
+        uint256 amountIn;
+        uint256 amountOutMinimum;
+        uint160 limitSqrtPrice;
+    }
+    function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
+}
+
+/// Algebra Integral SwapRouter with deployer in params (KittenSwap;
+/// deployer = address(0) there). Selector 0x1679c792.
+interface IAlgebraRouterIntegral {
+    struct ExactInputSingleParams {
+        address tokenIn;
+        address tokenOut;
+        address deployer;
+        address recipient;
+        uint256 deadline;
+        uint256 amountIn;
+        uint256 amountOutMinimum;
+        uint160 limitSqrtPrice;
+    }
+    function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
 }
 
 /// Balancer V2 Vault — single-pool swap entry point. `assetIn`/`assetOut` are
@@ -394,6 +427,15 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
     /// (router, tokenIn, tokenOut, amountIn, deadline);
     /// amountIn == 0 -> dynamic full balance; referrer = address(0).
     address constant SWAP_CAMELOT_V2 = address(uint160(25));
+    /// Sentinel: Algebra CL swap (QuickSwap V3 / Camelot V3 / KittenSwap /
+    /// nest). `data` = (router, tokenIn, tokenOut, deployer, hasDeployer,
+    /// amountIn, deadline); amountIn == 0 -> dynamic full balance.
+    /// hasDeployer selects the Integral params shape. Added 2026-12-23.
+    /// NOTE: deployed routers predating this branch fall through to
+    /// _execExternal on address(26) and revert — whole-cycle validation
+    /// filters such cycles, never a silent mis-execution. Redeploy
+    /// required before live Algebra legs.
+    address constant SWAP_ALGEBRA = address(uint160(26));
     /// Transient-storage slot holding the Infinity Vault expected to call
     /// `lockAcquired` (set immediately before `vault.lock`, cleared in the
     /// callback). Authenticates the callback without a constructor arg.
@@ -526,6 +568,8 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
                 _execSolidlySwap(calls[i].data);
             } else if (calls[i].target == SWAP_CAMELOT_V2) {
                 _execCamelotV2Swap(calls[i].data);
+            } else if (calls[i].target == SWAP_ALGEBRA) {
+                _execAlgebraSwap(calls[i].data);
             } else if (calls[i].target == SWAP_LIQUIDITY_BOOK) {
                 _execLiquidityBookSwap(calls[i].data);
             } else {
@@ -615,9 +659,9 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
     function _execV4Swap(bytes memory callData) internal {
         (
             PoolKey memory key,
-            V4SwapParams memory params,
+            IPoolManager.SwapParams memory params,
             bytes memory hookData
-        ) = abi.decode(callData, (PoolKey, V4SwapParams, bytes));
+        ) = abi.decode(callData, (PoolKey, IPoolManager.SwapParams, bytes));
 
         // Credit sentinel: amountSpecified == 0 means "swap the full current
         // balance of the input token" (the previous leg's output, take()'n to this
@@ -778,6 +822,47 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
         path[1] = tokenOut;
         ICamelotV2Router(router).swapExactTokensForTokensSupportingFeeOnTransferTokens(
             amountIn, 0, path, address(this), address(0), deadline);
+    }
+
+    /// Algebra CL swap (sentinel 26). data: (router, tokenIn, tokenOut,
+    /// deployer, hasDeployer, amountIn, deadline); amountIn == 0 ->
+    /// dynamic full balance. limitSqrtPrice 0 = no limit (Algebra
+    /// convention, quoter-verified).
+    function _execAlgebraSwap(bytes memory data) internal {
+        (address router, address tokenIn, address tokenOut, address deployer,
+            bool hasDeployer, uint256 amountIn, uint256 deadline) =
+            abi.decode(data, (address, address, address, address, bool, uint256, uint256));
+        if (amountIn == 0) {
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IERC20(tokenIn).forceApprove(router, amountIn);
+        if (hasDeployer) {
+            IAlgebraRouterIntegral(router).exactInputSingle(
+                IAlgebraRouterIntegral.ExactInputSingleParams({
+                    tokenIn: tokenIn,
+                    tokenOut: tokenOut,
+                    deployer: deployer,
+                    recipient: address(this),
+                    deadline: deadline,
+                    amountIn: amountIn,
+                    amountOutMinimum: 0,
+                    limitSqrtPrice: 0
+                })
+            );
+        } else {
+            IAlgebraRouter(router).exactInputSingle(
+                IAlgebraRouter.ExactInputSingleParams({
+                    tokenIn: tokenIn,
+                    tokenOut: tokenOut,
+                    recipient: address(this),
+                    deadline: deadline,
+                    amountIn: amountIn,
+                    amountOutMinimum: 0,
+                    limitSqrtPrice: 0
+                })
+            );
+        }
     }
 
     /// Execute a Velodrome Slipstream (CL) swap via its SwapRouter's

@@ -69,6 +69,7 @@ fn parse_chain(s: &str) -> Chain {
         "fraxtal" | "252" => Chain::Fraxtal,
         "robinhood" | "4663" => Chain::Robinhood,
         "polygon" | "137" => Chain::Polygon,
+        "bsc" | "56" => Chain::Bsc,
         other => panic!("unsupported CHAIN {other}"),
     }
 }

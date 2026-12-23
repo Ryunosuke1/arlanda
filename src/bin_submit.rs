@@ -630,7 +630,16 @@ pub(crate) fn cycle_to_legs(
                     _ => return None,
                 }
             }
-            _ => return None, // executor handles V2/V3/KLAYswap/Solidly/LB/Fluid/Infinity/Aave/Rocket
+            // Algebra CL: kind 15, data = sentinel-26 payload (dynamic amt).
+            DexType::Algebra => {
+                let exec = pool_exec.get(&leg.pool_id).and_then(|e| e.algebra)?;
+                let call = arlanda::executor::enc_algebra(&exec, token_in, token_out, None, u64::MAX);
+                IDragonArbExecutor::Leg {
+                    kind: 15, router: exec.router, tokenIn: token_in, tokenOut: token_out,
+                    fee: alloy::primitives::Uint::<24, 1>::ZERO, data: call.data,
+                }
+            }
+            _ => return None, // executor handles V2/V3/KLAYswap/Solidly/LB/Fluid/Infinity/Aave/Rocket/Algebra
         };
         legs.push(kaia_leg);
     }

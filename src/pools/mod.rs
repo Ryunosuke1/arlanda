@@ -24,6 +24,7 @@ pub mod liquidity_book;
 pub mod fluid;
 pub mod pancake_infinity;
 pub mod linear;
+pub mod algebra;
 
 pub use curve::CurvePool;
 pub use identity::IdentityPool;
@@ -46,3 +47,4 @@ pub use liquidity_book::LiquidityBookPool;
 pub use fluid::FluidPool;
 pub use pancake_infinity::PancakeInfinityPool;
 pub use linear::{LinearPool, LinearKind, LinearRateSource};
+pub use algebra::{AlgebraPool, AlgebraVariant};
