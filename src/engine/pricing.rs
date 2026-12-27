@@ -188,6 +188,8 @@ pub(super) fn passes_liquidity_floor(pool: &AnyPool, min_v3: u128, min_v4: u128,
         AnyPool::UniswapV3(v3) => v3.liquidity >= min_v3,
         AnyPool::UniswapV4(v4) => v4.liquidity >= min_v4,
         AnyPool::PancakeInfinity(p) => p.liquidity >= min_v4,
+        // Algebra CL liquidity is V3-scale active liquidity.
+        AnyPool::Algebra(p) => p.inner.liquidity >= min_v3,
         AnyPool::IziSwap(p) => p.liquidity >= min_v3,
         // Liquidity Book: the active-bin spot is exact, but a dust pool's
         // active id can sit far from market (stale one-sided bins), which
