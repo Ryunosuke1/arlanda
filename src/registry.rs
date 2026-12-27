@@ -887,6 +887,37 @@ mod tests {
         assert!(build_discoveries(&[], "k", Chain::Ethereum).is_empty());
     }
 
+    // Rootstock (EVM-compatible Bitcoin sidechain): Uniswap V3 + SushiSwap
+    // V3 are GeckoTerminal-seeded (public RPCs cannot serve wide
+    // eth_getLogs), SushiSwap V2 enumerates on-chain. All three entries
+    // must build discoveries with quoter+router wired.
+    #[test]
+    fn rootstock_config_yields_gt_v3_and_onchain_v2() {
+        let config = &crate::constants::ROOTSTOCK_CONFIG;
+        assert_eq!(config.dexes.len(), 3);
+        for d in config.dexes {
+            assert!(d.factory.is_some_and(|f| !f.is_zero()), "{}", d.name);
+            assert!(d.router.is_some_and(|r| !r.is_zero()), "{}", d.name);
+        }
+        let disc = build_discoveries(config.dexes, "k", Chain::Rootstock);
+        assert_eq!(disc.len(), 3);
+        assert!(matches!(disc[0], AnyDiscovery::GeckoTerminalV3(_)));
+        assert!(matches!(disc[1], AnyDiscovery::GeckoTerminalV3(_)));
+        assert!(matches!(disc[2], AnyDiscovery::UniswapV2Factory(_)));
+        // weth/usdc slots are WRBTC / USDT0, and the per-chain router
+        // fallbacks point at this chain's deployments, not mainnet's.
+        assert_eq!(config.weth, crate::constants::ROOTSTOCK_WRBTC);
+        assert_eq!(config.usdc, crate::constants::ROOTSTOCK_USDT0);
+        assert_eq!(
+            crate::constants::uniswap_v3_router(Chain::Rootstock),
+            crate::constants::ROOTSTOCK_UNISWAP_V3_ROUTER02
+        );
+        assert_eq!(
+            crate::constants::uniswap_v2_router(Chain::Rootstock),
+            crate::constants::ROOTSTOCK_SUSHI_V2_ROUTER
+        );
+    }
+
     // Parity guards: the real chain configs must produce the same discovery set
     // the old hardcoded wiring did (env vars unset → defaults from subgraph ids).
     #[test]

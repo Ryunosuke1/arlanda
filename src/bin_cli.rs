@@ -50,6 +50,7 @@ pub(crate) fn parse_chain() -> Chain {
             "plasma" | "9745" => Chain::Plasma,
             "hyperevm" | "hyperliquid" | "999" => Chain::HyperEvm,
             "fraxtal" | "252" => Chain::Fraxtal,
+            "rootstock" | "rsk" | "30" => Chain::Rootstock,
             _ => Chain::Ethereum,
         })
         .unwrap_or(Chain::Ethereum)

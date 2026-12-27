@@ -2594,6 +2594,69 @@ pub const FRAXTAL_CONFIG: ChainConfig = ChainConfig {
     ],
 };
 
+// --- Rootstock mainnet (chain id 30) ---
+// Bitcoin sidechain, RBTC gas (head ~9.53M, gas price ~26M wei at wiring).
+// EVM-compatible, so the existing V2/V3 legs apply unchanged; flash
+// sourcing is the DEX flash swap itself (V3 pool `flash`, V2 pair
+// `swap` with data), no lending-protocol flash needed. Addresses from
+// official sources, verified on-chain 2026-12-27 (code presence,
+// quoter/router `factory()` + `WETH9()`/`WETH()` read-backs, top-pool
+// `factory()` read-backs, token symbol/decimals):
+// - WRBTC / USDT0 / DOC / USDRIF / RIF: dev.rootstock.io contract-address
+//   table (full addresses cross-checked against the table's prefixes and
+//   on-chain symbol/decimals; USDT0 6 dec, the rest 18).
+// - Uniswap V3: canonical deployment recognised by Uniswap governance
+//   proposal #56 (GFX Labs deployer, Oku Trade frontend).
+// - SushiSwap V2/V3: docs.sushi.com cpAMM/clAMM deployment tables.
+// Discovery: `eth_getLogs` is unusable on the public RPCs (public-node
+// returns method-not-available; dRPC free caps ranges at 100 blocks
+// against a 9.5M-block history), so both V3 venues are
+// GeckoTerminal-seeded (`rootstock/oku-trade-rootstock`,
+// `rootstock/sushiswap-v3-rootstock`) with on-chain factory verification,
+// like Monad/Plasma. Sushi V2 enumerates on-chain (`allPairsLength` = 5).
+// WoodSwap is NOT wired: its pools revert on `token0()` (non-standard
+// interface, 24h volume $0 at wiring) — needs its own family first.
+pub const ROOTSTOCK_WRBTC: Address = address!("542fDA317318eBF1d3DEAf76E0b632741A7e677d");
+pub const ROOTSTOCK_USDT0: Address = address!("779ded0c9e1022225f8e0630b35a9b54be713736");
+pub const ROOTSTOCK_UNISWAP_V3_FACTORY: Address = address!("aF37EC98A00FD63689CF3060BF3B6784E00caD82");
+pub const ROOTSTOCK_UNISWAP_V3_QUOTER_V2: Address = address!("b51727c996C68E60F598A923a5006853cd2fEB31");
+pub const ROOTSTOCK_UNISWAP_V3_ROUTER02: Address = address!("0B14ff67f0014046b4b99057Aec4509640b3947A");
+pub const ROOTSTOCK_SUSHI_V3_FACTORY: Address = address!("46B3fDF7b5CDe91Ac049936bF0bDb12c5d22202e");
+pub const ROOTSTOCK_SUSHI_V3_QUOTER_V2: Address = address!("e43ca1Dee3F0fc1e2df73A0745674545F11A59F5");
+pub const ROOTSTOCK_SUSHI_V3_ROUTER: Address = address!("1400feFD6F9b897970f00Df6237Ff2B8b27Dc82C");
+pub const ROOTSTOCK_SUSHI_V2_FACTORY: Address = address!("b45e53277a7e0f1d35f2a77160e91e25507f1763");
+pub const ROOTSTOCK_SUSHI_V2_ROUTER: Address = address!("9b3336186a38e1b6c21955d112dbb0343ee061ee");
+
+pub const ROOTSTOCK_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Rootstock,
+    weth: ROOTSTOCK_WRBTC,
+    usdc: ROOTSTOCK_USDT0,
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &[
+        "https://public-node.rsk.co",
+        "https://rootstock.drpc.org",
+    ],
+    dexes: &[
+        DexEntry::geckoterminal_v3(
+            "uniswap_v3",
+            "rootstock/oku-trade-rootstock",
+            ROOTSTOCK_UNISWAP_V3_FACTORY,
+            Some(ROOTSTOCK_UNISWAP_V3_QUOTER_V2),
+        )
+        .with_router(ROOTSTOCK_UNISWAP_V3_ROUTER02),
+        DexEntry::geckoterminal_v3(
+            "sushiswap_v3",
+            "rootstock/sushiswap-v3-rootstock",
+            ROOTSTOCK_SUSHI_V3_FACTORY,
+            Some(ROOTSTOCK_SUSHI_V3_QUOTER_V2),
+        )
+        .with_router(ROOTSTOCK_SUSHI_V3_ROUTER),
+        DexEntry::onchain_v2("sushiswap_v2", ROOTSTOCK_SUSHI_V2_FACTORY)
+            .with_router(ROOTSTOCK_SUSHI_V2_ROUTER),
+    ],
+};
+
 /// Get the configuration for a specific chain.
 pub fn get_config(chain: Chain) -> &'static ChainConfig {
     match chain {
@@ -2636,6 +2699,7 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Plasma => &PLASMA_CONFIG,
         Chain::HyperEvm => &HYPEREVM_CONFIG,
         Chain::Fraxtal => &FRAXTAL_CONFIG,
+        Chain::Rootstock => &ROOTSTOCK_CONFIG,
     }
 }
 
@@ -2712,6 +2776,9 @@ pub fn uniswap_v3_router(chain: Chain) -> Address {
         // factory()/WETH9() verified 2026-12-27). The canonical
         // 0x68b3…45 fallback is NOT a router on Monad.
         Chain::Monad => MONAD_UNISWAP_V3_ROUTER,
+        // Uniswap SwapRouter02 on Rootstock (governance proposal #56
+        // deployment; factory()/WETH9() verified on-chain 2026-12-27).
+        Chain::Rootstock => ROOTSTOCK_UNISWAP_V3_ROUTER02,
         _ => address!("68b3465833fb72a70ecdf485e0e4c7bd8665fc45"),
     }
 }
@@ -2738,6 +2805,10 @@ pub fn uniswap_v2_router(chain: Chain) -> Address {
         // encoding routes it via the Camelot V2 leg, see
         // `is_camelot_v2_router`).
         Chain::HyperEvm => HYPEREVM_HYPERSWAP_V2_ROUTER,
+        // SushiSwap V2 Router02 on Rootstock (docs.sushi.com cpAMM table;
+        // factory()/WETH() verified on-chain 2026-12-27). The canonical
+        // mainnet UniswapV2 router address is not a router on Rootstock.
+        Chain::Rootstock => ROOTSTOCK_SUSHI_V2_ROUTER,
         _ => UNISWAP_V2_ROUTER,
     }
 }

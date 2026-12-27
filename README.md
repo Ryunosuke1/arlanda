@@ -1,16 +1,21 @@
 # Arlanda
 
-Chain-agnostic (EVM + Cosmos), library-first **detection** engine for
+Chain-agnostic (EVM + Cosmos + non-EVM quote adapters), library-first **detection** engine for
 no-principal (flash-loan-backed) arbitrage across DEX venues. Goal:
 comprehensive dApp/chain coverage, fast (ms-class analytic tick), a complete
 library. **Monitor/simulation-only by default** — no private key is read and
 nothing is submitted unless an operator explicitly enables execution.
 
-Coverage: **203 DexEntry** registry entries across Ethereum, Arbitrum,
+Coverage: **206 DexEntry** registry entries across Ethereum, Arbitrum,
 Optimism, Base, Polygon, BSC, Avalanche, zkSync Era, Unichain, Monad, Ink,
 Soneium, Mantle, Sonic, Scroll, Linea, X Layer, Berachain, Kaia, Kava, Plasma,
-Tempo, Arc, Robinhood, Elysium, HyperEVM, Fraxtal, testnets (Sepolia family, BSC testnet,
-Fuji, Kairos, Amoy), and Cosmos (Osmosis, Neutron). Venue families include
+Tempo, Arc, Robinhood, Elysium, HyperEVM, Fraxtal, Rootstock, testnets (Sepolia family, BSC testnet,
+Fuji, Kairos, Amoy), and Cosmos (Osmosis, Neutron). Non-EVM quote/discovery
+adapters (`src/nonevm/`, read-only) cover Ekubo (Starknet), Cetus aggregator
+(Sui), SunSwap (Tron), and Rhea classic (NEAR), with Aptos documented pending
+a verified Thala lens address; TON/Cardano/XRPL are skipped (non-atomic
+execution models). Sei is EVM-compatible and tracked with the existing-leg
+batch, not duplicated in the non-EVM module. Venue families include
 Uniswap V2/V3/V4 and forks, Solidly/Velodrome/Aerodrome (+Slipstream),
 Curve (Stable/Twocrypto/Tricrypto/FXSwap), Balancer V2, Liquidity Book,
 Fluid DEX, PancakeSwap Infinity CLAMM, SyncSwap, iZiSwap, Maverick,
