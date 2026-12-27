@@ -103,6 +103,12 @@ pub enum DexFamily {
     /// `eth_getLogs` range cap makes an `Initialize` scan impractical
     /// (Monad: 100 blocks over a ~100M-block history).
     UniswapV4GeckoTerminal,
+    /// Velodrome/Aerodrome Slipstream CL discovered by GeckoTerminal pool
+    /// enumeration with on-chain `factory()` verification. Pools stay
+    /// UniswapV3-typed (tickSpacing-keyed quoter, dynamic fee, 6-word
+    /// slot0), matching the `onchain_slipstream` scan's pool shape.
+    /// `subgraph_id` carries the "network/dex" GeckoTerminal slugs.
+    SlipstreamGeckoTerminal,
     /// Balancer V2 weighted pools, discovered via the Vault's `PoolRegistered`
     /// event scan; `factory` carries the Vault address, `from_block` its deploy.
     Balancer,
@@ -281,6 +287,23 @@ impl DexEntry {
         Self {
             name, family: DexFamily::Algebra, subgraph_id: slug, quoter,
             router: None, env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: Some(variant), algebra_deployer: deployer,
+        }
+    }
+
+    /// GeckoTerminal-enumerated Slipstream CL discovery. `slug` is
+    /// "network/dex"; candidates are verified on-chain against `factory`
+    /// (the CLFactory). Attach the CL SwapRouter via `with_router`.
+    pub const fn geckoterminal_slipstream(
+        name: &'static str,
+        slug: &'static str,
+        factory: Address,
+        quoter: Address,
+    ) -> Self {
+        Self {
+            name, family: DexFamily::SlipstreamGeckoTerminal, subgraph_id: slug,
+            quoter: Some(quoter),
+            router: None, env_override: None, factory: Some(factory), from_block: 0,
+            quote_by_tick_spacing: true, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
         }
     }
 
@@ -531,13 +554,18 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
         // GeckoTerminal enumeration: `factory` carries the expected factory
         // for on-chain verification, not an enumeration source, so handle
         // before the factory branch. Needs a quoter for validation.
-        if dex.family == DexFamily::UniswapV3GeckoTerminal {
+        if dex.family == DexFamily::UniswapV3GeckoTerminal
+            || dex.family == DexFamily::SlipstreamGeckoTerminal
+        {
             match (dex.factory, dex.quoter, dex.subgraph_id.split_once('/')) {
                 (Some(factory), Some(quoter), Some((network, slug))) => {
                     tracing::info!("registry: {} (GeckoTerminal V3 {}/{}) discovery enabled", dex.name, network, slug);
                     let mut d = GeckoTerminalV3Discovery::new(network, slug, factory, quoter);
                     if let Some(r) = dex.router { d = d.with_router(r); }
                     if dex.quote_by_tick_spacing { d = d.with_quote_by_tick_spacing(); }
+                    if dex.family == DexFamily::SlipstreamGeckoTerminal {
+                        d = d.with_slipstream_slot0();
+                    }
                     out.push(AnyDiscovery::GeckoTerminalV3(d));
                 }
                 (_, None, _) => tracing::warn!("registry: {} (GeckoTerminal V3) skipped — no quoter set", dex.name),
@@ -817,7 +845,7 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                 continue;
             }
             DexFamily::Sky | DexFamily::Linear => unreachable!("Sky/Linear handled before the factory/subgraph split"),
-            DexFamily::UniswapV3GeckoTerminal | DexFamily::UniswapV4GeckoTerminal | DexFamily::Algebra => unreachable!("GeckoTerminal/Algebra handled before the factory/subgraph split"),
+            DexFamily::UniswapV3GeckoTerminal | DexFamily::UniswapV4GeckoTerminal | DexFamily::SlipstreamGeckoTerminal | DexFamily::Algebra => unreachable!("GeckoTerminal/Algebra handled before the factory/subgraph split"),
         };
         tracing::info!("registry: {} ({:?}) discovery enabled", dex.name, dex.family);
         out.push(disc);
@@ -944,6 +972,31 @@ mod tests {
         assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::GeckoTerminalV3(_))).count(), 3);
         assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::GeckoTerminalV4(_))).count(), 1);
         assert!(!disc.iter().any(|d| matches!(d, AnyDiscovery::UniswapV4Onchain(_))));
+    }
+
+    // Mantle/Linea/Soneium: V3 (and Soneium V4) venues are
+    // GeckoTerminal-enumerated — their PoolCreated/Initialize
+    // full-history scans did not finish in 10-15 min on public RPCs
+    // (2026-12-22). No UniswapV3Factory/UniswapV4Onchain scan may
+    // creep back into these configs.
+    #[test]
+    fn mantle_linea_soneium_use_geckoterminal_not_event_scans() {
+        let mantle = build_discoveries(crate::constants::MANTLE_CONFIG.dexes, "k", Chain::Mantle);
+        assert_eq!(mantle.iter().filter(|d| matches!(d, AnyDiscovery::GeckoTerminalV3(_))).count(), 4);
+        assert!(!mantle.iter().any(|d| matches!(d, AnyDiscovery::UniswapV3Factory(_))));
+
+        let linea = build_discoveries(crate::constants::LINEA_CONFIG.dexes, "k", Chain::Linea);
+        assert_eq!(linea.iter().filter(|d| matches!(d, AnyDiscovery::GeckoTerminalV3(_))).count(), 4);
+        assert!(!linea.iter().any(|d| matches!(d, AnyDiscovery::UniswapV3Factory(_))));
+
+        let soneium = build_discoveries(crate::constants::SONEIUM_CONFIG.dexes, "k", Chain::Soneium);
+        assert_eq!(soneium.iter().filter(|d| matches!(d, AnyDiscovery::GeckoTerminalV3(_))).count(), 1);
+        assert_eq!(soneium.iter().filter(|d| matches!(d, AnyDiscovery::GeckoTerminalV4(_))).count(), 1);
+        assert_eq!(soneium.iter().filter(|d| matches!(d, AnyDiscovery::SlipstreamOnchain(_))).count(), 1);
+        // Kyo V3 (#106) is the one deliberate bounded on-chain V3 scan on
+        // Soneium; the Uniswap V3/V4 venues stay GeckoTerminal-seeded.
+        assert_eq!(soneium.iter().filter(|d| matches!(d, AnyDiscovery::UniswapV3Factory(_))).count(), 1);
+        assert!(!soneium.iter().any(|d| matches!(d, AnyDiscovery::UniswapV4Onchain(_))));
     }
 
     // Ink: Velodrome V2 (Solidly factory) + Slipstream CL (on-chain

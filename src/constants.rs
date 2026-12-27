@@ -1950,18 +1950,27 @@ pub const MANTLE_CONFIG: ChainConfig = ChainConfig {
         "https://mantle.drpc.org",
         "wss://mantle.drpc.org",
     ],
+    // Discovery: GeckoTerminal enumeration + on-chain factory verification
+    // (same route as Monad). The previous PoolCreated full-history scans
+    // (from_block 5M-20M against a >100M head at 10k-block pages) did not
+    // finish within 10-15 min on public RPCs (measured 2026-12-22), so
+    // Mantle discovery never completed. GT slugs verified 2026-12-22:
+    // page-1 candidates' factory() matches each entry's factory (Oku
+    // enumerates the official Uniswap V3 deployment's pools; GT has no
+    // uniswap-v3-mantle dex). The *_FROM_BLOCK consts remain for a bounded
+    // onchain_v3 scan if full-history coverage is ever needed.
     dexes: &[
-        // Uniswap V3 (official GFX deployment) — on-chain PoolCreated
-        // scan + verified QuoterV2. No router wired: only the
-        // UniversalRouter address is published, SwapRouter unconfirmed.
-        DexEntry::onchain_v3("uniswap_v3", MANTLE_UNIV3_FACTORY, MANTLE_UNIV3_QUOTER_V2, MANTLE_UNIV3_FROM_BLOCK),
-        // Agni V3 — on-chain PoolCreated scan + verified QuoterV2/router.
-        DexEntry::onchain_v3("agni_v3", MANTLE_AGNI_V3_FACTORY, MANTLE_AGNI_V3_QUOTER_V2, MANTLE_AGNI_V3_FROM_BLOCK)
+        // Uniswap V3 (official GFX deployment) — GT-enumerated via Oku +
+        // verified QuoterV2. No router wired: only the UniversalRouter
+        // address is published, SwapRouter unconfirmed.
+        DexEntry::geckoterminal_v3("uniswap_v3", "mantle/oku-trade-mantle", MANTLE_UNIV3_FACTORY, Some(MANTLE_UNIV3_QUOTER_V2)),
+        // Agni V3 — GT-enumerated + verified QuoterV2/router.
+        DexEntry::geckoterminal_v3("agni_v3", "mantle/agni-finance", MANTLE_AGNI_V3_FACTORY, Some(MANTLE_AGNI_V3_QUOTER_V2))
             .with_router(MANTLE_AGNI_V3_ROUTER),
-        // FusionX V3 — on-chain PoolCreated scan + verified QuoterV2/router.
-        DexEntry::onchain_v3("fusionx_v3", MANTLE_FUSIONX_V3_FACTORY, MANTLE_FUSIONX_V3_QUOTER_V2, MANTLE_FUSIONX_V3_FROM_BLOCK)
+        // FusionX V3 — GT-enumerated + verified QuoterV2/router.
+        DexEntry::geckoterminal_v3("fusionx_v3", "mantle/fusionx-v3", MANTLE_FUSIONX_V3_FACTORY, Some(MANTLE_FUSIONX_V3_QUOTER_V2))
             .with_router(MANTLE_FUSIONX_V3_ROUTER),
-        DexEntry::onchain_v3("fluxion_v3", MANTLE_FLUXION_V3_FACTORY, MANTLE_FLUXION_V3_QUOTER_V2, MANTLE_FLUXION_V3_FROM_BLOCK)
+        DexEntry::geckoterminal_v3("fluxion_v3", "mantle/fluxion", MANTLE_FLUXION_V3_FACTORY, Some(MANTLE_FLUXION_V3_QUOTER_V2))
             .with_router(MANTLE_FLUXION_V3_ROUTER),
         // Merchant Moe Liquidity Book (V2.2 codebase; 198 pairs at wiring).
         DexEntry::liquidity_book("merchant_moe_lb", MERCHANT_MOE_LB_FACTORY, MERCHANT_MOE_LB_QUOTER)
@@ -2101,21 +2110,35 @@ pub const LINEA_CONFIG: ChainConfig = ChainConfig {
         "https://linea.drpc.org",
         "wss://linea.drpc.org",
     ],
+    // Discovery: V3 venues are GeckoTerminal-enumerated + factory-verified
+    // (same route as Monad). The previous PoolCreated full-history scans
+    // (from_block ~1.5k-831k, 10k-block getLogs cap on rpc.linea.build)
+    // did not finish within 10-15 min on public RPCs (measured
+    // 2026-12-22). GT slugs verified 2026-12-22: page-1 candidates'
+    // factory() matches each entry's factory (Oku enumerates the
+    // Linea Uniswap V3 deployment's pools; GT has no uniswap-v3-linea
+    // dex). V2 venues keep factory enumeration (no getLogs). The
+    // *_FROM_BLOCK consts remain for a bounded onchain_v3 scan.
     dexes: &[
-        // Uniswap V3 (Linea-specific deployment) — on-chain PoolCreated
-        // scan + verified QuoterV2/router.
-        DexEntry::onchain_v3("uniswap_v3", LINEA_UNIV3_FACTORY, LINEA_UNIV3_QUOTER_V2, LINEA_UNIV3_FROM_BLOCK)
+        // Uniswap V3 (Linea-specific deployment) — GT-enumerated via Oku
+        // + verified QuoterV2/router.
+        DexEntry::geckoterminal_v3("uniswap_v3", "linea/oku-trade-linea", LINEA_UNIV3_FACTORY, Some(LINEA_UNIV3_QUOTER_V2))
             .with_router(LINEA_UNIV3_ROUTER),
         // PancakeSwap V3 — canonical factory/quoter (verified live on
-        // Linea) + Linea SmartRouter.
-        DexEntry::onchain_v3("pancakeswap_v3", PANCAKESWAP_V3_FACTORY, PANCAKESWAP_V3_QUOTER_V2, LINEA_PANCAKESWAP_V3_FROM_BLOCK)
+        // Linea) + Linea SmartRouter, GT-enumerated.
+        DexEntry::geckoterminal_v3("pancakeswap_v3", "linea/pancakeswap-v3-linea", PANCAKESWAP_V3_FACTORY, Some(PANCAKESWAP_V3_QUOTER_V2))
             .with_router(LINEA_PANCAKESWAP_V3_ROUTER),
         DexEntry::onchain_solidly("etherex_v2", LINEA_ETHEREX_V2_FACTORY).with_router(LINEA_ETHEREX_V2_ROUTER),
-        DexEntry::onchain_v3("etherex_v3", LINEA_ETHEREX_V3_FACTORY, LINEA_ETHEREX_V3_QUOTER_V2, LINEA_ETHEREX_V3_FROM_BLOCK)
+        // Etherex V3 (Ramses lineage: tickSpacing-keyed quoter, dynamic
+        // fee) — GT-enumerated; the GT "etherex" list's page-1 pools all
+        // carry the V3 factory (V2-factory candidates would be dropped
+        // by factory verification).
+        DexEntry::geckoterminal_v3("etherex_v3", "linea/etherex", LINEA_ETHEREX_V3_FACTORY, Some(LINEA_ETHEREX_V3_QUOTER_V2))
             .with_quote_by_tick_spacing()
             .with_router(LINEA_ETHEREX_V3_ROUTER),
         DexEntry::onchain_v2("sushiswap_v2", LINEA_SUSHI_V2_FACTORY).with_router(LINEA_SUSHI_V2_ROUTER),
-        DexEntry::onchain_v3("sushiswap_v3", LINEA_SUSHI_V3_FACTORY, LINEA_SUSHI_V3_QUOTER, LINEA_SUSHI_V3_FROM_BLOCK).with_router(LINEA_SUSHI_V3_ROUTER),
+        DexEntry::geckoterminal_v3("sushiswap_v3", "linea/sushiswap-v3-linea", LINEA_SUSHI_V3_FACTORY, Some(LINEA_SUSHI_V3_QUOTER))
+            .with_router(LINEA_SUSHI_V3_ROUTER),
     ],
 };
 
@@ -2472,21 +2495,25 @@ pub const SONEIUM_CONFIG: ChainConfig = ChainConfig {
     usds: None,
     susds: None,
     default_rpc_endpoints: &["https://rpc.soneium.org"],
+    // Discovery: no full-history event scans — at the official RPC's
+    // 1,000-block getLogs cap the CL/V4/V3 scans were ~10k-30k windows
+    // and did not finish within 10-15 min (measured 2026-12-22).
+    // V3/V4 are GeckoTerminal-enumerated + verified (same route as
+    // Monad; slugs factory-checked 2026-12-22). Velodrome CL switches
+    // to CLFactory allPools enumeration (same factory, no getLogs).
+    // NOTE (2026-12-22): GT's velodrome-slipstream-soneium pools carry
+    // factory 0x04625b04...a55f, NOT the superchain-leaf factory below
+    // (whose quoter/router factory() match it) — a second CL factory
+    // generation whose quoter/router are unverified, so its pools are
+    // not wired yet (coverage follow-up). The *_FROM_BLOCK consts
+    // remain for bounded onchain scans.
     dexes: &[
         DexEntry::onchain_solidly("velodrome_v2", INK_VELODROME_V2_FACTORY).with_router(INK_VELODROME_V2_ROUTER),
-        DexEntry::onchain_slipstream(
-            "velodrome_cl",
-            INK_VELODROME_CL_FACTORY,
-            INK_VELODROME_CL_QUOTER,
-            SONEIUM_VELODROME_CL_FROM_BLOCK,
-        )
-        .with_router(INK_VELODROME_CL_ROUTER)
-        .with_block_page(1_000),
-        DexEntry::onchain_v4("uniswap_v4", INK_UNISWAP_V4_POOL_MANAGER, SONEIUM_UNISWAP_V4_FROM_BLOCK)
-            .with_block_page(1_000),
-        DexEntry::onchain_v3("uniswap_v3", SONEIUM_UNISWAP_V3_FACTORY, SONEIUM_UNISWAP_V3_QUOTER_V2, SONEIUM_UNISWAP_V3_FROM_BLOCK)
-            .with_router(SONEIUM_UNISWAP_V3_ROUTER)
-            .with_block_page(1_000),
+        DexEntry::aero_slipstream("velodrome_cl", INK_VELODROME_CL_FACTORY)
+            .with_router(INK_VELODROME_CL_ROUTER),
+        DexEntry::geckoterminal_v4("uniswap_v4", "soneium/uniswap-v4-soneium", INK_UNISWAP_V4_POOL_MANAGER),
+        DexEntry::geckoterminal_v3("uniswap_v3", "soneium/uniswap-v3-soneium", SONEIUM_UNISWAP_V3_FACTORY, Some(SONEIUM_UNISWAP_V3_QUOTER_V2))
+            .with_router(SONEIUM_UNISWAP_V3_ROUTER),
         DexEntry::onchain_v2("uniswap_v2", SONEIUM_UNISWAP_V2_FACTORY)
             .with_router(SONEIUM_UNISWAP_V2_ROUTER),
         // Kyo V2 (plain UniV2 fork, 1,177 pairs) + V3 (standard fee-keyed

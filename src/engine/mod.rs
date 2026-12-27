@@ -2531,8 +2531,9 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             let final_cycles: Vec<Vec<TradeInstruction>> = scored.into_iter().map(|(_, c)| c).collect();
 
             tracing::info!(
-                "on-chain validated {} net-profitable cycles (revm size-search, local; {}/{} sized calls executed, {} gross>0, best_net={} wei, gas_price={} gwei)",
-                final_cycles.len(), executed, variants.len(), gross_positive, best_net, gas_price / 1_000_000_000
+                "on-chain validated {} net-profitable cycles (revm size-search, local; {}/{} sized calls executed, {} gross>0, best_net={} wei, max_gross={} wei, max_gross_gas_cost={} wei, gas_price={} wei/gas)",
+                final_cycles.len(), executed, variants.len(), gross_positive, best_net,
+                max_gross, max_gross_gas_cost, gas_price
             );
             if std::env::var("DEBUG_GROSS").is_ok() {
                 tracing::info!(
