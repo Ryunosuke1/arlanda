@@ -36,6 +36,7 @@ pub(crate) fn parse_chain() -> Chain {
             "elysium" | "99901" => Chain::Elysium,
             "osmosis" | "osmosis-1" => Chain::Osmosis,
             "neutron" | "neutron-1" => Chain::Neutron,
+            "solana" | "solana-mainnet" => Chain::Solana,
             "robinhood" | "robinhood-chain" | "4663" => Chain::Robinhood,
             "bsc" | "bnb" | "bnbchain" | "56" => Chain::Bsc,
             "avalanche" | "avax" | "43114" => Chain::Avalanche,

@@ -83,6 +83,7 @@ pub mod constants;
 pub mod registry;
 pub mod mempool;
 pub mod cosmos;
+pub mod solana;
 #[cfg(feature = "persistent-cache")]
 pub mod persistent_cache;
 

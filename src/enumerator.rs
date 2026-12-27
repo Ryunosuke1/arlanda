@@ -83,6 +83,9 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
                 // Cosmos pools are refreshed wholesale by LCD discovery, not via
                 // the on-chain batch-refresh path here.
                 AnyPool::Cosmos(_) => {}
+                // Solana pools are refreshed wholesale by discovery (API +
+                // account reads), not via the EVM batch-refresh path.
+                AnyPool::Solana(_) => {}
             }
         }
 
