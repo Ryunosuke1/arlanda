@@ -78,6 +78,29 @@ interface IAlgebraRouterIntegral {
     function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
 }
 
+
+/// Metric propAMM SimpleRouter (SDK v1 deployment, same address every
+/// chain). `exactInputSingle` pulls tokenIn via the pool callback (approve
+/// first), settles to `recipient`, and reverts when output <
+/// amountOutMinimum — including partial fills at the price limit.
+/// priceLimitX64 sentinel: 0 for zeroForOne, type(uint128).max otherwise.
+/// Selector 0x865f5093 (official SDK ABI, verified 2026-12-27).
+interface IMetricSimpleRouter {
+    struct ExactInputSingleParams {
+        address pool;
+        address tokenIn;
+        address tokenOut;
+        bool zeroForOne;
+        uint128 amountIn;
+        uint128 amountOutMinimum;
+        address recipient;
+        uint256 deadline;
+        uint128 priceLimitX64;
+        bytes extensionData;
+    }
+    function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
+}
+
 /// KLAYswap (Ozys) exchange/pool (KSLP). Custom AMM — NOT a Uniswap router.
 /// `exchangePos(token, amount)` is an exact-INPUT sell: `token` is the input
 /// token, output (the other side) is sent to msg.sender, net of fee. It is
@@ -351,7 +374,8 @@ contract DragonArbExecutor is LiquidityBookLeg {
         Algebra,     // 15: Algebra CL; data = sentinel-26 payload (router, tokenIn, tokenOut, deployer, hasDeployer, amountIn, deadline)
         Psm3,        // 16: Spark PSM3; data = sentinel-27 payload (psm, tokenIn, tokenOut, amountIn)
         Comet,       // 17: Compound III Comet; data = sentinel-28 payload (comet, baseToken, tokenIn, amountIn)
-        LstMint      // 18: LST primary mint; data = sentinel-29 payload (lst, weth, minter, tokenIn, amountIn)
+        LstMint,     // 18: LST primary mint; data = sentinel-29 payload (lst, weth, minter, tokenIn, amountIn)
+        Metric       // 19: Metric propAMM; data = sentinel-30 payload (simpleRouter, pool, tokenIn, tokenOut, zeroForOne, amountIn, deadline)
     }
 
     /// A swap leg. For V2/V3: `router` is the DEX router, `tokenIn`/`tokenOut`
@@ -557,6 +581,7 @@ contract DragonArbExecutor is LiquidityBookLeg {
             if (leg.kind == Kind.Psm3) { _execPsm3(leg.data); continue; }
             if (leg.kind == Kind.Comet) { _execComet(leg.data); continue; }
             if (leg.kind == Kind.LstMint) { _execLstMint(leg.data); continue; }
+            if (leg.kind == Kind.Metric) { _execMetricSwap(leg.data); continue; }
 
             if (leg.kind == Kind.KlaySwap) {
                 // KLAYswap: call the pool (leg.router) directly. The native-KAIA
@@ -684,6 +709,40 @@ contract DragonArbExecutor is LiquidityBookLeg {
                 })
             );
         }
+    }
+
+
+    /// Metric propAMM swap (Kind 19, sentinel-30 payload). data: (simpleRouter, pool,
+    /// tokenIn, tokenOut, zeroForOne, amountIn, deadline); amountIn == 0
+    /// -> dynamic full balance. amountOutMinimum 0: the whole-cycle
+    /// profit guard is the protection (Fluid/Algebra precedent); the
+    /// price-limit sentinel disables the limit so the swap either fills
+    /// fully or reverts in the router (partial fill => output shortfall
+    /// is caught by the cycle guard, never silently accepted as profit).
+    function _execMetricSwap(bytes memory data) internal {
+        (address router, address pool, address tokenIn, address tokenOut,
+            bool zeroForOne, uint256 amountIn, uint256 deadline) =
+            abi.decode(data, (address, address, address, address, bool, uint256, uint256));
+        if (amountIn == 0) {
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        require(amountIn <= type(uint128).max, "Metric amountIn overflow");
+        IERC20(tokenIn).forceApprove(router, amountIn);
+        IMetricSimpleRouter(router).exactInputSingle(
+            IMetricSimpleRouter.ExactInputSingleParams({
+                pool: pool,
+                tokenIn: tokenIn,
+                tokenOut: tokenOut,
+                zeroForOne: zeroForOne,
+                amountIn: uint128(amountIn),
+                amountOutMinimum: 0,
+                recipient: address(this),
+                deadline: deadline,
+                priceLimitX64: zeroForOne ? 0 : type(uint128).max,
+                extensionData: ""
+            })
+        );
     }
 
     /// Curve exchange. data: (pool, tokenIn, i, j, amountIn) — the same

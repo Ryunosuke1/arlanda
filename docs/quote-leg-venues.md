@@ -8,33 +8,57 @@
 **DEX flash swap** でよい。DEX flash swap が使えない venue は
 自己資金（prefunded）前提と明記する。lending flash の実装は必須にしない。
 
-## 1. Metric propAMM（6チェーン、約$274M/日）
+## 1. Metric propAMM（6チェーン、約$274M/日）— 実装済み（2026-12-27）
 
-- 仕組み: Price Provider が bid/ask/reference を publish し、bin
-  （reference からの乖離%帯）内の流動性に fill する oracle-guided pool。
-  quote は spread・bin fee・notional fee 込みの「full price」。
-- quote取得: (a) 公開API（Ethereum/BSC/Robinhood、pool status が
-  `healthy` のものだけ quotable）、(b) on-chain: pool 直接 call は
-  partial fill でも成功しうる（戻り値 amount の確認必須）、
-  SimpleRouter 経由が推奨。Ethereum には IPropAMM 標準 interface
-  `quote(tokenIn, tokenOut, amountIn) view` /
-  `swap(tokenIn, tokenOut, amountIn, amountOutMin, recipient, deadline)`
-  （push-payment: 先に tokenIn を venue へ送る）の adapter があり、
-  LambdaClass PropAMMRouter が Metric を含む複数 propAMM を比較する。
-- atomic実行: 可。ただし価格は maker の price update が同一ブロックの
-  直前に builder 経由で入る前提（update-dependent pool）。通常の
-  mempool 送信では quote 時点の価格が執行時に保証されず、staleness
-  チェック（anchored pool は最大15秒）で revert しうる。arb leg としては
-  「quote は参考、執行は minOut で守る」設計が必須。
-- 必要なleg型: 新規 `QuoteLeg`（pool state を持たず、eth_call quote +
-  swap calldata 生成のみ。cycle-finding 用の marginal price は quote の
-  2点差分で近似し、depth は quote ladder で測る）。
-- flash: DEX flash swap 不可（pool は flash callback を提供しない）。
-  自己資金前提。ただし他venueの flash swap で調達した資金をこのlegに
-  通す複合cycleは可。
-- 工数感: QuoteLeg 基盤（discovery=API/registry、quote ladder、
-  executor sentinel）で中規模。価格鮮度の問題で単独では歪みが残りにくく、
-  優先度は「他venueとの価格差検知」用途から。
+- 一次確認: 公式 GitBook、`@metric.xyz/metric-omm-sdk-v1` 0.9.0、
+  公開 metadata API（`api.metric.xyz`、key 不要）、公開
+  `Metricxyz/pool-contracts`（`docs/SwapMath.md`）+ on-chain 実測。
+  bid/ask・route API は Trading API key 必須だが、quote は on-chain
+  quoter で完結するため未使用。
+- アドレス: SDK v1 / metadata API の世代を採用（全 chain 同一
+  CREATE2/CREATE3）: factory `0x2a53833c…8f32`、quoter
+  `0x3A2fAa92…0D7c`、SimpleRouter `0xfbE0C77E…A92B`、DataProvider
+  `0x9831026c…1116`。GitBook の Smart Contracts Reference は別世代の
+  アドレス集合（factory `0x567C7205…5b6F6` 等、code はあるが metadata
+  pool を一切 serve しない）を載せており、採用しない。
+- パラメータ形: 全て on-chain 可読。bin ladder は oracle reference
+  price からの乖離帯 `[ref·(1+dist), ref·(1+dist+length)]`（E6）で、
+  DataProvider `slot0`/`binStates`（残高・長さ・add-fee の packed
+  bytes32）と provider `getQuote()` の (bid, ask, reference) Q64.64
+  から snapshot が取れる。方向別 base fee は `ask/ref−1`（buy）と
+  `ref/bid−1`（sell）、+ bin add-fee E6 + notional fee E8。
+- quote 関数の形: bin 内 marginal price が position に対して線形、
+  output も position 移動に線形 ⇒ bin ごとに `in = α·out + β·out²`。
+  leg 全体は **区分 sqrt** で、Möbius `out=p·x/(q·x+r)` でも指数でも
+  区分線形でもない。Base WETH/USDC 実測（block 75890167）では
+  50 WETH で平均 sell price −0.0023%（spread 約1.8bps）と曲率は
+  CP 比 ~4 桁小さく、局所的には Möbius 近似と区別できない。
+  結論: quote 層分離は不要。sizing は on-chain state からの正確な
+  local bin-walk（`src/pools/metric.rs::quote_whole`）、analytic seed
+  は曲率整合 virtual reserves の Möbius + `needs_numeric` 精密化、
+  信頼 gate は quoter `quoteLiveExactInSingle` の eth_call
+  （partial fill = 戻り amountIn 不足は reject）。
+- 更新者・頻度: pool admin/LP が bin・fee・pause を管理し、reference
+  price は price provider 経由。anchored provider は Pyth Lazer /
+  Chainlink Data Streams を wrap（有効 update は誰でも push 可、
+  staleness cap 実測 BSC 10s / Robinhood 15s）。Ethereum の
+  update-dependent pool は Metric 署名 CompressedOracleV1 heartbeat
+  （~1/block）+ Titan stream の same-block state override 前提で、
+  素の eth_call は `StaleWord` revert しうる（2026-12-27 実測:
+  Eth WETH/USDC は word 456s 古く revert、Base/BSC/Eth USDC-USDT は
+  成功）。stale pool は refresh で stale 化して候補から外す。執行時
+  stale でも revert するだけで誤価格 fill はしない。
+- discovery: metadata API 対応 chain（Eth/BSC/Base/Robinhood）は
+  healthy + pauseLevel 0 のみ、他（Arbitrum/Polygon/Avalanche/
+  HyperEVM/Monad/XLayer/Elysium）は factory `idxToPool` 列挙。
+  どちらも `getImmutables()` で on-chain 検証し、swap-allowlist
+  extension 付き pool は skip。2026-12-27 実測 healthy 数:
+  Eth 82/99、BSC 134/159、Base 35/42、Robinhood 66/99。
+- 実行: sentinel 30 / Dragon Kind 19 →
+  `MetricOmmSimpleRouter.exactInputSingle`（amountOutMinimum 0、
+  whole-cycle profit guard が保護、price-limit は方向別 sentinel）。
+  要 router 再デプロイ。flash: pool に flash callback なし。
+  自己資金前提（他 venue flash との複合 cycle は可）。
 
 ## 2. Ekubo（約$28M/日、EVM V3）
 
@@ -131,9 +155,10 @@
 
 ## まとめ: QuoteLeg 基盤が共通の前提
 
-Metric / Ekubo / CLOB / Valantis はいずれも「pool state を自前で
-保持せず、eth_call quote（ladder）+ swap calldata」で扱う QuoteLeg
-が共通部品になる。cycle-finding には marginal price（小額 quote の
+Ekubo / CLOB / Valantis は「pool state を自前で保持せず、eth_call
+quote（ladder）+ swap calldata」で扱う QuoteLeg が共通部品になる。
+Metric は例外で、pool state が全て on-chain 可読だったため正確な
+local bin-walk を持つ通常 leg として実装した（§1）。cycle-finding には marginal price（小額 quote の
 単価）と depth（ladder の劣化）だけを渡し、執行は minOut 付き
 calldata で守る。flash は DEX flash swap のある venue 側で調達し、
 QuoteLeg 単独では自己資金前提と明記する。

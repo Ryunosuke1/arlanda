@@ -94,6 +94,29 @@ interface IAlgebraRouterIntegral {
     function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
 }
 
+
+/// Metric propAMM SimpleRouter (SDK v1 deployment, same address every
+/// chain). `exactInputSingle` pulls tokenIn via the pool callback (approve
+/// first), settles to `recipient`, and reverts when output <
+/// amountOutMinimum — including partial fills at the price limit.
+/// priceLimitX64 sentinel: 0 for zeroForOne, type(uint128).max otherwise.
+/// Selector 0x865f5093 (official SDK ABI, verified 2026-12-27).
+interface IMetricSimpleRouter {
+    struct ExactInputSingleParams {
+        address pool;
+        address tokenIn;
+        address tokenOut;
+        bool zeroForOne;
+        uint128 amountIn;
+        uint128 amountOutMinimum;
+        address recipient;
+        uint256 deadline;
+        uint128 priceLimitX64;
+        bytes extensionData;
+    }
+    function exactInputSingle(ExactInputSingleParams calldata params) external payable returns (uint256 amountOut);
+}
+
 /// Balancer V2 Vault — single-pool swap entry point. `assetIn`/`assetOut` are
 /// `IAsset` (an address wrapper) in Balancer's ABI; `address` is wire-compatible.
 interface IBalancerVault {
@@ -481,6 +504,12 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
     /// amountIn == 0 -> dynamic. minter == address(0) -> lst.submit(0);
     /// else minter.submit().
     address constant SWAP_LST_MINT = address(uint160(29));
+    /// Sentinel: Metric propAMM swap. `data` = (simpleRouter, pool,
+    /// tokenIn, tokenOut, zeroForOne, amountIn, deadline); amountIn == 0
+    /// -> dynamic full balance. Added 2026-12-27. NOTE: deployed routers
+    /// predating this branch fall through to _execExternal on address(30)
+    /// and revert — redeploy required before live Metric legs.
+    address constant SWAP_METRIC = address(uint160(30));
     /// Transient-storage slot holding the Infinity Vault expected to call
     /// `lockAcquired` (set immediately before `vault.lock`, cleared in the
     /// callback). Authenticates the callback without a constructor arg.
@@ -621,6 +650,8 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
                 _execComet(calls[i].data);
             } else if (calls[i].target == SWAP_LST_MINT) {
                 _execLstMint(calls[i].data);
+            } else if (calls[i].target == SWAP_METRIC) {
+                _execMetricSwap(calls[i].data);
             } else if (calls[i].target == SWAP_LIQUIDITY_BOOK) {
                 _execLiquidityBookSwap(calls[i].data);
             } else {
@@ -914,6 +945,40 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
                 })
             );
         }
+    }
+
+
+    /// Metric propAMM swap (sentinel 30). data: (simpleRouter, pool,
+    /// tokenIn, tokenOut, zeroForOne, amountIn, deadline); amountIn == 0
+    /// -> dynamic full balance. amountOutMinimum 0: the whole-cycle
+    /// profit guard is the protection (Fluid/Algebra precedent); the
+    /// price-limit sentinel disables the limit so the swap either fills
+    /// fully or reverts in the router (partial fill => output shortfall
+    /// is caught by the cycle guard, never silently accepted as profit).
+    function _execMetricSwap(bytes memory data) internal {
+        (address router, address pool, address tokenIn, address tokenOut,
+            bool zeroForOne, uint256 amountIn, uint256 deadline) =
+            abi.decode(data, (address, address, address, address, bool, uint256, uint256));
+        if (amountIn == 0) {
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        require(amountIn <= type(uint128).max, "Metric amountIn overflow");
+        IERC20(tokenIn).forceApprove(router, amountIn);
+        IMetricSimpleRouter(router).exactInputSingle(
+            IMetricSimpleRouter.ExactInputSingleParams({
+                pool: pool,
+                tokenIn: tokenIn,
+                tokenOut: tokenOut,
+                zeroForOne: zeroForOne,
+                amountIn: uint128(amountIn),
+                amountOutMinimum: 0,
+                recipient: address(this),
+                deadline: deadline,
+                priceLimitX64: zeroForOne ? 0 : type(uint128).max,
+                extensionData: ""
+            })
+        );
     }
 
     /// Execute a Velodrome Slipstream (CL) swap via its SwapRouter's

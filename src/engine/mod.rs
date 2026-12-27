@@ -372,9 +372,10 @@ pub struct AnalyticTick {
 /// log payloads. Any log from such a pool marks it dirty: the revm
 /// warm cache and the confirm result cache evict it, even though the
 /// analytic topology stays stale until the next refresh. Singleton-
-/// manager venues (Balancer Vault, Fluid, Pancake Infinity) and
-/// rate-accruing legs (Linear/Aave/Sky/Liquidation) are excluded —
-/// their state can move without a pool-address log.
+/// manager venues (Balancer Vault, Fluid, Pancake Infinity),
+/// rate-accruing legs (Linear/Aave/Sky/Liquidation), and oracle-guided
+/// Metric (reference price re-anchors on provider updates) are excluded
+/// — their state can move without a pool-address log.
 fn is_dirty_tracked(dex: DexType) -> bool {
     matches!(dex,
         DexType::Curve

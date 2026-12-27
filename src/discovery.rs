@@ -37,6 +37,7 @@ pub mod fluid;
 pub mod pancake_infinity;
 pub mod onchain_slipstream;
 pub mod algebra;
+pub mod metric;
 
 #[derive(Debug, Clone)]
 pub struct DiscoveryConfig {
@@ -129,6 +130,9 @@ pub enum AnyDiscovery {
     /// Algebra CL (QuickSwap V3 / Camelot V3 / KittenSwap / nest) —
     /// GeckoTerminal enumeration + on-chain factory verification.
     Algebra(algebra::AlgebraDiscovery),
+    /// Metric propAMM — metadata-API (healthy pools) or factory
+    /// enumeration, on-chain verified either way.
+    Metric(metric::MetricDiscovery),
 }
 
 impl AnyDiscovery {
@@ -172,6 +176,7 @@ impl AnyDiscovery {
             Self::PancakeInfinity(d) => d.discover(provider, chain).await,
             Self::SlipstreamOnchain(d) => d.discover(provider, chain).await,
             Self::Algebra(d) => d.discover(provider, chain).await,
+            Self::Metric(d) => d.discover(provider, chain).await,
         }?;
 
         if let Some(allowed) = &config.allowed_tokens {

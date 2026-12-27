@@ -40,6 +40,7 @@ use crate::discovery::fluid::FluidDiscovery;
 use crate::discovery::pancake_infinity::PancakeInfinityDiscovery;
 use crate::discovery::onchain_slipstream::SlipstreamOnchainDiscovery;
 use crate::discovery::algebra::AlgebraDiscovery;
+use crate::discovery::metric::MetricDiscovery;
 use crate::pools::AlgebraVariant;
 
 /// The swap-math family a DEX belongs to. This is the only thing that needs a
@@ -124,6 +125,13 @@ pub enum DexFamily {
     /// fork at the ABI level (no fee-tier pool key, globalState instead
     /// of slot0, dynamic/directional fee — see pools::algebra).
     Algebra,
+    /// Metric propAMM (oracle-guided bin AMM) — metadata-API healthy-pool
+    /// discovery where the public API serves the chain (`subgraph_id`
+    /// carries the numeric chain id), factory `idxToPool` enumeration
+    /// elsewhere (`subgraph_id` empty); on-chain verification either way.
+    /// `factory`/`quoter`/`router` are the SDK v1 deployment (identical
+    /// CREATE2/CREATE3 addresses on every chain).
+    Metric,
 }
 
 /// One DEX deployment on a chain. `const`-constructible so it can live in a
@@ -450,6 +458,22 @@ impl DexEntry {
         }
     }
 
+    /// Metric propAMM entry. `api_chain_id` is the numeric chain id as a
+    /// string for metadata-API chains (Ethereum "1", BSC "56", Robinhood
+    /// "4663", Base "8453"), or "" for factory-enumeration chains.
+    pub const fn metric(
+        name: &'static str,
+        factory: Address,
+        quoter: Address,
+        router: Address,
+        api_chain_id: &'static str,
+    ) -> Self {
+        Self {
+            name, family: DexFamily::Metric, subgraph_id: api_chain_id, quoter: Some(quoter),
+            router: Some(router), env_override: None, factory: Some(factory), from_block: 0, quote_by_tick_spacing: false, block_page: 10_000, solidly_route_factory: false, algebra_variant: None, algebra_deployer: None,
+        }
+    }
+
     /// Attach the execution-leg swap router for a V2/V3 fork (SushiSwap etc.).
     /// The router is carried on every discovered pool and into the executor's
     /// swap calldata, so the arb leg hits this fork's pool, not Uniswap's.
@@ -726,6 +750,19 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                         }
                     }
                 }
+                DexFamily::Metric => {
+                    match (dex.quoter, dex.router) {
+                        (Some(q), Some(r)) => Some(AnyDiscovery::Metric(MetricDiscovery::new(
+                            factory, q, r,
+                            crate::constants::METRIC_DATA_PROVIDER,
+                            dex.subgraph_id.parse::<u64>().ok(),
+                        ))),
+                        _ => {
+                            tracing::warn!("registry: {} (Metric) skipped — quoter/router not set", dex.name);
+                            None
+                        }
+                    }
+                }
                 DexFamily::SlipstreamEnum => {
                     // On-chain CLFactory enumeration (Aero cross-chain);
                     // the DexEntry router (verified per factory) rides
@@ -817,7 +854,7 @@ pub fn build_discoveries(dexes: &[DexEntry], api_key: &str, chain: Chain) -> Vec
                 continue;
             }
             DexFamily::Sky | DexFamily::Linear => unreachable!("Sky/Linear handled before the factory/subgraph split"),
-            DexFamily::UniswapV3GeckoTerminal | DexFamily::UniswapV4GeckoTerminal | DexFamily::Algebra => unreachable!("GeckoTerminal/Algebra handled before the factory/subgraph split"),
+            DexFamily::UniswapV3GeckoTerminal | DexFamily::UniswapV4GeckoTerminal | DexFamily::Algebra | DexFamily::Metric => unreachable!("GeckoTerminal/Algebra/Metric handled before the factory/subgraph split"),
         };
         tracing::info!("registry: {} ({:?}) discovery enabled", dex.name, dex.family);
         out.push(disc);
@@ -917,27 +954,29 @@ mod tests {
         assert!(matches!(disc[2], AnyDiscovery::CurveTwocryptoFactory(_)));
     }
 
-    // Ethereum now wires Uniswap V2/V3/V4 (subgraph) + SushiSwap V2/V3 (on-chain)
-    // + Sky/Spark (synthetic) + Balancer V2 (on-chain Vault), in array order.
+    // Ethereum now wires Metric propAMM (metadata API) + Uniswap V2/V3/V4
+    // (subgraph) + SushiSwap V2/V3 (on-chain) + Sky/Spark (synthetic) +
+    // Balancer V2 (on-chain Vault), in array order.
     #[test]
     fn ethereum_config_yields_full_venue_set() {
         let disc = build_discoveries(crate::constants::ETHEREUM_CONFIG.dexes, "k", Chain::Ethereum);
-        assert_eq!(disc.len(), 15);
-        assert!(matches!(disc[0], AnyDiscovery::UniswapV2(_)));
-        assert!(matches!(disc[1], AnyDiscovery::UniswapV3(_)));
-        assert!(matches!(disc[2], AnyDiscovery::UniswapV4Onchain(_)));
-        assert!(matches!(disc[3], AnyDiscovery::UniswapV2Factory(_)));
-        assert!(matches!(disc[4], AnyDiscovery::MessariV3(_)));
-        assert!(matches!(disc[5], AnyDiscovery::Balancer(_)));
-        assert!(matches!(disc[6], AnyDiscovery::Sky(_))); // linear mint/redeem
-        assert!(matches!(disc[7], AnyDiscovery::CurveFactory(_)));
-        assert!(matches!(disc[8], AnyDiscovery::CurveTricryptoFactory(_)));
-        assert!(matches!(disc[9], AnyDiscovery::CurveTwocryptoFactory(_))); // twocrypto/FXSwap
-        assert!(matches!(disc[10], AnyDiscovery::UniswapV3Factory(_)));   // pancake v3
-        assert!(matches!(disc[11], AnyDiscovery::UniswapV2Factory(_)));  // shibaswap
-        assert!(matches!(disc[12], AnyDiscovery::UniswapV2Factory(_)));  // fraxswap
-        assert!(matches!(disc[13], AnyDiscovery::Fluid(_)));            // fluid dex
-        assert!(matches!(disc[14], AnyDiscovery::SlipstreamOnchain(_))); // aero slipstream
+        assert_eq!(disc.len(), 16);
+        assert!(matches!(disc[0], AnyDiscovery::Metric(_)));
+        assert!(matches!(disc[1], AnyDiscovery::UniswapV2(_)));
+        assert!(matches!(disc[2], AnyDiscovery::UniswapV3(_)));
+        assert!(matches!(disc[3], AnyDiscovery::UniswapV4Onchain(_)));
+        assert!(matches!(disc[4], AnyDiscovery::UniswapV2Factory(_)));
+        assert!(matches!(disc[5], AnyDiscovery::MessariV3(_)));
+        assert!(matches!(disc[6], AnyDiscovery::Balancer(_)));
+        assert!(matches!(disc[7], AnyDiscovery::Sky(_))); // linear mint/redeem
+        assert!(matches!(disc[8], AnyDiscovery::CurveFactory(_)));
+        assert!(matches!(disc[9], AnyDiscovery::CurveTricryptoFactory(_)));
+        assert!(matches!(disc[10], AnyDiscovery::CurveTwocryptoFactory(_))); // twocrypto/FXSwap
+        assert!(matches!(disc[11], AnyDiscovery::UniswapV3Factory(_)));   // pancake v3
+        assert!(matches!(disc[12], AnyDiscovery::UniswapV2Factory(_)));  // shibaswap
+        assert!(matches!(disc[13], AnyDiscovery::UniswapV2Factory(_)));  // fraxswap
+        assert!(matches!(disc[14], AnyDiscovery::Fluid(_)));            // fluid dex
+        assert!(matches!(disc[15], AnyDiscovery::SlipstreamOnchain(_))); // aero slipstream
     }
 
     // Base's V3 family spans three discovery variants: its Uniswap V3 is
@@ -959,7 +998,9 @@ mod tests {
     #[test]
     fn monad_config_yields_geckoterminal_v3_venues() {
         let disc = build_discoveries(crate::constants::MONAD_CONFIG.dexes, "k", Chain::Monad);
-        assert_eq!(disc.len(), 9);
+        // 9 pre-Metric venues + Metric factory enumeration.
+        assert_eq!(disc.len(), 10);
+        assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::Metric(_))).count(), 1);
         assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::GeckoTerminalV3(_))).count(), 3);
         assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::GeckoTerminalV4(_))).count(), 1);
         assert!(!disc.iter().any(|d| matches!(d, AnyDiscovery::UniswapV4Onchain(_))));
@@ -981,15 +1022,16 @@ mod tests {
         assert!(matches!(disc[3], AnyDiscovery::UniswapV2Factory(_)));
     }
 
-    // X Layer: Uniswap V3 + V4 on-chain scans (100-block getLogs cap) +
-    // PotatoSwap V2 factory enumeration.
+    // X Layer: Metric factory enumeration + Uniswap V3 + V4 on-chain scans
+    // (100-block getLogs cap) + PotatoSwap V2 factory enumeration.
     #[test]
     fn xlayer_config_yields_uniswap_and_potatoswap() {
         let disc = build_discoveries(crate::constants::XLAYER_CONFIG.dexes, "k", Chain::XLayer);
-        assert_eq!(disc.len(), 3);
-        assert!(matches!(disc[0], AnyDiscovery::UniswapV3Factory(_)));
-        assert!(matches!(disc[1], AnyDiscovery::UniswapV4Onchain(_)));
-        assert!(matches!(disc[2], AnyDiscovery::UniswapV2Factory(_)));
+        assert_eq!(disc.len(), 4);
+        assert!(matches!(disc[0], AnyDiscovery::Metric(_)));
+        assert!(matches!(disc[1], AnyDiscovery::UniswapV3Factory(_)));
+        assert!(matches!(disc[2], AnyDiscovery::UniswapV4Onchain(_)));
+        assert!(matches!(disc[3], AnyDiscovery::UniswapV2Factory(_)));
         assert!(crate::constants::XLAYER_CONFIG.dexes.iter()
             .filter(|d| d.factory.is_some() && d.from_block > 0)
             .all(|d| d.block_page == 100));
@@ -1003,7 +1045,9 @@ mod tests {
     #[test]
     fn hyperevm_config_yields_gt_v3_and_hyperswap_v2() {
         let disc = build_discoveries(crate::constants::HYPEREVM_CONFIG.dexes, "k", Chain::HyperEvm);
-        assert_eq!(disc.len(), 5);
+        // 5 pre-Metric venues + Metric factory enumeration.
+        assert_eq!(disc.len(), 6);
+        assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::Metric(_))).count(), 1);
         assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::GeckoTerminalV3(_))).count(), 2);
         assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::Algebra(_))).count(), 2);
         assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::UniswapV2Factory(_))).count(), 1);
@@ -1032,6 +1076,40 @@ mod tests {
             assert_eq!(
                 disc.iter().filter(|d| matches!(d, AnyDiscovery::Algebra(_))).count(),
                 expected, "{:?}", chain
+            );
+        }
+    }
+
+    // Metric propAMM entries on all 11 wired chains build exactly one
+    // Metric discovery each; API chains carry the numeric chain id in
+    // subgraph_id, factory-enumeration chains carry "".
+    #[test]
+    fn metric_entries_build_discoveries_on_all_wired_chains() {
+        for (config, chain, api_id) in [
+            (&crate::constants::ETHEREUM_CONFIG, Chain::Ethereum, "1"),
+            (&crate::constants::BSC_CONFIG, Chain::Bsc, "56"),
+            (&crate::constants::BASE_CONFIG, Chain::Base, "8453"),
+            (&crate::constants::ROBINHOOD_CONFIG, Chain::Robinhood, "4663"),
+            (&crate::constants::ARBITRUM_CONFIG, Chain::Arbitrum, ""),
+            (&crate::constants::POLYGON_CONFIG, Chain::Polygon, ""),
+            (&crate::constants::AVALANCHE_CONFIG, Chain::Avalanche, ""),
+            (&crate::constants::HYPEREVM_CONFIG, Chain::HyperEvm, ""),
+            (&crate::constants::MONAD_CONFIG, Chain::Monad, ""),
+            (&crate::constants::XLAYER_CONFIG, Chain::XLayer, ""),
+            (&crate::constants::ELYSIUM_CONFIG, Chain::Elysium, ""),
+        ] {
+            let entries: Vec<_> = config.dexes.iter()
+                .filter(|d| d.family == DexFamily::Metric)
+                .collect();
+            assert_eq!(entries.len(), 1, "{:?}", chain);
+            assert_eq!(entries[0].subgraph_id, api_id, "{:?}", chain);
+            assert!(entries[0].factory.is_some_and(|f| !f.is_zero()));
+            assert!(entries[0].quoter.is_some_and(|q| !q.is_zero()));
+            assert!(entries[0].router.is_some_and(|r| !r.is_zero()));
+            let disc = build_discoveries(config.dexes, "k", chain);
+            assert_eq!(
+                disc.iter().filter(|d| matches!(d, AnyDiscovery::Metric(_))).count(),
+                1, "{:?}", chain
             );
         }
     }

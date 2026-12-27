@@ -271,6 +271,8 @@ pub(crate) fn swap_psm3_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 2
 pub(crate) fn swap_comet_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 28; Address::new(b) }
 /// LST primary mint (stETH/frxETH submit), sentinel 29.
 pub(crate) fn swap_lst_mint_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 29; Address::new(b) }
+/// Metric propAMM swap, sentinel 30 (see arlanda::executor::enc_metric).
+pub(crate) fn swap_metric_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 30; Address::new(b) }
 
 /// Solidly leg encoder (mirrors executor.rs): Velodrome-style Route when
 /// `route_with_factory`, else original Solidly sentinel 24. Returns None
@@ -491,6 +493,8 @@ pub(crate) struct PoolExec {
     pub(crate) solidly: Option<(Option<Address>, Option<Address>, bool)>,
     /// Algebra CL leg metadata (sentinel 26).
     pub(crate) algebra: Option<arlanda::executor::AlgebraExec>,
+    /// Metric propAMM leg metadata (sentinel 30).
+    pub(crate) metric: Option<arlanda::executor::MetricExec>,
 }
 
 /// Build a `pool_id → PoolExec` lookup from the route's pool snapshots.
@@ -553,6 +557,13 @@ pub(crate) fn build_pool_exec(pools: &[arlanda::pool::AnyPool]) -> HashMap<Addre
                         ..Default::default()
                     });
                 }
+            }
+            AnyPool::Metric(p) => {
+                m.insert(p.id, PoolExec {
+                    router: Some(p.router),
+                    metric: Some(arlanda::executor::MetricExec { router: p.router, tokens: p.tokens }),
+                    ..Default::default()
+                });
             }
             AnyPool::VelodromeV2Volatile(p) => {
                 m.insert(p.id, PoolExec { solidly: Some((p.router, p.factory, p.route_with_factory)), ..Default::default() });
@@ -941,6 +952,18 @@ pub(crate) fn encode_cycle_calldata(
                         calls.push(IArbitrageRouter::Call3 { target: c.target, data: c.data });
                     }
                     None => eprintln!("WARN: Algebra pool {:?} missing exec info — skipping leg", leg.pool_id),
+                }
+            }
+
+            DexType::Metric => {
+                let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
+                match exec.metric {
+                    Some(m) => {
+                        let c = arlanda::executor::enc_metric(&m, leg.pool_id, token_in, token_out, amt, block_deadline);
+                        debug_assert_eq!(c.target, swap_metric_sentinel());
+                        calls.push(IArbitrageRouter::Call3 { target: c.target, data: c.data });
+                    }
+                    None => eprintln!("WARN: Metric pool {:?} missing exec info — skipping leg", leg.pool_id),
                 }
             }
 
@@ -1444,6 +1467,13 @@ pub(crate) fn encode_merged_cycles(
                         calls.push(IArbitrageRouter::Call3 { target: c.target, data: c.data });
                     }
                     None => tracing::debug!("encode_merged_cycles: Algebra missing exec info"),
+                },
+                DexType::Metric => match exec.metric {
+                    Some(m) => {
+                        let c = arlanda::executor::enc_metric(&m, leg.pool_id, token_in, token_out, Some(leg.amount_in), block_deadline);
+                        calls.push(IArbitrageRouter::Call3 { target: c.target, data: c.data });
+                    }
+                    None => tracing::debug!("encode_merged_cycles: Metric missing exec info"),
                 },
                 _ => {
                     tracing::debug!("encode_merged_cycles: skipping unsupported dex_type for pool {:?}", leg.pool_id);

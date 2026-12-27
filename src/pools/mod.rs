@@ -25,6 +25,7 @@ pub mod fluid;
 pub mod pancake_infinity;
 pub mod linear;
 pub mod algebra;
+pub mod metric;
 
 pub use curve::CurvePool;
 pub use identity::IdentityPool;
@@ -48,6 +49,7 @@ pub use fluid::FluidPool;
 pub use pancake_infinity::PancakeInfinityPool;
 pub use linear::{LinearPool, LinearKind, LinearRateSource};
 pub use algebra::{AlgebraPool, AlgebraVariant};
+pub use metric::MetricPool;
 
 use alloy::primitives::{Address, U256};
 use alloy::providers::Provider;

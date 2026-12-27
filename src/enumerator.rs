@@ -51,6 +51,7 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
         let mut infinity = Vec::new();
         let mut linear = Vec::new();
         let mut algebra = Vec::new();
+        let mut metric = Vec::new();
 
         for pool in pools.iter_mut() {
             match pool {
@@ -78,6 +79,7 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
                 AnyPool::PancakeInfinity(p) => infinity.push(p),
                 AnyPool::Linear(p) => linear.push(p),
                 AnyPool::Algebra(p) => algebra.push(p),
+                AnyPool::Metric(p) => metric.push(p),
                 // Cosmos pools are refreshed wholesale by LCD discovery, not via
                 // the on-chain batch-refresh path here.
                 AnyPool::Cosmos(_) => {}
@@ -236,6 +238,13 @@ impl<P: Provider + Clone + 'static> PoolEnumerator<P> {
         if !algebra.is_empty()
             && timeout(refresh_timeout(60), crate::pools::AlgebraPool::refresh_many(&self.provider, algebra.as_mut_slice())).await.is_err() {
                 tracing::warn!("Algebra pool refresh timed out — keeping last state");
+            }
+        // Metric propAMM (slot0 + binStates + provider quote multicalls;
+        // stale-oracle pools are marked stale inside refresh_many).
+        // Non-fatal on timeout like Fluid/Algebra.
+        if !metric.is_empty()
+            && timeout(refresh_timeout(60), crate::pools::MetricPool::refresh_many(&self.provider, metric.as_mut_slice())).await.is_err() {
+                tracing::warn!("Metric pool refresh timed out — keeping last state");
             }
         // Linear mint/redeem legs: rate + cap refresh (4626 previews,
         // wrapper rate views, PSM pocket/buf, aToken liquidity/supply cap).

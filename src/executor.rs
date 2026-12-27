@@ -154,6 +154,13 @@ pub fn swap_comet_sentinel() -> Address { sentinel(28) }
 /// dynamic. minter == ZERO -> lst.submit(address); else minter.submit().
 /// Dragon Kind 18 carries the same payload.
 pub fn swap_lst_mint_sentinel() -> Address { sentinel(29) }
+/// Metric propAMM swap: the SimpleRouter's exactInputSingle with the pool
+/// address + zeroForOne (no fee key; amountOutMinimum 0 — the whole-cycle
+/// profit guard is the protection, as with Fluid/Algebra). One sentinel,
+/// amountIn == 0 -> dynamic. Data: (simpleRouter, pool, tokenIn,
+/// tokenOut, zeroForOne, amountIn, deadline). Dragon Kind 19 carries the
+/// same payload bytes.
+pub fn swap_metric_sentinel() -> Address { sentinel(30) }
 
 /// V4 PoolKey components needed to encode a swap, keyed by the pool's synthetic id.
 #[derive(Clone)]
@@ -256,6 +263,9 @@ pub struct PoolExec {
     /// Algebra execution: venue SwapRouter + deployer param (`Some` iff
     /// the router params carry a deployer field, KittenSwap-style).
     pub algebra: Option<AlgebraExec>,
+    /// Metric execution: SimpleRouter + pool tokens (direction derives
+    /// zeroForOne from the leg's tokenIn vs tokens[0]).
+    pub metric: Option<MetricExec>,
 }
 
 /// Algebra execution metadata (see `swap_algebra_sentinel`).
@@ -263,6 +273,13 @@ pub struct PoolExec {
 pub struct AlgebraExec {
     pub router: Address,
     pub deployer: Option<Address>,
+}
+
+/// Metric execution metadata (see `swap_metric_sentinel`).
+#[derive(Clone, Copy)]
+pub struct MetricExec {
+    pub router: Address,
+    pub tokens: [Address; 2],
 }
 
 fn sky_pair_key(a: Address, b: Address) -> (Address, Address) { if a <= b { (a, b) } else { (b, a) } }
@@ -346,6 +363,13 @@ pub fn build_pool_exec(pools: &[AnyPool]) -> HashMap<Address, PoolExec> {
                         ..Default::default()
                     });
                 }
+            }
+            AnyPool::Metric(p) => {
+                m.insert(p.id, PoolExec {
+                    router: Some(p.router),
+                    metric: Some(MetricExec { router: p.router, tokens: p.tokens }),
+                    ..Default::default()
+                });
             }
             AnyPool::VelodromeV2Volatile(p) => {
                 m.insert(p.id, PoolExec { solidly: Some((p.router, p.factory, p.route_with_factory)), ..Default::default() });
@@ -664,6 +688,29 @@ pub fn enc_algebra(
     IArbitrageRouter::Call3 { target: swap_algebra_sentinel(), data: data.into() }
 }
 
+/// Metric propAMM leg. Calldata mirrors the router's `_execMetricSwap`
+/// decode: `(simpleRouter, pool, tokenIn, tokenOut, zeroForOne, amountIn,
+/// deadline)`; `amount_in = None` -> 0 = dynamic (full balance).
+pub fn enc_metric(
+    exec: &MetricExec,
+    pool: Address,
+    token_in: Address,
+    token_out: Address,
+    amount_in: Option<U256>,
+    deadline: u64,
+) -> IArbitrageRouter::Call3 {
+    let data: Vec<u8> = (
+        exec.router,
+        pool,
+        token_in,
+        token_out,
+        token_in == exec.tokens[0],
+        amount_in.unwrap_or(U256::ZERO),
+        U256::from(deadline),
+    ).abi_encode_params();
+    IArbitrageRouter::Call3 { target: swap_metric_sentinel(), data: data.into() }
+}
+
 fn enc_v4(key: &V4Key, token_in: Address, amount_in: U256, v4_pm: Address) -> IArbitrageRouter::Call3 {
     use alloy::primitives::aliases::{I24, U24, U160};
     use alloy::primitives::I256;
@@ -962,6 +1009,15 @@ impl ExecContext {
                         None => tracing::debug!("encode_cycle: Algebra pool {:?} missing exec (router unknown?)", leg.pool_id),
                     }
                 }
+                // Metric propAMM — SimpleRouter exactInputSingle
+                // (sentinel 27), same fixed/dynamic rule as Fluid.
+                DexType::Metric => {
+                    let amt = if has_v4 && !leg.amount_in.is_zero() { Some(leg.amount_in) } else { None };
+                    match exec.metric {
+                        Some(m) => calls.push(enc_metric(&m, leg.pool_id, token_in, token_out, amt, block_deadline)),
+                        None => tracing::debug!("encode_cycle: Metric pool {:?} missing exec", leg.pool_id),
+                    }
+                }
                 _ => {
                     let swap_data: Vec<u8> = (token_in, token_out, leg.amount_in, leg.amount_out).abi_encode_params();
                     calls.push(IArbitrageRouter::Call3 { target: leg.pool_id, data: swap_data.into() });
@@ -1082,6 +1138,10 @@ impl ExecContext {
                     DexType::Algebra => match exec.algebra {
                         Some(a) => calls.push(enc_algebra(&a, token_in, token_out, Some(leg.amount_in), block_deadline)),
                         None => tracing::debug!("encode_merged: Algebra missing exec"),
+                    },
+                    DexType::Metric => match exec.metric {
+                        Some(m) => calls.push(enc_metric(&m, leg.pool_id, token_in, token_out, Some(leg.amount_in), block_deadline)),
+                        None => tracing::debug!("encode_merged: Metric missing exec"),
                     },
                     DexType::VelodromeV2Volatile | DexType::VelodromeV2Stable => {
                         let stable = matches!(dex_type, DexType::VelodromeV2Stable);
@@ -1929,7 +1989,7 @@ pub fn dragon_init_code_from_artifact(artifact_path: &str, chain: Chain) -> Resu
 /// 3 Solidly (original Route), 4 LiquidityBook, 5 Fluid, 6 InfinityCLAMM,
 /// 7 Aave, 8 RocketRETH, 9 SolidlyVelo (Velodrome Route, data=factory),
 /// 10 Curve, 11 Balancer, 12 V3Router02 (no-deadline params),
-/// 13 Slipstream/Ramses tickSpacing, 14 CamelotV2, 15 Algebra. Kinds 5-8
+/// 13 Slipstream/Ramses tickSpacing, 14 CamelotV2, 15 Algebra, 16 Metric. Kinds 5-8
 /// and 10-11 carry the same sentinel payload bytes as the
 /// ArbitrageRouter legs (dynamic amount).
 pub fn encode_dragon_cycle_calldata(
@@ -2154,6 +2214,14 @@ pub fn encode_dragon_cycle_calldata(
                 let call = enc_algebra(&exec, token_in, token_out, None, deadline);
                 IDragonArbExecutor::DragonLeg {
                     kind: 15, router: exec.router, tokenIn: token_in, tokenOut: token_out,
+                    fee: zero24, data: call.data,
+                }
+            }
+            DexType::Metric => {
+                let exec = pool_exec.get(&leg.pool_id).and_then(|e| e.metric)?;
+                let call = enc_metric(&exec, leg.pool_id, token_in, token_out, None, deadline);
+                IDragonArbExecutor::DragonLeg {
+                    kind: 16, router: exec.router, tokenIn: token_in, tokenOut: token_out,
                     fee: zero24, data: call.data,
                 }
             }
