@@ -1931,6 +1931,12 @@ pub const MANTLE_WMNT: Address = address!("78c1b0C915c4FAA5FffA6CAbf0219DA63d7f4
 pub const MANTLE_USDC: Address = address!("09Bc4E0D864854c6aFB6eB9A9cdF58aC190D0dF9"); // 6 dec
 pub const MANTLE_UNIV3_FACTORY: Address = address!("0d922Fb1Bc191F64970ac40376643808b4B74Df9");
 pub const MANTLE_UNIV3_QUOTER_V2: Address = address!("dD489C75be1039ec7d843A6aC2Fd658350B067Cf");
+/// Official Uniswap SwapRouter02 on Mantle (Uniswap governance deployments
+/// list; factory()/WETH9() verified on-chain 2026-12-27, no-deadline
+/// selector 0x04e45aaf only). Without it the leg fell back to the
+/// Ethereum-canonical 0x68b3…45, which has no code on Mantle, so every
+/// uniswap_v3 leg reverted empty.
+pub const MANTLE_UNIV3_ROUTER: Address = address!("738fD6d10bCc05c230388B4027CAd37f82fe2AF2");
 pub const MANTLE_UNIV3_FROM_BLOCK: u64 = 20_000_000;
 pub const MANTLE_AGNI_V3_FACTORY: Address = address!("25780dc8Fc3cfBD75F33bFDAB65e969b603b2035");
 pub const MANTLE_AGNI_V3_QUOTER_V2: Address = address!("c4aaDc921E1cdb66c5300Bc158a313292923C0cb");
@@ -1963,9 +1969,9 @@ pub const MANTLE_CONFIG: ChainConfig = ChainConfig {
     ],
     dexes: &[
         // Uniswap V3 (official GFX deployment) — on-chain PoolCreated
-        // scan + verified QuoterV2. No router wired: only the
-        // UniversalRouter address is published, SwapRouter unconfirmed.
-        DexEntry::onchain_v3("uniswap_v3", MANTLE_UNIV3_FACTORY, MANTLE_UNIV3_QUOTER_V2, MANTLE_UNIV3_FROM_BLOCK),
+        // scan + verified QuoterV2/SwapRouter02.
+        DexEntry::onchain_v3("uniswap_v3", MANTLE_UNIV3_FACTORY, MANTLE_UNIV3_QUOTER_V2, MANTLE_UNIV3_FROM_BLOCK)
+            .with_router(MANTLE_UNIV3_ROUTER),
         // Agni V3 — on-chain PoolCreated scan + verified QuoterV2/router.
         DexEntry::onchain_v3("agni_v3", MANTLE_AGNI_V3_FACTORY, MANTLE_AGNI_V3_QUOTER_V2, MANTLE_AGNI_V3_FROM_BLOCK)
             .with_router(MANTLE_AGNI_V3_ROUTER),
@@ -2744,6 +2750,10 @@ pub fn uniswap_v3_router(chain: Chain) -> Address {
         // factory()/WETH9() verified 2026-12-27). The canonical
         // 0x68b3…45 fallback is NOT a router on Monad.
         Chain::Monad => MONAD_UNISWAP_V3_ROUTER,
+        // Uniswap SwapRouter02 on Mantle (official deployments list;
+        // factory()/WETH9() verified 2026-12-27). The canonical
+        // 0x68b3…45 fallback has no code on Mantle.
+        Chain::Mantle => MANTLE_UNIV3_ROUTER,
         _ => address!("68b3465833fb72a70ecdf485e0e4c7bd8665fc45"),
     }
 }
@@ -3006,6 +3016,13 @@ pub fn is_deadline_v3_router(router: Address) -> bool {
         // 2026-12-20 by selector probe: 0x414bf389 reverts 'AS',
         // 0x04e45aaf reverts empty).
         MANTLE_FLUXION_V3_ROUTER,
+        // Agni / FusionX V3 routers on Mantle (deadline selector
+        // 0x414bf389 present, 0x04e45aaf absent in bytecode, factory()
+        // verified on-chain 2026-12-27). Encoding them as SwapRouter02
+        // kind reverted every Mantle V3 leg empty — Mantle CONFIRM
+        // executed 0/3072 until this wiring.
+        MANTLE_AGNI_V3_ROUTER,
+        MANTLE_FUSIONX_V3_ROUTER,
         // Ramses CL router on Arbitrum (same selector probe 2026-12-20).
         ARB_RAMSES_CL_ROUTER,
         // AchSwap V3 SwapRouter on Arc (legacy deadline interface per

@@ -882,6 +882,25 @@ mod tests {
         }
     }
 
+    // Mantle V3 execution wiring (2026-12-27): Agni/FusionX/Fluxion
+    // routers are deadline-form; Uniswap V3 carries its own SwapRouter02
+    // (canonical 0x68b3…45 has no code on Mantle). Missing any of these
+    // reverted every Mantle leg (CONFIRM executed 0/3072).
+    #[test]
+    fn mantle_v3_router_wiring() {
+        for r in [crate::constants::MANTLE_AGNI_V3_ROUTER,
+                  crate::constants::MANTLE_FUSIONX_V3_ROUTER,
+                  crate::constants::MANTLE_FLUXION_V3_ROUTER] {
+            assert!(crate::constants::is_deadline_v3_router(r));
+        }
+        assert!(!crate::constants::is_deadline_v3_router(crate::constants::MANTLE_UNIV3_ROUTER));
+        assert_eq!(crate::constants::uniswap_v3_router(Chain::Mantle),
+                   crate::constants::MANTLE_UNIV3_ROUTER);
+        assert!(crate::constants::MANTLE_CONFIG.dexes.iter()
+            .find(|d| d.name == "uniswap_v3")
+            .is_some_and(|d| d.router == Some(crate::constants::MANTLE_UNIV3_ROUTER)));
+    }
+
     #[test]
     fn empty_registry_yields_no_discoveries() {
         assert!(build_discoveries(&[], "k", Chain::Ethereum).is_empty());
