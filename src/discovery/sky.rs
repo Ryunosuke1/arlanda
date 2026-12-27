@@ -14,6 +14,12 @@
 //!   (`constants::aave_v3_pool`): reserves enumerated on-chain via
 //!   `getReservesList` + `getReserveData`, so no aToken address is guessed.
 //!   Frozen dust reserves (frozen with supply cap ≤ 1 token) are skipped.
+//! - Stablecoin-leg expansion (2026-12-27): Spark PSM3 pair legs on
+//!   Base/Arbitrum (USDS/sUSDS/USDC, sentinel 27), Compound III Comet
+//!   cUSDCv3↔USDC on Ethereum/Base/Arbitrum (sentinel 28), and LST
+//!   primary mint WETH→stETH/frxETH (sentinel 29,
+//!   redeem non-atomic). Addresses from primary registries/docs and
+//!   verified on-chain; see constants.
 //!
 //! Pools are emitted stale at par rate; the enumerator refresh measures the
 //! real rate/caps before topology prices them.
@@ -248,6 +254,75 @@ impl PoolDiscovery for SkyDiscovery {
             // sUSDe ERC-4626: deposit atomic, redeem has the Ethena
             // cooldown ⇒ share→asset direction is non-atomic.
             pools.push(erc4626(chain, SUSDE_ADDRESS, USDE_ADDRESS, 18, 18, [false, true]));
+            // LST primary mint: WETH→stETH (Lido submit, 1:1) and
+            // WETH→frxETH (frxETHMinter submit, 1:1, no mint fee).
+            // Redeem is non-atomic (stETH withdrawal queue; frxETH has no
+            // direct redeem) ⇒ atomic = [false, true], mint executes via
+            // sentinel 29.
+            pools.push(AnyPool::Linear(LinearPool::new(
+                chain, STETH_ADDRESS,
+                LinearKind::LstMint { minter: Address::ZERO },
+                LinearRateSource::Fixed,
+                STETH_ADDRESS, WETH_ADDRESS, 18, 18, [false, true],
+            )));
+            pools.push(AnyPool::Linear(LinearPool::new(
+                chain, FRXETH_ADDRESS,
+                LinearKind::LstMint { minter: constants::FRXETH_MINTER },
+                LinearRateSource::Fixed,
+                FRXETH_ADDRESS, WETH_ADDRESS, 18, 18, [false, true],
+            )));
+        }
+
+        // Spark PSM3 pair legs (Base / Arbitrum): USDS↔USDC, sUSDS↔USDC,
+        // sUSDS↔USDS — 3 legs per chain, all atomic swapExactIn.
+        // Addresses: sparkdotfi/spark-address-registry (primary), getters
+        // + previews verified on-chain 2026-12-27.
+        let psm3 = match chain {
+            Chain::Base => Some((
+                constants::BASE_PSM3,
+                constants::BASE_USDS,
+                constants::BASE_SUSDS,
+            )),
+            Chain::Arbitrum => Some((
+                constants::ARB_PSM3,
+                constants::ARB_USDS,
+                constants::ARB_SUSDS,
+            )),
+            _ => None,
+        };
+        if let (Some((psm, usds, susds)), Some(usdc)) = (psm3, self.usdc_address) {
+            for (t0, t1, d0, d1) in [
+                (usds, usdc, 18u8, 6u8),
+                (susds, usdc, 18, 6),
+                (susds, usds, 18, 18),
+            ] {
+                // Synthetic per-pair pool id: engine dedupe is by pool
+                // id, so the 3 pair legs cannot share the PSM3 address.
+                let mut preimage = Vec::with_capacity(60);
+                preimage.extend_from_slice(psm.as_slice());
+                preimage.extend_from_slice(t0.as_slice());
+                preimage.extend_from_slice(t1.as_slice());
+                let id = Address::from_slice(&alloy::primitives::keccak256(&preimage)[..20]);
+                pools.push(AnyPool::Linear(LinearPool::new(
+                    chain, id, LinearKind::Psm3 { psm }, LinearRateSource::Fixed,
+                    t0, t1, d0, d1, [true, true],
+                )));
+            }
+        }
+
+        // Compound III Comet USDC markets (Ethereum / Base / Arbitrum):
+        // cUSDCv3↔USDC 1:1 present-value supply/withdraw.
+        let comet = match chain {
+            Chain::Ethereum => Some(constants::ETH_COMET_USDC),
+            Chain::Base => Some(constants::BASE_COMET_USDC),
+            Chain::Arbitrum => Some(constants::ARB_COMET_USDC),
+            _ => None,
+        };
+        if let (Some(comet), Some(usdc)) = (comet, self.usdc_address) {
+            pools.push(AnyPool::Linear(LinearPool::new(
+                chain, comet, LinearKind::Comet, LinearRateSource::Fixed,
+                comet, usdc, 6, 6, [true, true],
+            )));
         }
 
         // Aave aToken legs (all chains with a verified Pool).

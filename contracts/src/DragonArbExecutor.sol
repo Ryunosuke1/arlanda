@@ -149,6 +149,34 @@ interface IRocketTokenReth {
     function burn(uint256 rethAmount) external;
 }
 
+/// Spark PSM3 (Base/Arbitrum): swap among USDS/sUSDS/USDC.
+interface IPsm3 {
+    function swapExactIn(
+        address assetIn,
+        address assetOut,
+        uint256 amountIn,
+        uint256 minAmountOut,
+        address receiver,
+        uint256 referralCode
+    ) external returns (uint256 amountOut);
+}
+
+/// Compound III Comet base-asset supply/withdraw.
+interface IComet {
+    function supply(address asset, uint256 amount) external;
+    function withdraw(address asset, uint256 amount) external;
+}
+
+/// Lido stETH primary mint.
+interface IStEth {
+    function submit(address referral) external payable returns (uint256 shares);
+}
+
+/// frxETHMinter primary mint (1:1, no mint fee).
+interface IFrxEthMinter {
+    function submit() external payable;
+}
+
 
 /// WETH9 wrap/unwrap of native ETH.
 interface IWETH9 {
@@ -320,7 +348,10 @@ contract DragonArbExecutor is LiquidityBookLeg {
         V3Router02,  // 12: Uniswap SwapRouter02 (no deadline in params)
         Slipstream,  // 13: tickSpacing-keyed exactInputSingle w/ deadline; fee = tickSpacing (uint24 cast)
         CamelotV2,   // 14: Camelot-style V2 (HyperSwap); SupportingFeeOnTransfer form, referrer = address(0)
-        Algebra      // 15: Algebra CL; data = sentinel-26 payload (router, tokenIn, tokenOut, deployer, hasDeployer, amountIn, deadline)
+        Algebra,     // 15: Algebra CL; data = sentinel-26 payload (router, tokenIn, tokenOut, deployer, hasDeployer, amountIn, deadline)
+        Psm3,        // 16: Spark PSM3; data = sentinel-27 payload (psm, tokenIn, tokenOut, amountIn)
+        Comet,       // 17: Compound III Comet; data = sentinel-28 payload (comet, baseToken, tokenIn, amountIn)
+        LstMint      // 18: LST primary mint; data = sentinel-29 payload (lst, weth, minter, tokenIn, amountIn)
     }
 
     /// A swap leg. For V2/V3: `router` is the DEX router, `tokenIn`/`tokenOut`
@@ -523,6 +554,9 @@ contract DragonArbExecutor is LiquidityBookLeg {
             if (leg.kind == Kind.Curve) { _execCurve(leg.data, leg.fee != 0); continue; }
             if (leg.kind == Kind.Balancer) { _execBalancer(leg.data); continue; }
             if (leg.kind == Kind.Algebra) { _execAlgebraSwap(leg.data); continue; }
+            if (leg.kind == Kind.Psm3) { _execPsm3(leg.data); continue; }
+            if (leg.kind == Kind.Comet) { _execComet(leg.data); continue; }
+            if (leg.kind == Kind.LstMint) { _execLstMint(leg.data); continue; }
 
             if (leg.kind == Kind.KlaySwap) {
                 // KLAYswap: call the pool (leg.router) directly. The native-KAIA
@@ -921,6 +955,62 @@ contract DragonArbExecutor is LiquidityBookLeg {
         }
     }
 
+
+    /// Spark PSM3 swap. data: (psm, tokenIn, tokenOut, amountIn).
+    /// amountIn == 0 -> full balance of tokenIn. Mirrors
+    /// ArbitrageRouter._execPsm3 (sentinel 27).
+    function _execPsm3(bytes memory data) internal {
+        (address psm, address tokenIn, address tokenOut, uint256 amountIn) =
+            abi.decode(data, (address, address, address, uint256));
+        if (amountIn == 0) {
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IERC20(tokenIn).forceApprove(psm, amountIn);
+        IPsm3(psm).swapExactIn(tokenIn, tokenOut, amountIn, 0, address(this), 0);
+    }
+
+    /// Compound III Comet supply/withdraw, keyed by tokenIn.
+    /// data: (comet, baseToken, tokenIn, amountIn). amountIn == 0 -> full
+    /// balance. Withdraw capped to the Comet balance (an over-balance
+    /// withdraw would borrow). Mirrors ArbitrageRouter._execComet
+    /// (sentinel 28).
+    function _execComet(bytes memory data) internal {
+        (address comet, address baseToken, address tokenIn, uint256 amountIn) =
+            abi.decode(data, (address, address, address, uint256));
+        if (tokenIn == baseToken) {
+            if (amountIn == 0) {
+                amountIn = IERC20(baseToken).balanceOf(address(this));
+            }
+            if (amountIn == 0) return;
+            IERC20(baseToken).forceApprove(comet, amountIn);
+            IComet(comet).supply(baseToken, amountIn);
+        } else {
+            uint256 bal = IERC20(comet).balanceOf(address(this));
+            if (bal == 0) return;
+            uint256 amount = amountIn == 0 || amountIn > bal ? bal : amountIn;
+            IComet(comet).withdraw(baseToken, amount);
+        }
+    }
+
+    /// LST primary mint (mint only). data: (lst, weth, minter, tokenIn,
+    /// amountIn). amountIn == 0 -> full WETH balance. Mirrors
+    /// ArbitrageRouter._execLstMint (sentinel 29).
+    function _execLstMint(bytes memory data) internal {
+        (address lst, address weth, address minter, address tokenIn, uint256 amountIn) =
+            abi.decode(data, (address, address, address, address, uint256));
+        if (tokenIn != weth) return;
+        if (amountIn == 0) {
+            amountIn = IERC20(weth).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IWETH9(weth).withdraw(amountIn);
+        if (minter == address(0)) {
+            IStEth(lst).submit{value: amountIn}(address(0));
+        } else {
+            IFrxEthMinter(minter).submit{value: amountIn}();
+        }
+    }
 
     /// Recover any token stranded in the contract (e.g. leftover from a partial
     /// cycle or a non-closed route).

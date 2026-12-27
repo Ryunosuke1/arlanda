@@ -265,6 +265,12 @@ pub(crate) fn swap_solidly_sentinel() -> Address { let mut b = [0u8; 20]; b[19] 
 pub(crate) fn swap_camelot_v2_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 25; Address::new(b) }
 /// Algebra CL swap, sentinel 26 (see arlanda::executor::enc_algebra).
 pub(crate) fn swap_algebra_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 26; Address::new(b) }
+/// Spark PSM3 swapExactIn, sentinel 27 (see arlanda::executor::enc_psm3).
+pub(crate) fn swap_psm3_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 27; Address::new(b) }
+/// Compound III Comet supply/withdraw, sentinel 28.
+pub(crate) fn swap_comet_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 28; Address::new(b) }
+/// LST primary mint (stETH/frxETH submit), sentinel 29.
+pub(crate) fn swap_lst_mint_sentinel() -> Address { let mut b = [0u8; 20]; b[19] = 29; Address::new(b) }
 
 /// Solidly leg encoder (mirrors executor.rs): Velodrome-style Route when
 /// `route_with_factory`, else original Solidly sentinel 24. Returns None
@@ -320,6 +326,12 @@ pub(crate) enum SkyExec {
     Aave { pool: Address, atoken: Address, underlying: Address, atomic: [bool; 2] },
     /// Rocket Pool rETH mint (WETH→rETH) / burn (rETH→WETH).
     RocketReth { reth: Address, weth: Address, deposit_pool: Address, atomic: [bool; 2] },
+    /// Spark PSM3 pair swap.
+    Psm3 { psm: Address, token0: Address, token1: Address, atomic: [bool; 2] },
+    /// Compound III Comet supply (base→comet) / withdraw (comet→base).
+    Comet { comet: Address, base: Address, atomic: [bool; 2] },
+    /// LST primary mint (WETH→lst only).
+    LstMint { lst: Address, weth: Address, minter: Address, atomic: [bool; 2] },
     /// Detection-only (cbETH RateOnly / unhandled PSM): never encoded.
     Psm,
 }
@@ -373,6 +385,25 @@ pub(crate) fn encode_aave_call(pool: Address, atoken: Address, underlying: Addre
 pub(crate) fn encode_rocket_reth_call(reth: Address, weth: Address, deposit_pool: Address, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
     let data: Vec<u8> = (reth, weth, deposit_pool, token_in, amount_in.unwrap_or(U256::ZERO)).abi_encode_params();
     IArbitrageRouter::Call3 { target: swap_rocket_reth_sentinel(), data: data.into() }
+}
+
+/// Encode a Spark PSM3 swap leg: (psm, tokenIn, tokenOut, amountIn).
+pub(crate) fn encode_psm3_call(psm: Address, token_in: Address, token_out: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
+    let data: Vec<u8> = (psm, token_in, token_out, amount_in.unwrap_or(U256::ZERO)).abi_encode_params();
+    IArbitrageRouter::Call3 { target: swap_psm3_sentinel(), data: data.into() }
+}
+
+/// Encode a Compound III Comet supply/withdraw leg: (comet, baseToken,
+/// tokenIn, amountIn). None → dynamic.
+pub(crate) fn encode_comet_call(comet: Address, base: Address, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
+    let data: Vec<u8> = (comet, base, token_in, amount_in.unwrap_or(U256::ZERO)).abi_encode_params();
+    IArbitrageRouter::Call3 { target: swap_comet_sentinel(), data: data.into() }
+}
+
+/// Encode an LST primary mint leg: (lst, weth, minter, tokenIn, amountIn).
+pub(crate) fn encode_lst_mint_call(lst: Address, weth: Address, minter: Address, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
+    let data: Vec<u8> = (lst, weth, minter, token_in, amount_in.unwrap_or(U256::ZERO)).abi_encode_params();
+    IArbitrageRouter::Call3 { target: swap_lst_mint_sentinel(), data: data.into() }
 }
 
 // ---------------------------------------------------------------------------
@@ -596,6 +627,15 @@ pub(crate) fn build_sky_exec(pools: &[arlanda::pool::AnyPool]) -> HashMap<(Addre
                 },
                 LinearKind::RocketReth { deposit_pool, .. } => SkyExec::RocketReth {
                     reth: l.tokens[0], weth: l.tokens[1], deposit_pool, atomic: l.atomic,
+                },
+                LinearKind::Psm3 { psm } => SkyExec::Psm3 {
+                    psm, token0: l.tokens[0], token1: l.tokens[1], atomic: l.atomic,
+                },
+                LinearKind::Comet => SkyExec::Comet {
+                    comet: l.tokens[0], base: l.tokens[1], atomic: l.atomic,
+                },
+                LinearKind::LstMint { minter } => SkyExec::LstMint {
+                    lst: l.tokens[0], weth: l.tokens[1], minter, atomic: l.atomic,
                 },
                 LinearKind::RateOnly => SkyExec::Psm,
             };
@@ -854,6 +894,9 @@ pub(crate) fn encode_cycle_calldata(
                     Some(SkyExec::DaiUsds { converter, dai, usds }) => calls.push(encode_daiusds_call(converter, dai, usds, token_in, amt)),
                     Some(SkyExec::Aave { pool, atoken, underlying, atomic }) if atomic[usize::from(token_in != atoken)] => calls.push(encode_aave_call(pool, atoken, underlying, token_in, amt)),
                     Some(SkyExec::RocketReth { reth, weth, deposit_pool, atomic }) if atomic[usize::from(token_in != reth)] => calls.push(encode_rocket_reth_call(reth, weth, deposit_pool, token_in, amt)),
+                    Some(SkyExec::Psm3 { psm, token0, atomic, .. }) if atomic[usize::from(token_in != token0)] => calls.push(encode_psm3_call(psm, token_in, token_out, amt)),
+                    Some(SkyExec::Comet { comet, base, atomic }) if atomic[usize::from(token_in != comet)] => calls.push(encode_comet_call(comet, base, token_in, amt)),
+                    Some(SkyExec::LstMint { lst, weth, minter, atomic }) if atomic[usize::from(token_in != lst)] => calls.push(encode_lst_mint_call(lst, weth, minter, token_in, amt)),
                     _ => eprintln!("WARN: Sky/Linear leg {:?}→{:?} not executable (non-atomic/PSM/unknown) — skipping", token_in, token_out),
                 }
             }
@@ -1368,6 +1411,9 @@ pub(crate) fn encode_merged_cycles(
                     Some(SkyExec::DaiUsds { converter, dai, usds }) => calls.push(encode_daiusds_call(converter, dai, usds, token_in, Some(leg.amount_in))),
                     Some(SkyExec::Aave { pool, atoken, underlying, atomic }) if atomic[usize::from(token_in != atoken)] => calls.push(encode_aave_call(pool, atoken, underlying, token_in, Some(leg.amount_in))),
                     Some(SkyExec::RocketReth { reth, weth, deposit_pool, atomic }) if atomic[usize::from(token_in != reth)] => calls.push(encode_rocket_reth_call(reth, weth, deposit_pool, token_in, Some(leg.amount_in))),
+                    Some(SkyExec::Psm3 { psm, token0, atomic, .. }) if atomic[usize::from(token_in != token0)] => calls.push(encode_psm3_call(psm, token_in, token_out, Some(leg.amount_in))),
+                    Some(SkyExec::Comet { comet, base, atomic }) if atomic[usize::from(token_in != comet)] => calls.push(encode_comet_call(comet, base, token_in, Some(leg.amount_in))),
+                    Some(SkyExec::LstMint { lst, weth, minter, atomic }) if atomic[usize::from(token_in != lst)] => calls.push(encode_lst_mint_call(lst, weth, minter, token_in, Some(leg.amount_in))),
                     _ => tracing::debug!("encode_merged_cycles: Sky leg not executable"),
                 },
                 DexType::VelodromeSlipstream => {

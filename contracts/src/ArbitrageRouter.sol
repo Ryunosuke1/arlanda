@@ -241,6 +241,34 @@ interface IDaiUsds {
     function usdsToDai(address usr, uint256 wad) external;
 }
 
+/// Spark PSM3 (Base/Arbitrum): swap among USDS/sUSDS/USDC.
+interface IPsm3 {
+    function swapExactIn(
+        address assetIn,
+        address assetOut,
+        uint256 amountIn,
+        uint256 minAmountOut,
+        address receiver,
+        uint256 referralCode
+    ) external returns (uint256 amountOut);
+}
+
+/// Compound III Comet base-asset supply/withdraw.
+interface IComet {
+    function supply(address asset, uint256 amount) external;
+    function withdraw(address asset, uint256 amount) external;
+}
+
+/// Lido stETH primary mint.
+interface IStEth {
+    function submit(address referral) external payable returns (uint256 shares);
+}
+
+/// frxETHMinter primary mint (1:1, no mint fee).
+interface IFrxEthMinter {
+    function submit() external payable;
+}
+
 /// Balancer V3 Router single-token exact-in swap (pulls token-in via Permit2).
 interface IBalancerV3Router {
     function swapSingleTokenExactIn(
@@ -436,6 +464,23 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
     /// filters such cycles, never a silent mis-execution. Redeploy
     /// required before live Algebra legs.
     address constant SWAP_ALGEBRA = address(uint160(26));
+    /// Sentinel: Spark PSM3 swapExactIn (USDS/sUSDS/USDC pairs).
+    /// `data` = (psm, tokenIn, tokenOut, amountIn); amountIn == 0 -> dynamic.
+    /// Added 2026-12-27 (stablecoin legs). NOTE: deployed routers
+    /// predating this branch fall through to _execExternal on
+    /// address(27..29) and revert — whole-cycle validation filters such
+    /// cycles, never a silent mis-execution. Redeploy required before
+    /// live PSM3/Comet/LST-mint legs.
+    address constant SWAP_PSM3 = address(uint160(27));
+    /// Sentinel: Compound III Comet supply/withdraw. `data` =
+    /// (comet, baseToken, tokenIn, amountIn); amountIn == 0 -> dynamic.
+    /// tokenIn == baseToken -> supply; tokenIn == comet -> withdraw.
+    address constant SWAP_COMET = address(uint160(28));
+    /// Sentinel: LST primary mint (stETH submit / frxETHMinter submit),
+    /// mint only. `data` = (lst, weth, minter, tokenIn, amountIn);
+    /// amountIn == 0 -> dynamic. minter == address(0) -> lst.submit(0);
+    /// else minter.submit().
+    address constant SWAP_LST_MINT = address(uint160(29));
     /// Transient-storage slot holding the Infinity Vault expected to call
     /// `lockAcquired` (set immediately before `vault.lock`, cleared in the
     /// callback). Authenticates the callback without a constructor arg.
@@ -570,6 +615,12 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
                 _execCamelotV2Swap(calls[i].data);
             } else if (calls[i].target == SWAP_ALGEBRA) {
                 _execAlgebraSwap(calls[i].data);
+            } else if (calls[i].target == SWAP_PSM3) {
+                _execPsm3(calls[i].data);
+            } else if (calls[i].target == SWAP_COMET) {
+                _execComet(calls[i].data);
+            } else if (calls[i].target == SWAP_LST_MINT) {
+                _execLstMint(calls[i].data);
             } else if (calls[i].target == SWAP_LIQUIDITY_BOOK) {
                 _execLiquidityBookSwap(calls[i].data);
             } else {
@@ -1285,6 +1336,64 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
             if (ethReceived > 0) {
                 IWETH9(weth).deposit{value: ethReceived}();
             }
+        }
+    }
+
+    /// Spark PSM3 swap. data: (psm, tokenIn, tokenOut, amountIn).
+    /// amountIn == 0 -> full balance of tokenIn.
+    function _execPsm3(bytes memory data) internal {
+        (address psm, address tokenIn, address tokenOut, uint256 amountIn) =
+            abi.decode(data, (address, address, address, uint256));
+        if (amountIn == 0) {
+            amountIn = IERC20(tokenIn).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IERC20(tokenIn).forceApprove(psm, amountIn);
+        IPsm3(psm).swapExactIn(tokenIn, tokenOut, amountIn, 0, address(this), 0);
+    }
+
+    /// Compound III Comet supply/withdraw, keyed by tokenIn.
+    /// data: (comet, baseToken, tokenIn, amountIn). amountIn == 0 -> full
+    /// balance. Withdraw is capped to the Comet (present-value) balance:
+    /// supplying `amt` can credit `amt - 1` wei after index rounding, and
+    /// an exact-amount withdraw above balance would borrow instead of
+    /// reverting — capping keeps the leg a pure redeem.
+    function _execComet(bytes memory data) internal {
+        (address comet, address baseToken, address tokenIn, uint256 amountIn) =
+            abi.decode(data, (address, address, address, uint256));
+        if (tokenIn == baseToken) {
+            if (amountIn == 0) {
+                amountIn = IERC20(baseToken).balanceOf(address(this));
+            }
+            if (amountIn == 0) return;
+            IERC20(baseToken).forceApprove(comet, amountIn);
+            IComet(comet).supply(baseToken, amountIn);
+        } else {
+            uint256 bal = IERC20(comet).balanceOf(address(this));
+            if (bal == 0) return;
+            uint256 amount = amountIn == 0 || amountIn > bal ? bal : amountIn;
+            IComet(comet).withdraw(baseToken, amount);
+        }
+    }
+
+    /// LST primary mint, keyed by tokenIn == weth (mint only; redeem is
+    /// non-atomic and never encoded). data: (lst, weth, minter, tokenIn,
+    /// amountIn). amountIn == 0 -> full WETH balance. Unwrap WETH to
+    /// native ETH, then stETH.submit{value}(0) (minter == 0) or
+    /// frxETHMinter.submit{value}() — both mint 1:1 to this contract.
+    function _execLstMint(bytes memory data) internal {
+        (address lst, address weth, address minter, address tokenIn, uint256 amountIn) =
+            abi.decode(data, (address, address, address, address, uint256));
+        if (tokenIn != weth) return;
+        if (amountIn == 0) {
+            amountIn = IERC20(weth).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IWETH9(weth).withdraw(amountIn);
+        if (minter == address(0)) {
+            IStEth(lst).submit{value: amountIn}(address(0));
+        } else {
+            IFrxEthMinter(minter).submit{value: amountIn}();
         }
     }
 

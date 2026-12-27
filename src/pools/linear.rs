@@ -112,6 +112,24 @@ sol! {
         function getDepositFee() external view returns (uint256);
         function getDepositEnabled() external view returns (bool);
     }
+    /// Spark PSM3 (L2 Peg Stability Module): swaps among USDS / sUSDS /
+    /// USDC at the SSR-accrued rate, no explicit fee. `previewSwapExactIn`
+    /// is the exact quote; USDC sits in `pocket`, USDS/sUSDS in the PSM3
+    /// contract itself.
+    #[sol(rpc)]
+    interface IPsm3 {
+        function previewSwapExactIn(address assetIn, address assetOut, uint256 amountIn)
+            external view returns (uint256 amountOut);
+        function pocket() external view returns (address);
+    }
+    /// Compound III Comet (single-base-asset market). The Comet token
+    /// balance is present value: supply(base, x) credits x of balance,
+    /// withdraw(base, x) debits x — a 1:1 nominal leg like an aToken.
+    #[sol(rpc)]
+    interface IComet {
+        function isSupplyPaused() external view returns (bool);
+        function isWithdrawPaused() external view returns (bool);
+    }
 }
 
 pub const ONE_E18: u128 = 1_000_000_000_000_000_000;
@@ -154,6 +172,30 @@ pub enum LinearKind {
     /// `type(uint256).max` (dynamic) — an exact-amount withdraw reverts
     /// (measured on mainnet aWETH, 2026-12-15).
     AaveAToken { pool: Address },
+    /// Spark PSM3 pair leg: tokens = [assetA, assetB] (any two of
+    /// USDS/sUSDS/USDC). One LinearPool per pair (3 per chain); the pool
+    /// id is a synthetic per-pair hash (engine dedupe is by pool id, so
+    /// sharing the PSM3 contract as id would drop 2 of 3 legs) and the
+    /// contract address rides in the variant. Rate from
+    /// `previewSwapExactIn` (SSR accrual for sUSDS pairs, par for
+    /// USDS↔USDC); cap from the output asset actually held by PSM3 +
+    /// pocket. Executable via router sentinel 27 (SWAP_PSM3).
+    Psm3 { psm: Address },
+    /// Compound III Comet base-asset leg: tokens = [comet, baseToken],
+    /// id = comet (the cToken IS the Comet contract). 1:1 present-value
+    /// nominal; withdraw cap = min(totalSupply, base liquidity held),
+    /// supply uncapped unless paused. Executable via router sentinel 28
+    /// (SWAP_COMET): supply(base, amt) / withdraw(base, amt).
+    Comet,
+    /// LST primary mint (stETH `submit`, frxETH via frxETHMinter
+    /// `submit`): tokens = [lst, WETH], id = lst. Mint is 1:1 and atomic
+    /// (WETH.withdraw → submit{value}); redeem is NOT atomic (stETH
+    /// withdrawal queue; frxETH has no direct redeem), so atomic =
+    /// [false, true] and the lst→WETH direction is detection-only at par.
+    /// `minter` = ZERO means submit lives on the lst token itself (stETH,
+    /// `submit(address)`); otherwise `minter.submit()` (frxETH).
+    /// Executable via router sentinel 29 (SWAP_LST_MINT), mint only.
+    LstMint { minter: Address },
 }
 
 /// How the share→asset rate is read on refresh.
@@ -236,6 +278,16 @@ fn rocket_burn_cap(collateral_eth: U256, rate01_e18: U256) -> U256 {
         return U256::ZERO;
     }
     collateral_eth.saturating_mul(U256::from(ONE_E18)) / rate01_e18
+}
+
+/// Max input (in-token base units) whose linear output fits in
+/// `avail_out` of output-token base units at `rate_e18`:
+/// `cap = avail_out · 1e18 / rate`. Zero rate ⇒ zero cap.
+fn cap_from_avail(avail_out: U256, rate_e18: U256) -> U256 {
+    if rate_e18.is_zero() {
+        return U256::ZERO;
+    }
+    avail_out.saturating_mul(U256::from(ONE_E18)) / rate_e18
 }
 
 /// 1:1 human-unit rate between two decimal scales, as (rate01_e18, rate10_e18).
@@ -553,6 +605,85 @@ impl LinearPool {
                 };
                 Ok(())
             }
+            LinearKind::Psm3 { psm: psm_addr } => {
+                let psm = IPsm3::new(psm_addr, provider);
+                let (t0, t1) = (self.tokens[0], self.tokens[1]);
+                let (u0, u1) = (unit(self.token0_decimals), unit(self.token1_decimals));
+                let (out01, out10, pocket) = provider
+                    .multicall()
+                    .add(psm.previewSwapExactIn(t0, t1, u0))
+                    .add(psm.previewSwapExactIn(t1, t0, u1))
+                    .add(psm.pocket())
+                    .aggregate()
+                    .await
+                    .map_err(|e| rpc(&e))?;
+                self.rate01_e18 = rate_e18(out01, u0);
+                self.rate10_e18 = rate_e18(out10, u1);
+                // Output-side availability: USDC is held in `pocket`,
+                // USDS/sUSDS in the PSM3 contract; summing both balances
+                // per token is exact for the held asset and 0 for the
+                // other location. A zero preview (paused/empty side) caps
+                // that direction to 0 via the zero rate.
+                let (bal0_psm, bal1_psm, bal0_pocket, bal1_pocket) = provider
+                    .multicall()
+                    .add(IERC20::new(t0, provider).balanceOf(psm_addr))
+                    .add(IERC20::new(t1, provider).balanceOf(psm_addr))
+                    .add(IERC20::new(t0, provider).balanceOf(pocket))
+                    .add(IERC20::new(t1, provider).balanceOf(pocket))
+                    .aggregate()
+                    .await
+                    .map_err(|e| rpc(&e))?;
+                let avail0 = bal0_psm.saturating_add(if pocket == psm_addr { U256::ZERO } else { bal0_pocket });
+                let avail1 = bal1_psm.saturating_add(if pocket == psm_addr { U256::ZERO } else { bal1_pocket });
+                self.cap_in[0] = cap_from_avail(avail1, self.rate01_e18);
+                self.cap_in[1] = cap_from_avail(avail0, self.rate10_e18);
+                Ok(())
+            }
+            LinearKind::Comet => {
+                let comet = IComet::new(self.id, provider);
+                let (supply_paused, withdraw_paused, total_supply, base_held) = provider
+                    .multicall()
+                    .add(comet.isSupplyPaused())
+                    .add(comet.isWithdrawPaused())
+                    .add(IERC20::new(self.tokens[0], provider).totalSupply())
+                    .add(IERC20::new(self.tokens[1], provider).balanceOf(self.id))
+                    .aggregate()
+                    .await
+                    .map_err(|e| rpc(&e))?;
+                // Present-value balance: 1:1 nominal both ways (decimals
+                // of cToken and base match on the wired markets).
+                let (r01, r10) = par_rates(self.token0_decimals, self.token1_decimals);
+                self.rate01_e18 = r01;
+                self.rate10_e18 = r10;
+                // Withdraw (comet→base) bounded by supplied total and by
+                // base liquidity actually held (the rest is borrowed out).
+                self.cap_in[0] = if withdraw_paused {
+                    U256::ZERO
+                } else {
+                    cap_from_avail(base_held.min(total_supply), r01)
+                };
+                // Supply (base→comet): Comet has no supply cap.
+                self.cap_in[1] = if supply_paused { U256::ZERO } else { U256::MAX };
+                Ok(())
+            }
+            LinearKind::LstMint { .. } => {
+                // Mint is 1:1 (stETH submit credits the ETH amount as
+                // balance; frxETHMinter mints 1:1, no mint fee). The
+                // lst→WETH par rate is detection-only (atomic[0] = false:
+                // withdrawal queue / no direct redeem). totalSupply read
+                // proves the token answers; it bounds the detection cap.
+                let total_supply = IERC20::new(self.tokens[0], provider)
+                    .totalSupply()
+                    .call()
+                    .await
+                    .map_err(|e| rpc(&e))?;
+                let (r01, r10) = par_rates(self.token0_decimals, self.token1_decimals);
+                self.rate01_e18 = r01;
+                self.rate10_e18 = r10;
+                self.cap_in[0] = total_supply;
+                self.cap_in[1] = U256::MAX;
+                Ok(())
+            }
         }
     }
 
@@ -616,6 +747,13 @@ impl LinearPool {
                 } else {
                     vault.previewDeposit(amount_in).call().await.map_err(|e| rpc(&e))?
                 }
+            }
+            (LinearKind::Psm3 { psm }, _) => {
+                IPsm3::new(psm, provider)
+                    .previewSwapExactIn(token_in, token_out, amount_in)
+                    .call()
+                    .await
+                    .map_err(|e| rpc(&e))?
             }
             (_, LinearRateSource::OneArg { fwd, rev }) => {
                 let sel = if dir == 0 { Some(fwd) } else { rev };
@@ -782,6 +920,24 @@ mod tests {
         // Collateral 19 wei ⇒ burn cap 16 wei rETH (direction suppressed).
         assert_eq!(rocket_burn_cap(U256::from(19u8), rate01), U256::from(16u8));
         assert_eq!(rocket_burn_cap(U256::ZERO, rate01), U256::ZERO);
+    }
+
+    #[test]
+    fn cap_from_avail_bounds_output() {
+        // sUSDS(18)→USDC(6) at 1.05: rate01_e18 = 1_050_000; 105 USDC held
+        // ⇒ cap = 100 sUSDS exactly.
+        let rate = U256::from(1_050_000u64);
+        assert_eq!(
+            cap_from_avail(U256::from(105_000_000u64), rate),
+            U256::from(100u128) * U256::from(ONE_E18)
+        );
+        // USDC(6)→sUSDS(18) reciprocal rate10_e18 ≈ 0.95238e30; 100 sUSDS
+        // held ⇒ cap ≈ 105 USDC (floor).
+        let rate10 = U256::from(ONE_E18) * U256::from(ONE_E18) / rate;
+        let cap = cap_from_avail(U256::from(100u128) * U256::from(ONE_E18), rate10);
+        assert!(cap <= U256::from(105_000_000u64) && cap > U256::from(104_999_000u64), "cap={cap}");
+        assert_eq!(cap_from_avail(U256::from(1u8), U256::ZERO), U256::ZERO);
+        assert_eq!(cap_from_avail(U256::ZERO, rate), U256::ZERO);
     }
 
     #[test]
