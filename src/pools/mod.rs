@@ -48,3 +48,63 @@ pub use fluid::FluidPool;
 pub use pancake_infinity::PancakeInfinityPool;
 pub use linear::{LinearPool, LinearKind, LinearRateSource};
 pub use algebra::{AlgebraPool, AlgebraVariant};
+
+use alloy::primitives::{Address, U256};
+use alloy::providers::Provider;
+use std::future::Future;
+
+/// Batched reserve refresh shared by the Velodrome/Solidly pool families.
+///
+/// The old per-family loops ran 32-pool multicalls strictly sequentially:
+/// Sonic's Shadow+Equalizer alone are ~20.7k Solidly pools (18,429 +
+/// 2,273, measured 2026-12-22), i.e. ~650 sequential multicalls per refresh
+/// against a 30s enumerator timeout — a guaranteed timeout at any RPC
+/// latency above ~45ms/call, and one failed batch aborted the whole family.
+/// This runs 256-pool multicalls 16-wide (Sonic: ~81 batches, ~6 waves;
+/// mirrors the UniswapV2 concurrent refresh, scaled for 20k+ pool venues)
+/// and returns `None` per pool in a failed batch so the caller marks just
+/// those stale instead of aborting the refresh.
+pub(crate) async fn batched_reserves<P, F, Fut>(
+    provider: &P,
+    ids: &[Address],
+    fetch: F,
+) -> Vec<Option<(U256, U256)>>
+where
+    P: Provider + Clone,
+    F: Fn(P, Vec<Address>) -> Fut,
+    Fut: Future<Output = Result<Vec<(U256, U256)>, ArlandaError>>,
+{
+    use futures::stream::{self, StreamExt};
+    const BATCH: usize = 256;
+    const CONCURRENCY: usize = 16;
+    let batches: Vec<(usize, Vec<Address>)> = ids
+        .chunks(BATCH)
+        .enumerate()
+        .map(|(i, c)| (i * BATCH, c.to_vec()))
+        .collect();
+    let results = stream::iter(batches)
+        .map(|(start, batch_ids)| {
+            let provider = provider.clone();
+            let fut = fetch(provider, batch_ids);
+            async move { (start, fut.await) }
+        })
+        .buffer_unordered(CONCURRENCY)
+        .collect::<Vec<_>>()
+        .await;
+    let mut out: Vec<Option<(U256, U256)>> = vec![None; ids.len()];
+    let mut failed = 0usize;
+    for (start, res) in results {
+        match res {
+            Ok(reserves) => {
+                for (k, r) in reserves.into_iter().enumerate() {
+                    out[start + k] = Some(r);
+                }
+            }
+            Err(_) => failed += BATCH.min(ids.len() - start),
+        }
+    }
+    if failed > 0 {
+        tracing::warn!("batched reserve refresh: {failed} pool(s) in failed batches (marked stale)");
+    }
+    out
+}

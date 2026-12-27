@@ -157,72 +157,112 @@ impl UniswapV3Pool {
         if pools.is_empty() {
             return Ok(());
         }
-
+        // Chunks run concurrently (bounded): the old sequential pass needed
+        // 3 multicalls per 100 pools, so a few thousand V3 pools (Sonic
+        // Uni+Shadow+Sushi V3) blew the refresh timeout at public-RPC
+        // latency, and one failed chunk aborted the whole family. A failed
+        // chunk now marks just its pools stale.
+        use futures::stream::{self, StreamExt};
         const BATCH_SIZE: usize = 100;
-        for chunk in pools.chunks_mut(BATCH_SIZE) {
-            // slot0 decode shape differs for Slipstream CLPools (6 words,
-            // no feeProtocol) vs Uniswap/Ramses (7) — batch each shape
-            // separately; a mixed typed multicall would fail wholesale.
-            let uni_idx: Vec<usize> = chunk.iter().enumerate()
-                .filter(|(_, p)| !p.slipstream_slot0).map(|(i, _)| i).collect();
-            let slip_idx: Vec<usize> = chunk.iter().enumerate()
-                .filter(|(_, p)| p.slipstream_slot0).map(|(i, _)| i).collect();
-            let mut slot0_out: Vec<Option<(U256, i32)>> = vec![None; chunk.len()];
-            if !uni_idx.is_empty() {
-                let mut mc = provider.multicall().dynamic();
-                for &i in &uni_idx {
-                    mc = mc.add_dynamic(IUniswapV3Pool::new(chunk[i].id, provider).slot0());
+        const CONCURRENCY: usize = 8;
+        // (id, slipstream_slot0, dynamic_fee) per pool, chunked by index.
+        let meta: Vec<(Address, bool, bool)> =
+            pools.iter().map(|p| (p.id, p.slipstream_slot0, p.dynamic_fee)).collect();
+        let chunks: Vec<(usize, Vec<(Address, bool, bool)>)> = meta
+            .chunks(BATCH_SIZE)
+            .enumerate()
+            .map(|(i, c)| (i * BATCH_SIZE, c.to_vec()))
+            .collect();
+        type ChunkOut = Vec<(U256, i32, u128, Option<u32>)>;
+        let results = stream::iter(chunks)
+            .map(|(start, chunk)| {
+                let provider = provider.clone();
+                async move {
+                    let res: Result<ChunkOut, ArlandaError> = async {
+                        // slot0 decode shape differs for Slipstream CLPools
+                        // (6 words, no feeProtocol) vs Uniswap/Ramses (7) —
+                        // batch each shape separately; a mixed typed
+                        // multicall would fail wholesale.
+                        let mut slot0_out: Vec<Option<(U256, i32)>> = vec![None; chunk.len()];
+                        let uni_idx: Vec<usize> = chunk.iter().enumerate()
+                            .filter(|(_, c)| !c.1).map(|(i, _)| i).collect();
+                        let slip_idx: Vec<usize> = chunk.iter().enumerate()
+                            .filter(|(_, c)| c.1).map(|(i, _)| i).collect();
+                        if !uni_idx.is_empty() {
+                            let mut mc = provider.multicall().dynamic();
+                            for &i in &uni_idx {
+                                mc = mc.add_dynamic(IUniswapV3Pool::new(chunk[i].0, &provider).slot0());
+                            }
+                            let res = mc.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+                            for (j, &i) in uni_idx.iter().enumerate() {
+                                slot0_out[i] = Some((U256::from(res[j].sqrtPriceX96), res[j].tick.as_i32()));
+                            }
+                        }
+                        if !slip_idx.is_empty() {
+                            let mut mc = provider.multicall().dynamic();
+                            for &i in &slip_idx {
+                                mc = mc.add_dynamic(ISlipstreamPool::new(chunk[i].0, &provider).slot0());
+                            }
+                            let res = mc.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+                            for (j, &i) in slip_idx.iter().enumerate() {
+                                slot0_out[i] = Some((U256::from(res[j].sqrtPriceX96), res[j].tick.as_i32()));
+                            }
+                        }
+                        let mut multicall_liq = provider.multicall().dynamic();
+                        for c in &chunk {
+                            multicall_liq = multicall_liq.add_dynamic(IUniswapV3Pool::new(c.0, &provider).liquidity());
+                        }
+                        let liq_results = multicall_liq.aggregate().await
+                            .map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+                        // Dynamic-fee pools (Ramses V3): one extra batched
+                        // fee() call per such pool; skipped when none present.
+                        let dyn_idx: Vec<usize> = chunk.iter().enumerate()
+                            .filter(|(_, c)| c.2).map(|(i, _)| i).collect();
+                        let mut fee_out: Vec<Option<u32>> = vec![None; chunk.len()];
+                        if !dyn_idx.is_empty() {
+                            let mut multicall_fee = provider.multicall().dynamic();
+                            for &i in &dyn_idx {
+                                multicall_fee = multicall_fee.add_dynamic(IUniswapV3Pool::new(chunk[i].0, &provider).fee());
+                            }
+                            let fees = multicall_fee.aggregate().await
+                                .map_err(|e| ArlandaError::RpcError(e.to_string()))?;
+                            for (j, &i) in dyn_idx.iter().enumerate() {
+                                fee_out[i] = fees[j].try_into().ok();
+                            }
+                        }
+                        Ok(chunk.iter().enumerate().map(|(i, _)| {
+                            let (sqrt_price, tick) = slot0_out[i].expect("slot0 batched for every pool");
+                            (sqrt_price, tick, liq_results[i], fee_out[i])
+                        }).collect())
+                    }.await;
+                    (start, chunk.len(), res)
                 }
-                let res = mc.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-                for (j, &i) in uni_idx.iter().enumerate() {
-                    slot0_out[i] = Some((U256::from(res[j].sqrtPriceX96), res[j].tick.as_i32()));
+            })
+            .buffer_unordered(CONCURRENCY)
+            .collect::<Vec<_>>()
+            .await;
+        let mut failed = 0usize;
+        for (start, n, res) in results {
+            match res {
+                Ok(rows) => {
+                    for (k, (sqrt_price, tick, liquidity, fee)) in rows.into_iter().enumerate() {
+                        let pool = &mut *pools[start + k];
+                        pool.sqrt_price_x96 = sqrt_price;
+                        pool.tick = tick;
+                        pool.liquidity = liquidity;
+                        if let Some(fee) = fee { pool.fee_ppm = fee; }
+                        pool.stale = false;
+                    }
                 }
-            }
-            if !slip_idx.is_empty() {
-                let mut mc = provider.multicall().dynamic();
-                for &i in &slip_idx {
-                    mc = mc.add_dynamic(ISlipstreamPool::new(chunk[i].id, provider).slot0());
-                }
-                let res = mc.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-                for (j, &i) in slip_idx.iter().enumerate() {
-                    slot0_out[i] = Some((U256::from(res[j].sqrtPriceX96), res[j].tick.as_i32()));
-                }
-            }
-
-            let mut multicall_liq = provider.multicall().dynamic();
-            for pool in chunk.iter() {
-                multicall_liq = multicall_liq.add_dynamic(IUniswapV3Pool::new(pool.id, provider).liquidity());
-            }
-            let liq_results = multicall_liq.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?;
-
-            // Dynamic-fee pools (Ramses V3): one extra batched fee() call per
-            // such pool in this chunk; skipped entirely when none are present.
-            let dyn_idx: Vec<usize> = chunk.iter().enumerate()
-                .filter(|(_, p)| p.dynamic_fee).map(|(i, _)| i).collect();
-            let fee_results = if dyn_idx.is_empty() {
-                None
-            } else {
-                let mut multicall_fee = provider.multicall().dynamic();
-                for &i in &dyn_idx {
-                    multicall_fee = multicall_fee.add_dynamic(IUniswapV3Pool::new(chunk[i].id, provider).fee());
-                }
-                Some(multicall_fee.aggregate().await.map_err(|e| ArlandaError::RpcError(e.to_string()))?)
-            };
-
-            for (i, pool) in chunk.iter_mut().enumerate() {
-                let (sqrt_price, tick) = slot0_out[i].expect("slot0 batched for every pool");
-                pool.sqrt_price_x96 = sqrt_price;
-                pool.tick = tick;
-                pool.liquidity = liq_results[i];
-                pool.stale = false;
-            }
-            if let Some(fees) = fee_results {
-                for (j, &i) in dyn_idx.iter().enumerate() {
-                    chunk[i].fee_ppm = fees[j].try_into().unwrap_or(chunk[i].fee_ppm);
+                Err(_) => {
+                    failed += n;
+                    for k in 0..n { pools[start + k].stale = true; }
                 }
             }
         }
-
+        if failed > 0 {
+            tracing::warn!("UniswapV3 refresh: {failed} pool(s) marked stale after batch RPC failure");
+        }
         Ok(())
     }
 

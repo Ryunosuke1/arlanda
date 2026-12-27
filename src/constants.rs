@@ -1998,6 +1998,16 @@ pub const BERA_KODIAK_V3_FACTORY: Address = address!("D84CBf0B02636E7f53dB9E5e45
 pub const BERA_KODIAK_V3_QUOTER_V2: Address = address!("644C8D6E501f7C994B74F5ceA96abe65d0BA662B");
 pub const BERA_KODIAK_V2_FACTORY: Address = address!("5e705e184d233ff2a7cb1553793464a9d0c3028f");
 pub const BERA_KODIAK_V3_FROM_BLOCK: u64 = 1;
+/// BEX (Berachain's native Balancer V2 fork) Vault. Official docs
+/// (docs.berachain.com/build/bex/deployed-contracts, checked 2026-12-22)
+/// list this Vault + WeightedPoolFactory + ComposableStablePoolFactory on
+/// mainnet. Only Weighted pools are wired: the Balancer discovery admits a
+/// pool only if `getNormalizedWeights()` answers, so ComposableStable pools
+/// are skipped (stable math not modelled), exactly as on other Balancer V2
+/// venues. Vault deploy block measured 2026-12-22 by archive `eth_getCode`
+/// binary search on rpc.berachain.com (first code at 9,384).
+pub const BERA_BEX_VAULT: Address = address!("4Be03f781C497A489E3cB0287833452cA9B9E80B");
+pub const BERA_BEX_FROM_BLOCK: u64 = 9_384;
 
 pub const BERACHAIN_CONFIG: ChainConfig = ChainConfig {
     chain: Chain::Berachain,
@@ -2005,16 +2015,19 @@ pub const BERACHAIN_CONFIG: ChainConfig = ChainConfig {
     usdc: BERA_USDT0,
     usds: None,
     susds: None,
-    // Public RPCs, mixed HTTP+WSS — all verified live from Muse's VM on
-    // 2026-12-09 (the chain previously had a single, slow/flaky default).
+    // Public RPCs. Re-measured 2026-12-22 for historical `eth_getLogs`
+    // (Kodiak PoolCreated + BEX PoolRegistered scans): rpc.berachain.com
+    // and berachain.gateway.tenderly.co return archive logs and agree;
+    // berachain-rpc.publicnode.com silently returns EMPTY log ranges for
+    // old blocks (0 PoolRegistered in [9384, 1M] vs 83 on rpc.berachain.com)
+    // and pruned state for old eth_getCode — a FallbackLayer routing a
+    // scan window there makes discovery silently partial, so it is
+    // excluded; berachain.drpc.org answered 403/400 from the VM.
     // RPC_URLS (csv) overrides at runtime.
     default_rpc_endpoints: &[
         "https://rpc.berachain.com",
         "wss://rpc.berachain.com",
-        "https://berachain-rpc.publicnode.com",
-        "wss://berachain-rpc.publicnode.com",
-        "https://berachain.drpc.org",
-        "wss://berachain.drpc.org",
+        "https://berachain.gateway.tenderly.co",
     ],
     dexes: &[
         // Kodiak V3 (Uniswap V3 fork) — on-chain PoolCreated scan +
@@ -2023,6 +2036,14 @@ pub const BERACHAIN_CONFIG: ChainConfig = ChainConfig {
         // Kodiak V2 — on-chain allPairs enumeration (2,697 pairs; no
         // router wired, unverified).
         DexEntry::onchain_v2("kodiak_v2", BERA_KODIAK_V2_FACTORY),
+        // BEX weighted pools — Vault `PoolRegistered` scan (stable skipped
+        // by the weighted-ness test in discovery::balancer). 9k pages:
+        // tenderly caps keyless eth_getLogs at 9,000 blocks and
+        // rpc.berachain.com 413s at 50k (both measured 2026-12-22), so 9k
+        // is the widest page both endpoints accept (~3,385 windows for the
+        // 30.5M-block history).
+        DexEntry::balancer("bex_v2", BERA_BEX_VAULT, BERA_BEX_FROM_BLOCK)
+            .with_block_page(9_000),
     ],
 };
 
