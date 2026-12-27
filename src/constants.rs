@@ -658,6 +658,22 @@ pub const MONAD_UNISWAP_V3_QUOTER_V2: Address = address!("661E93cca42AfacB172121
 pub const MONAD_UNISWAP_V3_FACTORY: Address = address!("204FAca1764B154221e35c0d20aBb3c525710498");
 pub const MONAD_PANCAKE_V3_FACTORY: Address = address!("0BFbCF9fa4F9c56B0F40a671Ad40E0805A091865");
 pub const MONAD_OCTOSWAP_V3_FACTORY: Address = address!("30Db57a29acf3641dfC3885af2e5F1f5a408d9CB");
+// V3 swap routers on Monad — wired per-venue via DexEntry::with_router so
+// execution legs hit the pool's own router. Without them the leg falls
+// back to the Ethereum-canonical SwapRouter02 0x68b3…45, whose Monad code
+// (2,109 B, no factory()/WETH9()) is not a router at all, so every V3 leg
+// reverted (measured 2026-12-27: Monad CONFIRM executed 0 across ~5k
+// confirms). Each verified on-chain 2026-12-27: factory() matches the
+// venue factory above and WETH9() = WMON. Selector probe of the bytecode:
+// Uniswap SwapRouter02 and Pancake SmartRouter carry only the
+// no-deadline exactInputSingle (0x04e45aaf); OctoSwap Router CL carries
+// only the deadline form (0x414bf389) — see is_deadline_v3_router.
+/// Official Uniswap SwapRouter02 on Monad (Uniswap deployments docs).
+pub const MONAD_UNISWAP_V3_ROUTER: Address = address!("fe31f71c1b106eac32f1a19239c9a9a72ddfb900");
+/// PancakeSwap V3 SmartRouter on Monad (MonadScan label; factory() match).
+pub const MONAD_PANCAKE_V3_ROUTER: Address = address!("21114915Ac6d5A2e156931e20B20b038dEd0Be7C");
+/// OctoSwap Router CL on Monad (official docs.octo.exchange contracts).
+pub const MONAD_OCTOSWAP_CL_ROUTER: Address = address!("Bfd2cf709A17c4eEE8DaaF3B96E134408881259e");
 pub const MONAD_SWYRL_V3_FACTORY: Address = address!("02a898F85a6984213Ac6d2577ff3406394172abf");
 pub const MONAD_PANGOLIN_V3_FACTORY: Address = address!("44805F92db5bb31B54632A55fC4b2b7E885B0e0e");
 // Curve on Monad (official docs.curve.finance deployments; verified
@@ -717,9 +733,9 @@ pub const MONAD_CONFIG: ChainConfig = ChainConfig {
         // live WMON/USDC quoteExactInputSingle). Without them the pool default
         // is the mainnet QuoterV2, whose Monad code is not a quoter, so every
         // V3 validation eth_call fails (same failure as Sepolia pre-PR #51).
-        DexEntry::geckoterminal_v3("uniswap_v3", "monad/uniswap-v3-monad", MONAD_UNISWAP_V3_FACTORY, Some(MONAD_UNISWAP_V3_QUOTER_V2)),
-        DexEntry::geckoterminal_v3("pancakeswap_v3", "monad/pancakeswap-v3-monad", MONAD_PANCAKE_V3_FACTORY, Some(MONAD_PANCAKE_V3_QUOTER_V2)),
-        DexEntry::geckoterminal_v3("octoswap_v3", "monad/octoswap-cl", MONAD_OCTOSWAP_V3_FACTORY, Some(MONAD_OCTOSWAP_V3_QUOTER_V2)),
+        DexEntry::geckoterminal_v3("uniswap_v3", "monad/uniswap-v3-monad", MONAD_UNISWAP_V3_FACTORY, Some(MONAD_UNISWAP_V3_QUOTER_V2)).with_router(MONAD_UNISWAP_V3_ROUTER),
+        DexEntry::geckoterminal_v3("pancakeswap_v3", "monad/pancakeswap-v3-monad", MONAD_PANCAKE_V3_FACTORY, Some(MONAD_PANCAKE_V3_QUOTER_V2)).with_router(MONAD_PANCAKE_V3_ROUTER),
+        DexEntry::geckoterminal_v3("octoswap_v3", "monad/octoswap-cl", MONAD_OCTOSWAP_V3_FACTORY, Some(MONAD_OCTOSWAP_V3_QUOTER_V2)).with_router(MONAD_OCTOSWAP_CL_ROUTER),
         // Swyrl / Pangolin (Monad) quoters: no official source found
         // 2026-12-13/14, left None (unverifiable) rather than guessed — the
         // registry skips quoter-less entries, so these activate as soon as a
@@ -2692,6 +2708,10 @@ pub fn uniswap_v3_router(chain: Chain) -> Address {
         // Uniswap SwapRouter02 on HyperEVM (official deployment docs;
         // factory()/WETH9() verified 2026-12-22).
         Chain::HyperEvm => HYPEREVM_UNIV3_SWAP_ROUTER02,
+        // Uniswap SwapRouter02 on Monad (official deployments docs;
+        // factory()/WETH9() verified 2026-12-27). The canonical
+        // 0x68b3…45 fallback is NOT a router on Monad.
+        Chain::Monad => MONAD_UNISWAP_V3_ROUTER,
         _ => address!("68b3465833fb72a70ecdf485e0e4c7bd8665fc45"),
     }
 }
@@ -2957,6 +2977,9 @@ pub fn is_deadline_v3_router(router: Address) -> bool {
         // selector 0x414bf389 present, 0x04e45aaf absent in bytecode,
         // verified 2026-12-23; no-deadline leg reverts empty in fork).
         SONEIUM_KYO_V3_ROUTER,
+        // OctoSwap Router CL on Monad (deadline selector 0x414bf389
+        // present, 0x04e45aaf absent in bytecode, verified 2026-12-27).
+        MONAD_OCTOSWAP_CL_ROUTER,
     ]
     .contains(&router)
 }
