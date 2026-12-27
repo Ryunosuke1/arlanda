@@ -49,6 +49,7 @@ pub(super) fn pool_to_tagged(pool: &AnyPool) -> Option<(String, serde_json::Valu
         AnyPool::PancakeInfinity(p) => tag!("pancake_infinity", p),
         AnyPool::Linear(p) => tag!("linear", p),
         AnyPool::Algebra(p) => tag!("algebra", p),
+        AnyPool::Metric(p) => tag!("metric", p),
         AnyPool::Cosmos(_) => None,
     }
 }
@@ -84,6 +85,7 @@ pub(super) fn pool_from_tagged(tag: &str, v: serde_json::Value) -> Option<AnyPoo
         "pancake_infinity" => untag!(PancakeInfinityPool, AnyPool::PancakeInfinity),
         "linear" => untag!(LinearPool, AnyPool::Linear),
         "algebra" => untag!(AlgebraPool, AnyPool::Algebra),
+        "metric" => untag!(MetricPool, AnyPool::Metric),
         _ => None,
     }
 }

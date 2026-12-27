@@ -90,6 +90,15 @@ pub fn pancake_infinity_vault(chain: Chain) -> Option<Address> {
         _ => None,
     }
 }
+/// Metric propAMM SDK v1 deployment — identical CREATE2/CREATE3 addresses
+/// on every chain (official `@metric.xyz/metric-omm-sdk-v1` 0.9.0
+/// `addresses.ts`, cross-checked against the public metadata API fields
+/// and on-chain code/quote reads 2026-12-27; see src/pools/metric.rs for
+/// the GitBook address-set discrepancy note).
+pub const METRIC_FACTORY: Address = address!("2a53833cc95548cf52c7b159110e22D3a9018f32");
+pub const METRIC_QUOTER: Address = address!("3A2fAa92eeC77A0Cc435760A710D7cE13F000D7c");
+pub const METRIC_SIMPLE_ROUTER: Address = address!("fbE0C77E5Ac02bAd241fd430307478Eb91A8A92B");
+pub const METRIC_DATA_PROVIDER: Address = address!("9831026ce8D3C797D629A34D3200195194861116");
 pub const BSC_PANCAKE_INFINITY_FROM_BLOCK: u64 = 47_214_308;
 /// Conservative pre-launch bound for the Base Infinity Initialize scan
 /// (manager has no code at 30M, code at 33M; launched 2025-07-22).
@@ -203,6 +212,8 @@ pub const ETHEREUM_CONFIG: ChainConfig = ChainConfig {
         "wss://eth.drpc.org",
     ],
     dexes: &[
+        // Metric propAMM (oracle-guided bins; metadata API chain 1, on-chain verified).
+        DexEntry::metric("metric", METRIC_FACTORY, METRIC_QUOTER, METRIC_SIMPLE_ROUTER, "1"),
         DexEntry::with_env("uniswap_v2", DexFamily::UniswapV2, "A3Np3RQbaBA6oKJgiwDJeo5T3zrYfGHPWFYayMwtNDum", None, "SUBGRAPH_URL"),
         DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "5zvR82QoaXYFyDEKLZ9t6v9adgnptxYpKpSbxtgVENFV", None, "V3_SUBGRAPH_URL"),
         // Uniswap V4 via on-chain PoolManager `Initialize` scan (moved
@@ -260,6 +271,8 @@ pub const ARBITRUM_CONFIG: ChainConfig = ChainConfig {
         "wss://arbitrum.drpc.org",
     ],
     dexes: &[
+        // Metric propAMM (oracle-guided bins; factory enumeration, on-chain verified).
+        DexEntry::metric("metric", METRIC_FACTORY, METRIC_QUOTER, METRIC_SIMPLE_ROUTER, ""),
         DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "FQ6JYszEKApsBpAmiHesRsd9Ygc6mzmpNRANeVQFYoVX", None, "V3_SUBGRAPH_URL"),
         // Uniswap V4 via on-chain PoolManager `Initialize` scan. The official
         // subgraph deployment (G5TsTKNi…) is unusable — it carries pools whose
@@ -409,6 +422,8 @@ pub const BASE_CONFIG: ChainConfig = ChainConfig {
         "https://base.publicnode.com",
     ],
     dexes: &[
+        // Metric propAMM (oracle-guided bins; metadata API chain 8453, on-chain verified).
+        DexEntry::metric("metric", METRIC_FACTORY, METRIC_QUOTER, METRIC_SIMPLE_ROUTER, "8453"),
         // Aerodrome Slipstream (CL) — ~90% of Base concentrated-liquidity volume.
         // The "Aerodrome Base Full" subgraph uses the Uniswap-V3 schema (no
         // `tickSpacing` field); the Slipstream discovery detects that and falls back
@@ -740,6 +755,8 @@ pub const MONAD_CONFIG: ChainConfig = ChainConfig {
     // requests — impractical. GeckoTerminal only enumerates candidates;
     // factory/token/fee/decimals are read on-chain.
     dexes: &[
+        // Metric propAMM (oracle-guided bins; factory enumeration, on-chain verified).
+        DexEntry::metric("metric", METRIC_FACTORY, METRIC_QUOTER, METRIC_SIMPLE_ROUTER, ""),
         // Quoters verified on-chain 2026-12-13 (bytecode, `factory()` match,
         // live WMON/USDC quoteExactInputSingle). Without them the pool default
         // is the mainnet QuoterV2, whose Monad code is not a quoter, so every
@@ -877,6 +894,8 @@ pub const POLYGON_CONFIG: ChainConfig = ChainConfig {
         "wss://polygon.drpc.org",
     ],
     dexes: &[
+        // Metric propAMM (oracle-guided bins; factory enumeration, on-chain verified).
+        DexEntry::metric("metric", METRIC_FACTORY, METRIC_QUOTER, METRIC_SIMPLE_ROUTER, ""),
         DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "3hCPRGf4z88VC5rsBKU5AA9FBBq5nF3jbKJG7VZCbhjm", None, "V3_SUBGRAPH_URL"),
         // QuickSwap V2 — Polygon's dominant V2. Uniswap V2 itself is not
         // deployed on Polygon; the previous "uniswap_v2" entry carried a
@@ -1342,6 +1361,8 @@ pub const ROBINHOOD_CONFIG: ChainConfig = ChainConfig {
     // public WSS default exists for this chain.
     default_rpc_endpoints: &["https://rpc.mainnet.chain.robinhood.com"],
     dexes: &[
+        // Metric propAMM (oracle-guided bins; metadata API chain 4663, on-chain verified).
+        DexEntry::metric("metric", METRIC_FACTORY, METRIC_QUOTER, METRIC_SIMPLE_ROUTER, "4663"),
         // Uniswap V2 — on-chain allPairs enumeration (no log scan). 155k pairs
         // at wiring time: ONCHAIN_V2_MAX_POOLS caps to the newest N.
         DexEntry::onchain_v2("uniswap_v2", ROBINHOOD_UNIV2_FACTORY).with_router(ROBINHOOD_UNIV2_ROUTER),
@@ -1448,6 +1469,8 @@ pub const ELYSIUM_CONFIG: ChainConfig = ChainConfig {
     // 2026-12-09, so no public WSS default exists for this chain.
     default_rpc_endpoints: &["https://rpc.elysium.kinetiq.xyz"],
     dexes: &[
+        // Metric propAMM (oracle-guided bins; factory enumeration, on-chain verified).
+        DexEntry::metric("metric", METRIC_FACTORY, METRIC_QUOTER, METRIC_SIMPLE_ROUTER, ""),
         // Uniswap V2 — on-chain allPairs enumeration. Only 91 pairs at wiring
         // time, so no cap pressure.
         DexEntry::onchain_v2("uniswap_v2", ELYSIUM_UNIV2_FACTORY).with_router(ELYSIUM_UNIV2_ROUTER),
@@ -1546,6 +1569,8 @@ pub const HYPEREVM_CONFIG: ChainConfig = ChainConfig {
         "https://rpc.purroofgroup.com",
     ],
     dexes: &[
+        // Metric propAMM (oracle-guided bins; factory enumeration, on-chain verified).
+        DexEntry::metric("metric", METRIC_FACTORY, METRIC_QUOTER, METRIC_SIMPLE_ROUTER, ""),
         // Project X — the chain's main AMM venue. GeckoTerminal
         // enumeration + factory verification; deadline-form router.
         DexEntry::geckoterminal_v3("project_x", "hyperevm/project-x", HYPEREVM_PROJECTX_V3_FACTORY, Some(HYPEREVM_PROJECTX_V3_QUOTER_V2))
@@ -1741,6 +1766,8 @@ pub const BSC_CONFIG: ChainConfig = ChainConfig {
         "wss://bsc.drpc.org",
     ],
     dexes: &[
+        // Metric propAMM (oracle-guided bins; metadata API chain 56, on-chain verified).
+        DexEntry::metric("metric", METRIC_FACTORY, METRIC_QUOTER, METRIC_SIMPLE_ROUTER, "56"),
         // PancakeSwap V2 — on-chain allPairs enumeration. ~3.84M pairs at
         // wiring time: ONCHAIN_V2_MAX_POOLS caps to the newest N.
         DexEntry::onchain_v2("pancakeswap_v2", BSC_PANCAKESWAP_V2_FACTORY).with_router(BSC_PANCAKESWAP_V2_ROUTER),
@@ -1861,6 +1888,8 @@ pub const AVALANCHE_CONFIG: ChainConfig = ChainConfig {
         "wss://avalanche.drpc.org",
     ],
     dexes: &[
+        // Metric propAMM (oracle-guided bins; factory enumeration, on-chain verified).
+        DexEntry::metric("metric", METRIC_FACTORY, METRIC_QUOTER, METRIC_SIMPLE_ROUTER, ""),
         // Pangolin V2 — on-chain allPairs enumeration (3,660 pairs).
         DexEntry::onchain_v2("pangolin_v2", AVAX_PANGOLIN_V2_FACTORY).with_router(AVAX_PANGOLIN_V2_ROUTER),
         // SushiSwap V2 — on-chain allPairs enumeration (555 pairs).
@@ -2441,6 +2470,8 @@ pub const XLAYER_CONFIG: ChainConfig = ChainConfig {
         "https://xlayerrpc.okx.com",
     ],
     dexes: &[
+        // Metric propAMM (oracle-guided bins; factory enumeration, on-chain verified).
+        DexEntry::metric("metric", METRIC_FACTORY, METRIC_QUOTER, METRIC_SIMPLE_ROUTER, ""),
         DexEntry::onchain_v3(
             "uniswap_v3",
             XLAYER_UNISWAP_V3_FACTORY,

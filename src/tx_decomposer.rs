@@ -4,7 +4,7 @@ use alloy::sol;
 use std::collections::HashMap;
 
 use crate::errors::ArlandaError;
-use crate::pool::{u256_to_f64, AnyPool, DexType};
+use crate::pool::{u256_to_f64, AnyPool, DexType, Pool};
 use crate::solver::TradeInstruction;
 
 /// Multicall3 — canonical address, deployed on virtually every chain incl.
@@ -337,6 +337,40 @@ fn analytic_optimal_input_with<'a>(
             needs_numeric = true;
             continue;
         }
+        // Metric propAMM leg: the exact curve is piecewise square-root
+        // across oracle-anchored bins (in = α·out + β·out² per bin), NOT
+        // Möbius. Fold in the curvature-matched virtual-reserve Möbius as
+        // the screen/seed, then numeric-optimize the exact local bin walk
+        // via cycle_out_exact (needs_numeric).
+        if let crate::pool::AnyPool::Metric(mp) = pool {
+            if mp.is_stale() {
+                return None;
+            }
+            let meta = mp.metadata();
+            let (r0, r1) = mp.reserves();
+            let (r_in, r_out) = if leg.token_in == crate::token_id::TokenId::evm(meta.tokens[0]) {
+                (u256_to_f64(r0), u256_to_f64(r1))
+            } else {
+                (u256_to_f64(r1), u256_to_f64(r0))
+            };
+            if !(r_in > 0.0 && r_out > 0.0 && r_in.is_finite() && r_out.is_finite()) {
+                return None;
+            }
+            let gamma = (1.0 - meta.fee_ppm as f64 / 1_000_000.0).max(0.0);
+            if gamma <= 0.0 {
+                return None;
+            }
+            let (p, q, rr) = (gamma * r_out, gamma, r_in);
+            let a_old = a;
+            a = p * a_old;
+            b = q * a_old + rr * b;
+            c *= rr;
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                return None;
+            }
+            needs_numeric = true;
+            continue;
+        }
         // Only constant-product / concentrated-liquidity legs are Möbius beyond this.
         // iZiSwap (DL-AMM), Maverick (bin AMM) and Liquidity Book (bin AMM) all
         // expose a `reserves()` in the right form — iZiSwap as V3-style virtual
@@ -560,6 +594,19 @@ fn cycle_out_exact_with<'a>(
                 let in_idx = if sp.assets[0].token == leg.token_in { 0 } else { 1 };
                 amt = sp.quote_out(in_idx, amt.max(0.0) as u128) as f64;
             }
+            crate::pool::AnyPool::Metric(mp) => {
+                // Exact local bin walk on the refreshed snapshot.
+                let (Ok(ti), Ok(to)) = (leg.token_in.as_evm(), leg.token_out.as_evm()) else {
+                    return 0.0;
+                };
+                if !(amt.is_finite() && amt >= 0.0) || amt > 3.0e38 {
+                    return 0.0;
+                }
+                match crate::pool::Pool::quote_swap(mp, ti, to, U256::from(amt as u128)) {
+                    Ok(q) => amt = u256_to_f64(q.amount_out),
+                    Err(_) => return 0.0,
+                }
+            }
             _ if leg.token_in.as_evm().is_ok()
                 && leg.token_out.as_evm().is_ok()
                 && pool
@@ -625,6 +672,10 @@ pub fn estimate_cycle_gas(
     // mock V4 host), i.e. leg costs well above g_other after the 60k base.
     let g_fluid = env_u64("GAS_FLUID", 260_000);
     let g_infinity = env_u64("GAS_INFINITY", 240_000);
+    // Metric SimpleRouter + pool callback + bin walk. Fork-measured
+    // 2026-12-27 (Base WETH/USDC roundtrip internal gas 414k-440k for
+    // 2 legs incl. approvals; MetricPropAmmFork.t.sol).
+    let g_metric = env_u64("GAS_METRIC", 210_000);
     let mut gas = base;
     for leg in legs {
         let dex = pool_info.get(&leg.pool_id).map(|&(d, _)| d).unwrap_or(DexType::UniswapV2);
@@ -636,6 +687,7 @@ pub fn estimate_cycle_gas(
             DexType::LiquidityBook => g_lb,
             DexType::Fluid => g_fluid,
             DexType::PancakeInfinity => g_infinity,
+            DexType::Metric => g_metric,
             _ => g_other,
         };
     }

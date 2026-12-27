@@ -57,6 +57,9 @@ pub enum DexType {
     /// nest) — no fee-tier pool key, dynamic (sometimes directional) fee,
     /// globalState instead of slot0 (see pools::algebra).
     Algebra,
+    /// Metric propAMM (oracle-guided bin AMM) — exact local bin-walk quote
+    /// from on-chain state, quoter eth_call as the trusted gate.
+    Metric,
     /// Linear-rate mint/redeem leg (ERC-4626 / PSM / LST-LRT wrap / aToken):
     /// out = rate·x up to a per-direction cap (see pools::linear).
     Linear,
@@ -105,7 +108,7 @@ use crate::pools::{UniswapV2Pool, UniswapV3Pool, UniswapV4Pool, CurvePool, Ident
     VelodromeV2VolatilePool, VelodromeV2StablePool,
     VelodromeSlipstreamPool, KlaySwapPool, BalancerPool, LiquidationPool,
     IziSwapPool, MaverickPool, LiquidityBookPool, FluidPool, PancakeInfinityPool,
-    LinearPool, AlgebraPool
+    LinearPool, AlgebraPool, MetricPool
 };
 use crate::cosmos::osmosis::cl::OsmosisClPool;
 use crate::cosmos::osmosis::gamm::OsmosisGammPool;
@@ -159,6 +162,7 @@ pub enum AnyPool {
     PancakeInfinity(PancakeInfinityPool),
     Linear(LinearPool),
     Algebra(AlgebraPool),
+    Metric(MetricPool),
     Cosmos(CosmosPool),
 }
 
@@ -186,6 +190,7 @@ impl AnyPool {
             Self::Fluid(p) => p.quote_swap(token_in, token_out, amount_in),
             Self::PancakeInfinity(p) => p.quote_swap(token_in, token_out, amount_in),
             Self::Algebra(p) => p.quote_swap(token_in, token_out, amount_in),
+            Self::Metric(p) => p.quote_swap(token_in, token_out, amount_in),
             Self::Linear(p) => p.quote_swap(token_in, token_out, amount_in),
             // Cosmos pools have no EVM address; the Address-keyed quote path is
             // never used for them (quoting goes through the analytic). Fail closed.
@@ -216,6 +221,7 @@ impl AnyPool {
             Self::Fluid(p) => p.supports_pair(token_in, token_out),
             Self::PancakeInfinity(p) => p.supports_pair(token_in, token_out),
             Self::Algebra(p) => p.supports_pair(token_in, token_out),
+            Self::Metric(p) => p.supports_pair(token_in, token_out),
             Self::Linear(p) => p.supports_pair(token_in, token_out),
             // No EVM address pair to match.
             Self::Cosmos(_) => false,
@@ -244,6 +250,7 @@ impl AnyPool {
             Self::Fluid(p) => p.metadata(),
             Self::PancakeInfinity(p) => p.metadata(),
             Self::Algebra(p) => p.metadata(),
+            Self::Metric(p) => p.metadata(),
             Self::Linear(p) => p.metadata(),
             // Cosmos pools carry no EVM address. Synthesize an `Address`-shaped id
             // from the numeric pool id (the big-endian pool id in the low bytes)
@@ -348,6 +355,7 @@ impl AnyPool {
             Self::Fluid(p) => p.pool_type(),
             Self::PancakeInfinity(p) => p.pool_type(),
             Self::Algebra(p) => p.pool_type(),
+            Self::Metric(p) => p.pool_type(),
             Self::Linear(p) => p.pool_type(),
             // GAMM weighted-product pools are AMMs.
             Self::Cosmos(CosmosPool::OsmosisGamm(_)) => PoolType::AMM,
@@ -383,6 +391,7 @@ impl AnyPool {
             Self::Fluid(p) => p.is_stale(),
             Self::PancakeInfinity(p) => p.is_stale(),
             Self::Algebra(p) => p.is_stale(),
+            Self::Metric(p) => p.is_stale(),
             Self::Linear(p) => p.is_stale(),
             // Cosmos pools are refreshed wholesale by LCD discovery; never stale here.
             Self::Cosmos(CosmosPool::OsmosisGamm(_)) => false,
@@ -415,6 +424,7 @@ impl AnyPool {
             Self::Fluid(p) => p.reserves(),
             Self::PancakeInfinity(p) => p.reserves(),
             Self::Algebra(p) => p.reserves(),
+            Self::Metric(p) => p.reserves(),
             Self::Linear(p) => p.reserves(),
             Self::Cosmos(CosmosPool::OsmosisGamm(p)) => {
                 let r = |i: usize| p.assets.get(i).map(|a| U256::from(a.reserve)).unwrap_or(U256::ZERO);
@@ -470,6 +480,7 @@ impl AnyPool {
             Self::Fluid(p) => p.compute_delta(p0, p1),
             Self::PancakeInfinity(p) => p.compute_delta(p0, p1),
             Self::Algebra(p) => p.compute_delta(p0, p1),
+            Self::Metric(p) => p.compute_delta(p0, p1),
             Self::Linear(p) => p.compute_delta(p0, p1),
             // GAMM legs are sized by the analytic (Task 8), not this price-delta
             // heuristic; return neutral so the Cosmos path is a no-op here.
@@ -507,6 +518,7 @@ impl AnyPool {
             Self::Fluid(p) => p.tokens(),
             Self::PancakeInfinity(p) => p.tokens(),
             Self::Algebra(p) => p.tokens(),
+            Self::Metric(p) => p.tokens(),
             Self::Linear(p) => p.tokens(),
             // The real (interned Cosmos denom) token identities live on the GAMM assets.
             Self::Cosmos(CosmosPool::OsmosisGamm(p)) => p.assets.iter().map(|a| a.token).collect(),
@@ -543,6 +555,7 @@ impl AnyPool {
             Self::Fluid(p) => p.refresh(provider).await,
             Self::PancakeInfinity(p) => p.refresh(provider).await,
             Self::Algebra(p) => p.refresh(provider).await,
+            Self::Metric(p) => p.refresh(provider).await,
             Self::Linear(p) => p.refresh(provider).await,
             // No EVM provider refresh — Cosmos pools are refreshed wholesale by
             // LCD discovery, so this is a no-op.
@@ -577,6 +590,7 @@ impl AnyPool {
             Self::Fluid(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
             Self::PancakeInfinity(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
             Self::Algebra(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
+            Self::Metric(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
             Self::Linear(p) => p.eth_call_quote(provider, token_in, token_out, amount_in).await,
             // EVM-only path; never reached under a Cosmos chain. Fail closed.
             Self::Cosmos(_) => Err(ArlandaError::Internal(
@@ -602,6 +616,7 @@ impl AnyPool {
             Self::Fluid(p) => Some(p.quote_call(token_in, token_out, amount_in)),
             Self::PancakeInfinity(p) => Some(p.quote_call(token_in, token_out, amount_in)),
             Self::Algebra(p) => Some(p.quote_call(token_in, token_out, amount_in)),
+            Self::Metric(p) => Some(p.quote_call(token_in, token_out, amount_in)),
             _ => None,
         }
     }
@@ -617,6 +632,7 @@ impl AnyPool {
             Self::Fluid(_) => crate::pools::FluidPool::decode_quote_output(bytes),
             Self::PancakeInfinity(_) => crate::pools::PancakeInfinityPool::decode_quote_output(bytes),
             Self::Algebra(_) => crate::pools::AlgebraPool::decode_quote_output(bytes),
+            Self::Metric(_) => crate::pools::MetricPool::decode_quote_output(bytes),
             _ => None,
         }
     }
@@ -644,6 +660,7 @@ impl AnyPool {
             Self::Fluid(p) => p.balance_of(provider, token).await,
             Self::PancakeInfinity(p) => p.balance_of(provider, token).await,
             Self::Algebra(p) => p.balance_of(provider, token).await,
+            Self::Metric(p) => p.balance_of(provider, token).await,
             Self::Linear(p) => p.balance_of(provider, token).await,
             // EVM-only ERC20 balance read; never reached under a Cosmos chain.
             Self::Cosmos(_) => Err(ArlandaError::Internal(
