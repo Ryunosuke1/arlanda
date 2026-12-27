@@ -47,7 +47,7 @@ pub use maverick::MaverickPool;
 pub use liquidity_book::LiquidityBookPool;
 pub use fluid::FluidPool;
 pub use pancake_infinity::PancakeInfinityPool;
-pub use linear::{LinearPool, LinearKind, LinearRateSource};
+pub use linear::{LinearPool, LinearKind, LinearRateSource, StakeMode};
 pub use algebra::{AlgebraPool, AlgebraVariant};
 pub use metric::MetricPool;
 

@@ -200,6 +200,18 @@ interface IFrxEthMinter {
     function submit() external payable;
 }
 
+/// Mantle LSP staking: payable ETH in, mETH minted at the staking rate.
+interface IMantleStaking {
+    function stake(uint256 minMETHAmount) external payable;
+}
+
+/// Kelp LRTDepositPool: payable ETH in, rsETH minted at the oracle rate.
+interface IKelpDepositPool {
+    function depositETH(uint256 minRSETHAmountExpected, string calldata referralId)
+        external
+        payable;
+}
+
 
 /// WETH9 wrap/unwrap of native ETH.
 interface IWETH9 {
@@ -375,7 +387,9 @@ contract DragonArbExecutor is LiquidityBookLeg {
         Psm3,        // 16: Spark PSM3; data = sentinel-27 payload (psm, tokenIn, tokenOut, amountIn)
         Comet,       // 17: Compound III Comet; data = sentinel-28 payload (comet, baseToken, tokenIn, amountIn)
         LstMint,     // 18: LST primary mint; data = sentinel-29 payload (lst, weth, minter, tokenIn, amountIn)
-        Metric       // 19: Metric propAMM; data = sentinel-30 payload (simpleRouter, pool, tokenIn, tokenOut, zeroForOne, amountIn, deadline)
+        Metric,        // 19: Metric propAMM; data = sentinel-30 payload (simpleRouter, pool, tokenIn, tokenOut, zeroForOne, amountIn, deadline)
+        WrappedNative, // 20: wrapped-native wrap/unwrap; data = sentinel-31 payload (wrapped, tokenIn, amountIn)
+        LstStake       // 21: LST/LRT primary stake; data = sentinel-32 payload (lst, weth, staking, mode, tokenIn, amountIn)
     }
 
     /// A swap leg. For V2/V3: `router` is the DEX router, `tokenIn`/`tokenOut`
@@ -582,6 +596,8 @@ contract DragonArbExecutor is LiquidityBookLeg {
             if (leg.kind == Kind.Comet) { _execComet(leg.data); continue; }
             if (leg.kind == Kind.LstMint) { _execLstMint(leg.data); continue; }
             if (leg.kind == Kind.Metric) { _execMetricSwap(leg.data); continue; }
+            if (leg.kind == Kind.WrappedNative) { _execWrappedNative(leg.data); continue; }
+            if (leg.kind == Kind.LstStake) { _execLstStake(leg.data); continue; }
 
             if (leg.kind == Kind.KlaySwap) {
                 // KLAYswap: call the pool (leg.router) directly. The native-KAIA
@@ -1069,6 +1085,43 @@ contract DragonArbExecutor is LiquidityBookLeg {
         } else {
             IFrxEthMinter(minter).submit{value: amountIn}();
         }
+    }
+
+    /// Wrapped-native wrap/unwrap; mirrors ArbitrageRouter
+    /// _execWrappedNative (sentinel-31 payload).
+    function _execWrappedNative(bytes memory data) internal {
+        (address wrapped, address tokenIn, uint256 amountIn) =
+            abi.decode(data, (address, address, uint256));
+        if (tokenIn == address(0)) {
+            uint256 bal = address(this).balance;
+            if (amountIn == 0 || amountIn > bal) amountIn = bal;
+            if (amountIn == 0) return;
+            IWETH9(wrapped).deposit{value: amountIn}();
+        } else {
+            uint256 bal = IERC20(wrapped).balanceOf(address(this));
+            if (amountIn == 0 || amountIn > bal) amountIn = bal;
+            if (amountIn == 0) return;
+            IWETH9(wrapped).withdraw(amountIn);
+        }
+    }
+
+    /// LST/LRT primary stake (mint only); mirrors ArbitrageRouter
+    /// _execLstStake (sentinel-32 payload, mode 0 = Mantle, 1 = Kelp).
+    function _execLstStake(bytes memory data) internal {
+        (address lst, address weth, address staking, uint256 mode, address tokenIn, uint256 amountIn) =
+            abi.decode(data, (address, address, address, uint256, address, uint256));
+        if (tokenIn != weth) return;
+        if (amountIn == 0) {
+            amountIn = IERC20(weth).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IWETH9(weth).withdraw(amountIn);
+        if (mode == 0) {
+            IMantleStaking(staking).stake{value: amountIn}(0);
+        } else {
+            IKelpDepositPool(staking).depositETH{value: amountIn}(0, "");
+        }
+        lst;
     }
 
     /// Recover any token stranded in the contract (e.g. leftover from a partial
