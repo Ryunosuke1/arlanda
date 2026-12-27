@@ -293,10 +293,13 @@ impl<'a> LoopSolver<'a> {
     }
 
     fn token_decimals(&self, token: TokenId) -> u8 {
+        // TokenId space (not metadata().tokens, which is an EVM placeholder
+        // for Cosmos/Solana pools) so non-EVM anchors seed at the right scale.
         for p in self.pools {
             let m = p.metadata();
-            if TokenId::evm(m.tokens[0]) == token { return m.token0_decimals; }
-            if TokenId::evm(m.tokens[1]) == token { return m.token1_decimals; }
+            let toks = p.tokens();
+            if toks.first() == Some(&token) { return m.token0_decimals; }
+            if toks.get(1) == Some(&token) { return m.token1_decimals; }
         }
         18
     }
@@ -304,6 +307,11 @@ impl<'a> LoopSolver<'a> {
     /// DEX flash source for `anchor`: a V2/V3 pool outside the cycle
     /// holding >= 2x the seed size of the anchor.
     fn has_flash_source(&self, anchor: TokenId, cand: &CandidateCycle) -> bool {
+        // Solana has no flash leg in this adapter: cycles are own-capital
+        // sized, so there is no flash source to require.
+        if anchor.as_solana().is_some() {
+            return true;
+        }
         let dec = self.token_decimals(anchor);
         let seed: U256 = (U256::from(10u64).pow(U256::from((dec as u32).saturating_sub(6))).max(U256::from(1u64))) << 13;
         let need2 = seed.saturating_mul(U256::from(2u64));

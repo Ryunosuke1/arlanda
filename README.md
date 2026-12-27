@@ -1,6 +1,6 @@
 # Arlanda
 
-Chain-agnostic (EVM + Cosmos), library-first **detection** engine for
+Chain-agnostic (EVM + Cosmos + Solana), library-first **detection** engine for
 no-principal (flash-loan-backed) arbitrage across DEX venues. Goal:
 comprehensive dApp/chain coverage, fast (ms-class analytic tick), a complete
 library. **Monitor/simulation-only by default** — no private key is read and
@@ -10,7 +10,9 @@ Coverage: **218 DexEntry** registry entries across Ethereum, Arbitrum,
 Optimism, Base, Polygon, BSC, Avalanche, zkSync Era, Unichain, Monad, Ink,
 Soneium, Mantle, Sonic, Scroll, Linea, X Layer, Berachain, Kaia, Kava, Plasma,
 Tempo, Arc, Robinhood, Elysium, HyperEVM, Fraxtal, testnets (Sepolia family, BSC testnet,
-Fuji, Kairos, Amoy), and Cosmos (Osmosis, Neutron). Venue families include
+Fuji, Kairos, Amoy), Cosmos (Osmosis, Neutron), and Solana (Raydium
+AMM v4/CPMM/CLMM, Orca Whirlpool, JitoSOL stake-pool leg; Jupiter as
+validation oracle only — see `docs/solana.md`). Venue families include
 Uniswap V2/V3/V4 and forks, Solidly/Velodrome/Aerodrome (+Slipstream),
 Curve (Stable/Twocrypto/Tricrypto/FXSwap), Balancer V2, Liquidity Book,
 Fluid DEX, PancakeSwap Infinity CLAMM, SyncSwap, iZiSwap, Maverick,

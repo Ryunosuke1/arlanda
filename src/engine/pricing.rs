@@ -196,6 +196,17 @@ pub(super) fn passes_liquidity_floor(pool: &AnyPool, min_v3: u128, min_v4: u128,
         // would surface phantom cycles. Require real depth in the fetched
         // bin window, valued in whole tokenY units (tokenY is a factory
         // quote asset). `LB_MIN_WINDOW_VALUE_Y` overrides (default 1.0).
+        // Solana CL (Raydium CLMM / Orca Whirlpool): active liquidity L is
+        // V3-scale; dust-L pools have degenerate spot prices far from market
+        // (measured 2026-12-27: a $32k-TVL CLMM pool with L=1.6e9 quoted
+        // 2.53x the Jupiter oracle for 1 SOL) and fill the candidate cap
+        // with phantom cycles. Same floor as V3.
+        AnyPool::Solana(p) => match p.curve {
+            crate::solana::pool::SolanaCurve::Concentrated { liquidity, .. } => {
+                liquidity >= min_v3
+            }
+            _ => true,
+        },
         AnyPool::LiquidityBook(p) => {
             let min = std::env::var("LB_MIN_WINDOW_VALUE_Y")
                 .ok()

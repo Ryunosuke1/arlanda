@@ -263,6 +263,12 @@ pub enum Chain {
     /// nest) are NOT modelled. Monitor/detection only — no
     /// ArbitrageRouter exists on this chain yet.
     HyperEvm,
+    /// Solana mainnet-beta. NOT EVM — pools are Raydium/Orca AMMs read via
+    /// their public APIs + Solana JSON-RPC account reads (see `crate::solana`).
+    /// Classified [`ChainKind::Solana`]; detection is analytic-only with
+    /// simulateTransaction / Jupiter-oracle validation, own-capital sizing
+    /// (no flash leg), simulation-only (no broadcast path).
+    Solana,
     /// Fraxtal mainnet (chain id 252, FRAX gas, Frax OP-Stack L2).
     /// Fraxswap (V2 fork) + Curve NG factories wired via on-chain factory
     /// enumeration. The `weth` slot holds WFRAX and the `usdc` slot frxUSD
@@ -278,6 +284,7 @@ pub enum Chain {
 pub enum ChainKind {
     Evm,
     Cosmos,
+    Solana,
 }
 
 impl Chain {
@@ -288,6 +295,7 @@ impl Chain {
     pub fn kind(&self) -> ChainKind {
         match self {
             Chain::Osmosis | Chain::Neutron => ChainKind::Cosmos,
+            Chain::Solana => ChainKind::Solana,
             _ => ChainKind::Evm,
         }
     }
@@ -832,6 +840,39 @@ pub struct Engine<P: Provider + Clone + 'static> {
 
 
 /// Extra profit-token anchors from `PROFIT_TOKENS` (csv of EVM addresses).
+/// Profit-token base units per lamport, for Solana fee deduction in the
+/// analytic tick. 1.0 when the profit token is wSOL (lamport = wSOL base
+/// unit); otherwise the deepest discovered wSOL/profit pool's spot ratio
+/// (reserves are base units, so the ratio is already base-per-base).
+/// Falls back to 1.0 when no such pool is discovered.
+fn solana_lamport_to_profit_factor(pools: &[AnyPool], profit_token: TokenId) -> f64 {
+    let Some(wsol) = TokenId::solana_base58(crate::solana::discovery::WSOL_MINT) else {
+        return 1.0;
+    };
+    if profit_token == wsol {
+        return 1.0;
+    }
+    let mut best: Option<(f64, f64)> = None; // (tvl, factor)
+    for pool in pools {
+        let AnyPool::Solana(sp) = pool else { continue };
+        let (Some(w_idx), Some(p_idx)) = (sp.side_of(wsol), sp.side_of(profit_token)) else {
+            continue;
+        };
+        if w_idx == p_idx {
+            continue;
+        }
+        let (r_a, r_b) = sp.virtual_reserves_f64();
+        let (r_w, r_p) = if w_idx == 0 { (r_a, r_b) } else { (r_b, r_a) };
+        if r_w > 0.0 && r_p > 0.0 {
+            let factor = r_p / r_w;
+            if best.is_none_or(|(tvl, _)| sp.tvl_usd > tvl) {
+                best = Some((sp.tvl_usd, factor));
+            }
+        }
+    }
+    best.map(|(_, f)| f).unwrap_or(1.0)
+}
+
 fn extra_profit_tokens() -> Vec<TokenId> {
     std::env::var("PROFIT_TOKENS").ok().map(|v| v.split(',')
         .filter_map(|a| a.trim().parse::<Address>().ok())
@@ -1216,7 +1257,8 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         // the tick. NET_GAS_SCREEN=0 disables the deduction, matching
         // validation. OP-stack L1 data fee excluded, as in validation.
         let net_screen = std::env::var("NET_GAS_SCREEN").map(|v| v != "0").unwrap_or(true);
-        let gas_price_wei: u128 = if !net_screen {
+        let is_solana = chain.kind() == crate::engine::ChainKind::Solana;
+        let gas_price_wei: u128 = if !net_screen || is_solana {
             0
         } else if let Some(pinned) = std::env::var("ANALYTIC_GAS_PRICE_WEI")
             .ok().and_then(|v| v.parse::<u128>().ok())
@@ -1270,10 +1312,24 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             if *anchor != profit_token { continue; }
             if let Some((x, p)) = tx_decomposer::analytic_optimal_input(c, pools_ref) {
                 if p > 0.0 { n_profitable += 1; }
-                let (net, gas_cost) = analytic_net_of_gas(
-                    p, tx_decomposer::estimate_cycle_gas(c, &pool_info),
-                    gas_price_wei, gas_factor,
-                );
+                let (net, gas_cost) = if is_solana {
+                    // Solana fee: 5000 lamports/signature + priority fee,
+                    // converted into profit-token base units. No flash leg;
+                    // gross is own-capital analytic optimum.
+                    let cu_price = std::env::var("SOLANA_CU_PRICE_MICRO")
+                        .ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                    let fee_lamports = crate::solana::tx::estimate_fee_lamports(
+                        crate::solana::tx::DEFAULT_CU_LIMIT, cu_price,
+                    ) as f64;
+                    let gas_cost = fee_lamports
+                        * solana_lamport_to_profit_factor(pools_ref, profit_token);
+                    (p - gas_cost, gas_cost)
+                } else {
+                    analytic_net_of_gas(
+                        p, tx_decomposer::estimate_cycle_gas(c, &pool_info),
+                        gas_price_wei, gas_factor,
+                    )
+                };
                 if net > 0.0 { n_net_profitable += 1; }
                 if p > best_profit_wei { best_profit_wei = p; }
                 if net > best_net_profit_wei {
@@ -1395,6 +1451,28 @@ impl<P: Provider + Clone + 'static> Engine<P> {
         }
     }
 
+    /// Solana discovery dispatch. Raydium/Orca API inventory + on-chain CL
+    /// state + JitoSOL linear leg (see `crate::solana::discovery`). Errors
+    /// degrade to an empty set so the engine loop keeps running.
+    async fn discover_solana(&self) -> Vec<AnyPool> {
+        let rpc = crate::solana::SolanaRpc::from_env();
+        let cfg = crate::solana::SolanaDiscoveryConfig::from_env();
+        match crate::solana::discover_solana(&rpc, &cfg).await {
+            Ok((pools, stats)) => {
+                tracing::info!(
+                    "solana discovery: raydium_standard={} raydium_clmm={} orca={} lst={} skipped_below_tvl={} skipped_no_state={}",
+                    stats.raydium_standard, stats.raydium_clmm, stats.orca, stats.lst,
+                    stats.skipped_below_tvl, stats.skipped_no_state
+                );
+                pools
+            }
+            Err(e) => {
+                tracing::warn!("solana discovery failed: {e} — continuing with empty set");
+                vec![]
+            }
+        }
+    }
+
     /// Discovery + dedup + BFS reachability filter. Returns the unrefreshed
     /// pool set (reserves are stale; caller refreshes). Cacheable across calls
     /// because pool topology rarely changes.
@@ -1407,6 +1485,10 @@ impl<P: Provider + Clone + 'static> Engine<P> {
             crate::engine::ChainKind::Cosmos => {
                 pools = self.discover_cosmos(chain).await;
                 tracing::info!("discovered pools: {} (cosmos LCD)", pools.len());
+            }
+            crate::engine::ChainKind::Solana => {
+                pools = self.discover_solana().await;
+                tracing::info!("discovered pools: {} (solana)", pools.len());
             }
             crate::engine::ChainKind::Evm => {
                 // Pin this discovery phase's reads to the newest block every

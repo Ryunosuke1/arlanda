@@ -371,6 +371,58 @@ fn analytic_optimal_input_with<'a>(
             needs_numeric = true;
             continue;
         }
+        // Solana leg (Raydium CP/CLMM, Orca Whirlpool, stake-pool LST).
+        // CP and CL (single-range virtual reserves) are the exact CP Möbius
+        // form; the LST mint leg is capped-linear (q=0) with a cap boundary,
+        // exactly like the EVM LinearPool leg above. Own-capital sizing: no
+        // flash leg exists on Solana in this adapter.
+        if let crate::pool::AnyPool::Solana(sp) = pool {
+            let Some(in_idx) = sp.side_of(leg.token_in) else { return None };
+            if sp.side_of(leg.token_out) != Some(1 - in_idx) {
+                return None;
+            }
+            if let Some((rate, cap)) = sp.linear_leg(in_idx) {
+                if let Some(cap) = cap {
+                    if !(cap.is_finite() && cap > 0.0) {
+                        return None;
+                    }
+                    let denom = a - cap * b;
+                    if denom > 0.0 {
+                        let x_boundary = cap * c / denom;
+                        if x_boundary.is_finite() && x_boundary > 0.0 {
+                            cap_boundaries.push(x_boundary);
+                        }
+                    }
+                }
+                a *= rate;
+                if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                    return None;
+                }
+                continue;
+            }
+            // Linear reverse (redeem) is suppressed: not atomic.
+            if matches!(sp.curve, crate::solana::pool::SolanaCurve::Linear { .. }) {
+                return None;
+            }
+            let (r_a, r_b) = sp.virtual_reserves_f64();
+            let (r_in, r_out) = if in_idx == 0 { (r_a, r_b) } else { (r_b, r_a) };
+            if !(r_in > 0.0 && r_out > 0.0 && r_in.is_finite() && r_out.is_finite()) {
+                return None;
+            }
+            let gamma = (1.0 - sp.fee_ppm as f64 / 1_000_000.0).max(0.0);
+            if gamma <= 0.0 {
+                return None;
+            }
+            let (p, q, rr) = (gamma * r_out, gamma, r_in);
+            let a_old = a;
+            a = p * a_old;
+            b = q * a_old + rr * b;
+            c *= rr;
+            if !(a.is_finite() && b.is_finite() && c.is_finite()) {
+                return None;
+            }
+            continue;
+        }
         // Only constant-product / concentrated-liquidity legs are Möbius beyond this.
         // iZiSwap (DL-AMM), Maverick (bin AMM) and Liquidity Book (bin AMM) all
         // expose a `reserves()` in the right form — iZiSwap as V3-style virtual
@@ -606,6 +658,10 @@ fn cycle_out_exact_with<'a>(
                     Ok(q) => amt = u256_to_f64(q.amount_out),
                     Err(_) => return 0.0,
                 }
+            }
+            AnyPool::Solana(sp) => {
+                let Some(in_idx) = sp.side_of(leg.token_in) else { return 0.0 };
+                amt = sp.quote_out(in_idx, amt.max(0.0) as u128) as f64;
             }
             _ if leg.token_in.as_evm().is_ok()
                 && leg.token_out.as_evm().is_ok()

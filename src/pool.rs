@@ -63,6 +63,14 @@ pub enum DexType {
     /// Linear-rate mint/redeem leg (ERC-4626 / PSM / LST-LRT wrap / aToken):
     /// out = rate·x up to a per-direction cap (see pools::linear).
     Linear,
+    /// Raydium AMM v4 / CPMM (Solana constant-product).
+    Raydium,
+    /// Raydium CLMM (Solana concentrated liquidity).
+    RaydiumClmm,
+    /// Orca Whirlpool (Solana concentrated liquidity).
+    OrcaWhirlpool,
+    /// SPL stake-pool LST mint leg (Solana capped linear, e.g. SOL→JitoSOL).
+    SolanaLst,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +123,7 @@ use crate::cosmos::osmosis::gamm::OsmosisGammPool;
 use crate::cosmos::osmosis::stableswap::OsmosisStablePool;
 use crate::cosmos::astroport::xyk::AstroportXykPool;
 use crate::cosmos::astroport::stable::AstroportStablePool;
+use crate::solana::pool::{SolanaCurve, SolanaPool, SolanaVenue};
 
 /// A Cosmos-ecosystem pool. Cosmos pools key their tokens on interned denoms
 /// (`TokenId::Cosmos`) and are quoted through the shared analytic/loop-solver
@@ -164,6 +173,11 @@ pub enum AnyPool {
     Algebra(AlgebraPool),
     Metric(MetricPool),
     Cosmos(CosmosPool),
+    /// Solana pool (Raydium / Orca / stake-pool LST). Tokens key on mint
+    /// pubkeys (`TokenId::Solana`); quoted through the analytic/loop-solver
+    /// like Cosmos pools, validated via simulateTransaction + Jupiter
+    /// oracle. EVM-only dispatchers fail closed.
+    Solana(SolanaPool),
 }
 
 impl AnyPool {
@@ -196,6 +210,8 @@ impl AnyPool {
             // never used for them (quoting goes through the analytic). Fail closed.
             Self::Cosmos(_) => Err(ArlandaError::Internal(
                 "quote_swap on a Cosmos pool — use the analytic GAMM path".into())),
+            Self::Solana(_) => Err(ArlandaError::Internal(
+                "quote_swap on a Solana pool — use the analytic path".into())),
         }
     }
     pub fn supports_pair(&self, token_in: Address, token_out: Address) -> bool {
@@ -225,6 +241,7 @@ impl AnyPool {
             Self::Linear(p) => p.supports_pair(token_in, token_out),
             // No EVM address pair to match.
             Self::Cosmos(_) => false,
+            Self::Solana(_) => false,
         }
     }
     pub fn metadata(&self) -> PoolMetadata {
@@ -330,6 +347,24 @@ impl AnyPool {
                     fee_ppm: p.fee_bps * 100,
                 }
             }
+            // Solana pools carry a 32-byte pubkey id; the Address-shaped
+            // handle is its first 20 bytes (truncation collision across a
+            // few thousand pools is negligible, and this stays allocation-
+            // and hash-free in hot metadata() calls). Real identity lives
+            // in `tokens()`.
+            Self::Solana(p) => PoolMetadata {
+                id: Address::from_slice(&p.id[..20]),
+                dex_type: match p.venue {
+                    SolanaVenue::RaydiumAmmV4 | SolanaVenue::RaydiumCpmm => DexType::Raydium,
+                    SolanaVenue::RaydiumClmm => DexType::RaydiumClmm,
+                    SolanaVenue::OrcaWhirlpool => DexType::OrcaWhirlpool,
+                    SolanaVenue::StakePoolLst => DexType::SolanaLst,
+                },
+                tokens: [Address::ZERO, Address::ZERO],
+                token0_decimals: p.decimals_a,
+                token1_decimals: p.decimals_b,
+                fee_ppm: p.fee_ppm,
+            },
         }
     }
     pub fn pool_type(&self) -> PoolType {
@@ -366,6 +401,10 @@ impl AnyPool {
             // Astroport xyk is constant-product; stable is a stable-swap curve.
             Self::Cosmos(CosmosPool::AstroportXyk(_)) => PoolType::AMM,
             Self::Cosmos(CosmosPool::AstroportStable(_)) => PoolType::StableSwap,
+            Self::Solana(p) => match p.curve {
+                SolanaCurve::Linear { .. } => PoolType::Identity,
+                _ => PoolType::AMM,
+            },
         }
     }
     pub fn is_stale(&self) -> bool {
@@ -399,6 +438,8 @@ impl AnyPool {
             Self::Cosmos(CosmosPool::OsmosisStable(_)) => false,
             Self::Cosmos(CosmosPool::AstroportXyk(_)) => false,
             Self::Cosmos(CosmosPool::AstroportStable(_)) => false,
+            // Refreshed wholesale by Solana discovery; never stale here.
+            Self::Solana(_) => false,
         }
     }
     pub fn reserves(&self) -> (U256, U256) {
@@ -455,6 +496,15 @@ impl AnyPool {
                 let r = |i: usize| p.assets.get(i).map(|a| U256::from(a.reserve)).unwrap_or(U256::ZERO);
                 (r(0), r(1))
             }
+            // Virtual reserves (CP vault balances / CL L·√P form / linear
+            // rate-encoding), floored to base units.
+            Self::Solana(p) => {
+                let (r_a, r_b) = p.virtual_reserves_f64();
+                let to_u256 = |v: f64| {
+                    if v.is_finite() && v > 0.0 { U256::from(v as u128) } else { U256::ZERO }
+                };
+                (to_u256(r_a), to_u256(r_b))
+            }
         }
     }
     pub fn compute_delta(&self, p0: f64, p1: f64) -> (f64, f64) {
@@ -492,6 +542,8 @@ impl AnyPool {
             // Astroport legs are sized by the analytic (CP exact / Curve numeric); no-op here.
             Self::Cosmos(CosmosPool::AstroportXyk(_)) => (0.0, 0.0),
             Self::Cosmos(CosmosPool::AstroportStable(_)) => (0.0, 0.0),
+            // Solana legs are sized by the analytic; no-op here.
+            Self::Solana(_) => (0.0, 0.0),
         }
     }
 
@@ -529,6 +581,7 @@ impl AnyPool {
             // Astroport tokens are interned denoms / CW20 contract-address strings.
             Self::Cosmos(CosmosPool::AstroportXyk(p)) => p.assets.iter().map(|a| a.token).collect(),
             Self::Cosmos(CosmosPool::AstroportStable(p)) => p.assets.iter().map(|a| a.token).collect(),
+            Self::Solana(p) => p.tokens().to_vec(),
         }
     }
 
@@ -564,6 +617,9 @@ impl AnyPool {
             Self::Cosmos(CosmosPool::OsmosisStable(_)) => Ok(()),
             Self::Cosmos(CosmosPool::AstroportXyk(_)) => Ok(()),
             Self::Cosmos(CosmosPool::AstroportStable(_)) => Ok(()),
+            // No EVM provider refresh — Solana pools are refreshed wholesale
+            // by discovery (API inventory + account reads).
+            Self::Solana(_) => Ok(()),
         }
     }
 
@@ -595,6 +651,8 @@ impl AnyPool {
             // EVM-only path; never reached under a Cosmos chain. Fail closed.
             Self::Cosmos(_) => Err(ArlandaError::Internal(
                 "eth_call_quote on a Cosmos pool — EVM-only path".into())),
+            Self::Solana(_) => Err(ArlandaError::Internal(
+                "eth_call_quote on a Solana pool — EVM-only path".into())),
         }
     }
 
@@ -665,6 +723,8 @@ impl AnyPool {
             // EVM-only ERC20 balance read; never reached under a Cosmos chain.
             Self::Cosmos(_) => Err(ArlandaError::Internal(
                 "balance_of on a Cosmos pool — EVM-only path".into())),
+            Self::Solana(_) => Err(ArlandaError::Internal(
+                "balance_of on a Solana pool — EVM-only path".into())),
         }
     }
 
@@ -676,6 +736,8 @@ impl AnyPool {
         match self {
             Self::Linear(p) => Some((p.cap_in[0], p.cap_in[1])),
             Self::Liquidation(p) => Some((p.max_debt_to_cover, U256::ZERO)),
+            // Stake-pool LST leg: mint capped, redeem suppressed (0).
+            Self::Solana(p) => p.edge_caps().map(|(a, b)| (U256::from(a), U256::from(b))),
             _ => None,
         }
     }
@@ -687,6 +749,7 @@ impl AnyPool {
         match self {
             Self::Linear(p) => (p.atomic[0], p.atomic[1]),
             Self::Liquidation(_) => (true, false),
+            Self::Solana(p) => p.edge_atomic(),
             _ => (true, true),
         }
     }

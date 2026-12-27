@@ -2663,6 +2663,26 @@ pub const FRAXTAL_CONFIG: ChainConfig = ChainConfig {
     ],
 };
 
+// --- Solana mainnet-beta (NOT EVM) ---
+//
+// Pools are Raydium/Orca AMMs discovered via their public APIs + Solana
+// JSON-RPC account reads (`crate::solana`); there is no Multicall3, no
+// swap router, and no flash leg (own-capital sizing). The `weth`/`usdc`
+// Address fields are unused placeholders (zero); the profit-token anchor is
+// wSOL as `TokenId::Solana`. `default_rpc_endpoints[0]` holds the Solana
+// JSON-RPC URL (env-overridable via `SOLANA_RPC_URL`); `dexes` is empty
+// because Solana discovery dispatches on `ChainKind::Solana`, not the EVM
+// `DexEntry` registry (DexEntry count unchanged).
+pub const SOLANA_CONFIG: ChainConfig = ChainConfig {
+    chain: Chain::Solana,
+    weth: Address::ZERO,
+    usdc: Address::ZERO,
+    usds: None,
+    susds: None,
+    default_rpc_endpoints: &["https://api.mainnet-beta.solana.com"],
+    dexes: &[],
+};
+
 /// Get the configuration for a specific chain.
 pub fn get_config(chain: Chain) -> &'static ChainConfig {
     match chain {
@@ -2705,6 +2725,7 @@ pub fn get_config(chain: Chain) -> &'static ChainConfig {
         Chain::Plasma => &PLASMA_CONFIG,
         Chain::HyperEvm => &HYPEREVM_CONFIG,
         Chain::Fraxtal => &FRAXTAL_CONFIG,
+        Chain::Solana => &SOLANA_CONFIG,
     }
 }
 

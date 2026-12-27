@@ -104,6 +104,17 @@ async fn main() {
                     .unwrap_or_else(|| default_denom.to_string()),
             )
         }
+        arlanda::engine::ChainKind::Solana => {
+            // Default anchor wSOL; PROFIT_MINT (base58) overrides.
+            let mint = std::env::var("PROFIT_MINT")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| arlanda::solana::discovery::WSOL_MINT.to_string());
+            TokenId::solana_base58(&mint).unwrap_or_else(|| {
+                eprintln!("PROFIT_MINT {mint} is not a valid Solana mint; falling back to wSOL");
+                TokenId::solana_base58(arlanda::solana::discovery::WSOL_MINT).unwrap()
+            })
+        }
         arlanda::engine::ChainKind::Evm => TokenId::evm(
             std::env::var("PROFIT_TOKEN")
                 .ok()
@@ -234,14 +245,16 @@ async fn main() {
     // identities and asserts `chain.kind() == Evm`. Cosmos pools key on denoms
     // (`TokenId::Cosmos`) and have no executor, so we run the shared loop solver
     // analytically (closed-form GAMM) and report the candidate cycle count.
-    if chain.kind() == arlanda::engine::ChainKind::Cosmos {
+    if chain.kind() != arlanda::engine::ChainKind::Evm {
+        // Cosmos + Solana: analytic detection only (no EVM executor).
         let tick = engine.analytic_tick(chain, profit_token).await;
         tracing::info!(
             "loop solver produced {} candidate cycles ({} profitable, best analytic profit {} wei)",
             tick.n_cycles, tick.n_profitable, tick.best_profit_wei
         );
         println!(
-            "Cosmos analytic tick: candidate_cycles={} profitable={} best_profit_wei={} best_input={}",
+            "Analytic tick ({:?}): candidate_cycles={} profitable={} best_profit_wei={} best_input={}",
+            chain,
             tick.n_cycles, tick.n_profitable, tick.best_profit_wei, tick.best_input
         );
         return;
