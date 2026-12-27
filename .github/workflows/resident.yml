@@ -49,7 +49,12 @@ jobs:
             rpc_url: 'https://rpc.monad.xyz'
             rpc_urls: 'https://rpc.monad.xyz,https://rpc1.monad.xyz'
             ws_rpc_urls: 'wss://rpc.monad.xyz,wss://rpc1.monad.xyz'
-            revm_dragon: '1'
+            # ArbitrageRouter injection (not Dragon): Monad has a V4
+            # PoolManager and uniswap_v4 is in the topology, but
+            # DragonArbExecutor has no V4 leg, so ~93% of sized calls
+            # failed encode (empty calldata) and CONFIRM executed 0
+            # (measured 2026-12-27).
+            revm_dragon: ''
     concurrency:
       group: resident-${{ matrix.profile }}
       cancel-in-progress: false
