@@ -444,6 +444,17 @@ pub const BASE_CONFIG: ChainConfig = ChainConfig {
         // CLQuoter exact quotes; execution via Vault lock + CLPoolManager.swap (sentinel 21).
         DexEntry::pancake_infinity("pancakeswap_infinity_cl", PANCAKE_INFINITY_CL_POOL_MANAGER, PANCAKE_INFINITY_CL_QUOTER, BASE_PANCAKE_INFINITY_FROM_BLOCK),
         DexEntry::linear("linear_mint_redeem"),
+        // Curve NG factories — AddressProvider ids 12/13/11, verified
+        // on-chain 2026-12-27 (stableswap 764 / twocrypto 279 /
+        // tricrypto 95 pools). See BASE_CURVE_*_FACTORY notes.
+        DexEntry::curve_onchain("curve_stableswap_ng", BASE_CURVE_STABLE_FACTORY),
+        DexEntry::curve_twocrypto_onchain("curve_twocrypto_ng", BASE_CURVE_TWOCRYPTO_FACTORY),
+        DexEntry::curve_crypto_onchain("curve_tricrypto_ng", BASE_CURVE_TRICRYPTO_FACTORY),
+        // NOTE: no Balancer V2 entry on Base — measured 2026-12-27:
+        // PoolRegistered scan found 22 registered pools, 0 weighted
+        // (discovery models weighted only), so the entry would pay a
+        // genesis scan for zero pools. Re-add if weighted pools appear
+        // or stable-pool modeling lands.
     ],
 };
 
@@ -2946,6 +2957,16 @@ pub const CURVE_STABLE_NG_FACTORY: Address = address!("6A8cbed756804B16E05E741eD
 /// indices and `get_coins` returns a fixed `address[3]`.
 pub const CURVE_TRICRYPTO_NG_FACTORY: Address = address!("0c0e5f2fF0ff18a3be9b835635039256dC4B4963");
 pub const CURVE_TWOCRYPTO_NG_FACTORY: Address = address!("98EE851a00abeE0d95D08cF4CA2BdCE32aeaAF7F");
+/// Curve NG factories on Base, read from Curve's AddressProvider
+/// (0x5ffe…5E98, ids 12/13/11) and verified on-chain 2026-12-27:
+/// stableswap pool_count=764, twocrypto=279, tricrypto=95, get_coins
+/// shapes match the NG discovery interfaces. NOTE: the Ethereum
+/// stableswap factory address (0x6A8c…) exists on Base but its pool
+/// list is identical to the twocrypto factory's — it is NOT the Base
+/// stableswap factory; the AddressProvider value is.
+pub const BASE_CURVE_STABLE_FACTORY: Address = address!("d2002373543Ce3527023C75e7518C274A51ce712");
+pub const BASE_CURVE_TWOCRYPTO_FACTORY: Address = address!("c9Fe0C63Af9A39402e8a5514f9c43Af0322b665F");
+pub const BASE_CURVE_TRICRYPTO_FACTORY: Address = address!("A5961898870943c68037F6848d2D866Ed2016bcB");
 
 // --- PancakeSwap V3 + UniswapV2 forks (Ethereum) ---
 /// PancakeSwap V3 factory. Verified: its QuoterV2 `factory()` returns this; the
@@ -3109,6 +3130,31 @@ pub const WOUSD_ADDRESS:   Address = address!("D2af830E8CBdFed6CC11Bab697bB25496
 pub const OUSD_ADDRESS:    Address = address!("2A8e1E676Ec238d8A992307B495b45B3fEAa5e86");
 /// MetaMorpho steakhouse USDC vault (6-dec underlying).
 pub const STEAKUSDC_ADDRESS: Address = address!("BEEF01735c132Ada46AA9aA4c54623cAA92A64CB");
+/// frxETHMinter — ETH→frxETH 1:1 primary mint (`submit()` payable, no
+/// mint fee). Address from Frax docs / frxETH-public registry.
+pub const FRXETH_MINTER: Address = address!("bAFA44EFE7901E04E39Dad13167D089C559c1138");
+
+// --- Spark PSM3 (Base / Arbitrum) ---
+// Addresses from sparkdotfi/spark-address-registry (Base.sol /
+// Arbitrum.sol, primary) + docs.spark.finance Spark PSM page; token
+// getters (usds/susds/usdc/pocket) and previewSwapExactIn verified
+// on-chain 2026-12-27. NOTE: Base/Arbitrum ChainConfig usds/susds stay
+// None on purpose — setting them would also emit a generic sUSDS ERC-4626
+// leg whose token pair collides with the PSM3 sUSDS↔USDS leg in the
+// pair-keyed execution map.
+pub const BASE_PSM3: Address = address!("1601843c5E9bC251A3272907010AFa41Fa18347E");
+pub const BASE_USDS: Address = address!("820C137fa70C8691f0e44Dc420a5e53c168921Dc");
+pub const BASE_SUSDS: Address = address!("5875eEE11Cf8398102FdAd704C9E96607675467a");
+pub const ARB_PSM3: Address = address!("2B05F8e1cACC6974fD79A673a341Fe1f58d27266");
+pub const ARB_USDS: Address = address!("6491c05A82219b8D1479057361ff1654749b876b");
+pub const ARB_SUSDS: Address = address!("dDb46999F8891663a8F2828d25298f70416d7610");
+
+// --- Compound III Comet USDC markets ---
+// Proxy addresses from compound-finance/comet deployments/*/usdc/roots.json
+// (primary); baseToken()/symbol/decimals verified on-chain 2026-12-27.
+pub const ETH_COMET_USDC: Address = address!("c3d688B66703497DAA19211EEdff47f25384cdc3");
+pub const BASE_COMET_USDC: Address = address!("b125E6687d4313864e53df431d5425969c15Eb2F");
+pub const ARB_COMET_USDC: Address = address!("9c4ec768c28520B50860ea7a15bd7213a9fF58bf");
 
 /// Aave V3 Pool per chain for aToken linear-leg discovery, or `None` where
 /// not verified. Verified on-chain 2026-12-15: `getReservesList` returns

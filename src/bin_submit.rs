@@ -602,7 +602,8 @@ pub(crate) fn cycle_to_legs(
                     fee: alloy::primitives::Uint::<24, 1>::ZERO, data: call.data,
                 }
             }
-            // Linear mint/redeem: only Aave (kind 7) / Rocket rETH (kind 8)
+            // Linear mint/redeem: Aave (7) / Rocket rETH (8) / PSM3 (16) /
+            // Comet (17) / LST mint (18)
             // have Dragon branches; other linear kinds fail closed here
             // (they remain ArbitrageRouter-only). Atomic flags gate direction.
             DexType::Linear => {
@@ -624,6 +625,33 @@ pub(crate) fn cycle_to_legs(
                         let call = arlanda::executor::enc_rocket_reth(*reth, *weth, *deposit_pool, token_in, None);
                         IDragonArbExecutor::Leg {
                             kind: 8, router: *deposit_pool, tokenIn: token_in, tokenOut: token_out,
+                            fee: alloy::primitives::Uint::<24, 1>::ZERO, data: call.data,
+                        }
+                    }
+                    Some(SkyExec::Psm3 { psm, token0, atomic, .. })
+                        if atomic[usize::from(token_in != *token0)] =>
+                    {
+                        let call = arlanda::executor::enc_psm3(*psm, token_in, token_out, None);
+                        IDragonArbExecutor::Leg {
+                            kind: 16, router: *psm, tokenIn: token_in, tokenOut: token_out,
+                            fee: alloy::primitives::Uint::<24, 1>::ZERO, data: call.data,
+                        }
+                    }
+                    Some(SkyExec::Comet { comet, base, atomic })
+                        if atomic[usize::from(token_in != *comet)] =>
+                    {
+                        let call = arlanda::executor::enc_comet(*comet, *base, token_in, None);
+                        IDragonArbExecutor::Leg {
+                            kind: 17, router: *comet, tokenIn: token_in, tokenOut: token_out,
+                            fee: alloy::primitives::Uint::<24, 1>::ZERO, data: call.data,
+                        }
+                    }
+                    Some(SkyExec::LstMint { lst, weth, minter, atomic })
+                        if atomic[usize::from(token_in != *lst)] =>
+                    {
+                        let call = arlanda::executor::enc_lst_mint(*lst, *weth, *minter, token_in, None);
+                        IDragonArbExecutor::Leg {
+                            kind: 18, router: *lst, tokenIn: token_in, tokenOut: token_out,
                             fee: alloy::primitives::Uint::<24, 1>::ZERO, data: call.data,
                         }
                     }

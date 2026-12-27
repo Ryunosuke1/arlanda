@@ -233,6 +233,7 @@ fn deal(
 
 #[tokio::main]
 async fn main() {
+    let _ = tracing_subscriber::fmt::try_init();
     let chain = parse_chain(&std::env::var("CHAIN").expect("CHAIN env"));
     let rpc = std::env::var("RPC_URL").expect("RPC_URL env");
     let dex_only = std::env::var("DEX_ONLY").expect("DEX_ONLY env");
@@ -299,9 +300,19 @@ async fn main() {
 
     let mut passes = 0;
     let mut tried = 0;
+    // PROOF_POOL_ID=<address>: only that pool. PROOF_ALL=1: keep going
+    // after a pass (prove several legs in one run).
+    let only_pool: Option<Address> = std::env::var("PROOF_POOL_ID").ok()
+        .and_then(|s| s.parse().ok());
+    let proof_all = std::env::var("PROOF_ALL").is_ok_and(|v| v == "1");
     for pool in ordered {
-        if tried >= max_pools || passes >= 1 {
+        if tried >= max_pools || (passes >= 1 && !proof_all) {
             break;
+        }
+        if let Some(id) = only_pool {
+            if pool.metadata().id != id {
+                continue;
+            }
         }
         let meta = pool.metadata();
         let toks: Vec<Address> = meta.tokens.to_vec();
