@@ -269,6 +269,15 @@ pub enum Chain {
     /// (both 18 decimals) — the chain's native pair anchors. Monitor/
     /// detection only — no ArbitrageRouter exists on this chain yet.
     Fraxtal,
+    /// Rootstock mainnet (chain id 30, RBTC gas, Bitcoin sidechain with an
+    /// EVM-compatible VM). Uniswap V3 (canonical GFX deployment, Oku Trade
+    /// frontend) + SushiSwap V2/V3 wired; the `weth` slot holds WRBTC and
+    /// the `usdc` slot USDT0 (6 decimals). Public RPCs do not serve wide
+    /// `eth_getLogs` (public-node: method unavailable; dRPC free: 100-block
+    /// cap), so V3 discovery is GeckoTerminal-seeded with on-chain factory
+    /// verification, like Monad/Plasma. Monitor/detection only — no
+    /// ArbitrageRouter exists on this chain yet.
+    Rootstock,
 }
 
 /// Ecosystem classification for a chain. Used as the single branch point for

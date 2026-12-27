@@ -19,6 +19,8 @@ router or private key; submission is opt-in via `executor`.
 | `revm_sim.rs` | Local revm whole-cycle validation, warm state cache |
 | `executor.rs` / `bin_encoding.rs` / `bin_submit.rs` | Leg encoding, Flashbots/direct submission |
 | `persistent_cache.rs` | Optional on-disk revm/topology cache (`persistent-cache` feature) |
+| `cosmos/` | Cosmos LCD discovery (Osmosis, Neutron); `TokenId::Cosmos` legs |
+| `nonevm/` | Non-EVM quote/discovery adapters (Ekubo/Starknet, Cetus/Sui, SunSwap/Tron, Rhea/NEAR; Aptos documented); `TokenId::Generic` legs, read-only |
 
 ## Data flow
 
