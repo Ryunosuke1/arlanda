@@ -6,7 +6,7 @@ comprehensive dApp/chain coverage, fast (ms-class analytic tick), a complete
 library. **Monitor/simulation-only by default** — no private key is read and
 nothing is submitted unless an operator explicitly enables execution.
 
-Coverage: **218 DexEntry** registry entries across Ethereum, Arbitrum,
+Coverage: **226 DexEntry** registry entries across Ethereum, Arbitrum,
 Optimism, Base, Polygon, BSC, Avalanche, zkSync Era, Unichain, Monad, Ink,
 Soneium, Mantle, Sonic, Scroll, Linea, X Layer, Berachain, Kaia, Kava, Plasma,
 Tempo, Arc, Robinhood, Elysium, HyperEVM, Fraxtal, testnets (Sepolia family, BSC testnet,
@@ -16,7 +16,7 @@ validation oracle only — see `docs/solana.md`). Venue families include
 Uniswap V2/V3/V4 and forks, Solidly/Velodrome/Aerodrome (+Slipstream),
 Curve (Stable/Twocrypto/Tricrypto/FXSwap), Balancer V2, Liquidity Book,
 Fluid DEX, PancakeSwap Infinity CLAMM, SyncSwap, iZiSwap, Maverick,
-KLAYswap, Ramses, Fluxion, Algebra CL (QuickSwap/Camelot/nest/KittenSwap), ERC-4626/PSM (incl. Spark PSM3 on Base/Arbitrum)/LST mint/Aave/Compound III Comet mint-redeem linear legs,
+KLAYswap, Ramses, Fluxion, Algebra CL (QuickSwap/Camelot/nest/KittenSwap), ERC-4626/PSM (incl. Spark PSM3 on Base/Arbitrum)/LST mint+stake (stETH/frxETH/mETH/rsETH)/wrapped-native wrap-unwrap/Aave/Compound III Comet mint-redeem linear legs,
 and liquidation legs. A venue counts as supported only after router/executor
 transactions through it pass on testnet, or on a revm fork where no testnet
 venue exists.

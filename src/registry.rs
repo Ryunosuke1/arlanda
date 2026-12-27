@@ -948,10 +948,12 @@ mod tests {
     #[test]
     fn sepolia_config_yields_v3_v4_and_curve_twocrypto() {
         let disc = build_discoveries(crate::constants::SEPOLIA_CONFIG.dexes, "k", Chain::Sepolia);
-        assert_eq!(disc.len(), 3);
-        assert!(matches!(disc[0], AnyDiscovery::UniswapV3(_)));
-        assert!(matches!(disc[1], AnyDiscovery::UniswapV4(_)));
-        assert!(matches!(disc[2], AnyDiscovery::CurveTwocryptoFactory(_)));
+        // + linear mint/redeem (wrapped-native leg) since 2026-12-28.
+        assert_eq!(disc.len(), 4);
+        assert!(matches!(disc[0], AnyDiscovery::Sky(_)));
+        assert!(matches!(disc[1], AnyDiscovery::UniswapV3(_)));
+        assert!(matches!(disc[2], AnyDiscovery::UniswapV4(_)));
+        assert!(matches!(disc[3], AnyDiscovery::CurveTwocryptoFactory(_)));
     }
 
     // Ethereum now wires Metric propAMM (metadata API) + Uniswap V2/V3/V4
@@ -998,9 +1000,10 @@ mod tests {
     #[test]
     fn monad_config_yields_geckoterminal_v3_venues() {
         let disc = build_discoveries(crate::constants::MONAD_CONFIG.dexes, "k", Chain::Monad);
-        // 9 pre-Metric venues + Metric factory enumeration.
-        assert_eq!(disc.len(), 10);
+        // 9 venues + Metric + linear mint/redeem (wrapped-native).
+        assert_eq!(disc.len(), 11);
         assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::Metric(_))).count(), 1);
+        assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::Sky(_))).count(), 1);
         assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::GeckoTerminalV3(_))).count(), 3);
         assert_eq!(disc.iter().filter(|d| matches!(d, AnyDiscovery::GeckoTerminalV4(_))).count(), 1);
         assert!(!disc.iter().any(|d| matches!(d, AnyDiscovery::UniswapV4Onchain(_))));
@@ -1027,11 +1030,14 @@ mod tests {
     #[test]
     fn xlayer_config_yields_uniswap_and_potatoswap() {
         let disc = build_discoveries(crate::constants::XLAYER_CONFIG.dexes, "k", Chain::XLayer);
-        assert_eq!(disc.len(), 4);
+        assert_eq!(disc.len(), 5);
+        // Metric + linear mint/redeem (wrapped-native) + 3 Uniswap.
+        assert_eq!(disc.len(), 5);
         assert!(matches!(disc[0], AnyDiscovery::Metric(_)));
-        assert!(matches!(disc[1], AnyDiscovery::UniswapV3Factory(_)));
-        assert!(matches!(disc[2], AnyDiscovery::UniswapV4Onchain(_)));
-        assert!(matches!(disc[3], AnyDiscovery::UniswapV2Factory(_)));
+        assert!(matches!(disc[1], AnyDiscovery::Sky(_)));
+        assert!(matches!(disc[2], AnyDiscovery::UniswapV3Factory(_)));
+        assert!(matches!(disc[3], AnyDiscovery::UniswapV4Onchain(_)));
+        assert!(matches!(disc[4], AnyDiscovery::UniswapV2Factory(_)));
         assert!(crate::constants::XLAYER_CONFIG.dexes.iter()
             .filter(|d| d.factory.is_some() && d.from_block > 0)
             .all(|d| d.block_page == 100));

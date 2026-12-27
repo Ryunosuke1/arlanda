@@ -757,6 +757,9 @@ pub const MONAD_CONFIG: ChainConfig = ChainConfig {
     dexes: &[
         // Metric propAMM (oracle-guided bins; factory enumeration, on-chain verified).
         DexEntry::metric("metric", METRIC_FACTORY, METRIC_QUOTER, METRIC_SIMPLE_ROUTER, ""),
+        // Linear mint/redeem legs: wrapped-native wrap/unwrap
+        // (+ Aave aTokens where a Pool is registered).
+        DexEntry::linear("linear_mint_redeem"),
         // Quoters verified on-chain 2026-12-13 (bytecode, `factory()` match,
         // live WMON/USDC quoteExactInputSingle). Without them the pool default
         // is the mainnet QuoterV2, whose Monad code is not a quoter, so every
@@ -830,6 +833,9 @@ pub const UNICHAIN_CONFIG: ChainConfig = ChainConfig {
         "https://unichain.drpc.org",
     ],
     dexes: &[
+        // Linear mint/redeem legs: wrapped-native wrap/unwrap
+        // (+ Aave aTokens where a Pool is registered).
+        DexEntry::linear("linear_mint_redeem"),
         // All three Uniswap deployments via The Graph decentralized network
         // (Unichain-specific subgraph ids verified 2026-06, indexed up-to-date,
         // no indexing errors). Subgraph is preferred over on-chain because:
@@ -989,6 +995,9 @@ pub const SEPOLIA_CONFIG: ChainConfig = ChainConfig {
         "https://sepolia.gateway.tenderly.co",
     ],
     dexes: &[
+        // Linear mint/redeem legs: wrapped-native wrap/unwrap
+        // (+ Aave aTokens where a Pool is registered).
+        DexEntry::linear("linear_mint_redeem"),
         DexEntry::with_env("uniswap_v3", DexFamily::UniswapV3, "2vXTcbEvA3TGTufatwRVUXQjJZDKCHmzZmZKYYXxaeeR", Some(SEPOLIA_UNIV3_QUOTER_V2), "V3_SUBGRAPH_URL"),
         DexEntry::with_env("uniswap_v4", DexFamily::UniswapV4, "7KUyzQckjY261mNAtcBp6yof6Vfxhsge7M4K3CDFopdQ", None, "V4_SUBGRAPH_URL"),
         // Curve Twocrypto-NG is deployed on Sepolia at the same factory address;
@@ -1768,6 +1777,9 @@ pub const BSC_CONFIG: ChainConfig = ChainConfig {
     dexes: &[
         // Metric propAMM (oracle-guided bins; metadata API chain 56, on-chain verified).
         DexEntry::metric("metric", METRIC_FACTORY, METRIC_QUOTER, METRIC_SIMPLE_ROUTER, "56"),
+        // Linear mint/redeem legs: wrapped-native wrap/unwrap
+        // (+ Aave aTokens where a Pool is registered).
+        DexEntry::linear("linear_mint_redeem"),
         // PancakeSwap V2 — on-chain allPairs enumeration. ~3.84M pairs at
         // wiring time: ONCHAIN_V2_MAX_POOLS caps to the newest N.
         DexEntry::onchain_v2("pancakeswap_v2", BSC_PANCAKESWAP_V2_FACTORY).with_router(BSC_PANCAKESWAP_V2_ROUTER),
@@ -2169,6 +2181,9 @@ pub const LINEA_CONFIG: ChainConfig = ChainConfig {
         "wss://linea.drpc.org",
     ],
     dexes: &[
+        // Linear mint/redeem legs: wrapped-native wrap/unwrap
+        // (+ Aave aTokens where a Pool is registered).
+        DexEntry::linear("linear_mint_redeem"),
         // Uniswap V3 (Linea-specific deployment) — on-chain PoolCreated
         // scan + verified QuoterV2/router.
         DexEntry::onchain_v3("uniswap_v3", LINEA_UNIV3_FACTORY, LINEA_UNIV3_QUOTER_V2, LINEA_UNIV3_FROM_BLOCK)
@@ -2311,6 +2326,9 @@ pub const SCROLL_CONFIG: ChainConfig = ChainConfig {
         "https://rpc.scroll.io",
     ],
     dexes: &[
+        // Linear mint/redeem legs: wrapped-native wrap/unwrap
+        // (+ Aave aTokens where a Pool is registered).
+        DexEntry::linear("linear_mint_redeem"),
         DexEntry::onchain_v3(
             "uniswap_v3",
             SCROLL_UNISWAP_V3_FACTORY,
@@ -2472,6 +2490,9 @@ pub const XLAYER_CONFIG: ChainConfig = ChainConfig {
     dexes: &[
         // Metric propAMM (oracle-guided bins; factory enumeration, on-chain verified).
         DexEntry::metric("metric", METRIC_FACTORY, METRIC_QUOTER, METRIC_SIMPLE_ROUTER, ""),
+        // Linear mint/redeem legs: wrapped-native wrap/unwrap
+        // (+ Aave aTokens where a Pool is registered).
+        DexEntry::linear("linear_mint_redeem"),
         DexEntry::onchain_v3(
             "uniswap_v3",
             XLAYER_UNISWAP_V3_FACTORY,
@@ -2610,6 +2631,9 @@ pub const PLASMA_CONFIG: ChainConfig = ChainConfig {
     susds: None,
     default_rpc_endpoints: &["https://rpc.plasma.to"],
     dexes: &[
+        // Linear mint/redeem legs: wrapped-native wrap/unwrap
+        // (+ Aave aTokens where a Pool is registered).
+        DexEntry::linear("linear_mint_redeem"),
         DexEntry::geckoterminal_v3(
             "uniswap_v3",
             "plasma/oku-trade-plasma",
@@ -3202,6 +3226,27 @@ pub const STEAKUSDC_ADDRESS: Address = address!("BEEF01735c132Ada46AA9aA4c54623c
 /// frxETHMinter — ETH→frxETH 1:1 primary mint (`submit()` payable, no
 /// mint fee). Address from Frax docs / frxETH-public registry.
 pub const FRXETH_MINTER: Address = address!("bAFA44EFE7901E04E39Dad13167D089C559c1138");
+/// Mantle mETH (Ethereum L1 LSP token) + staking contract. Token's
+/// `stakingContract()` returns the staking address; `ethToMETH(1e18)` /
+/// `mETHToETH(1e18)` measured 2026-12-28 (0.90404 / 1.10569). Mint =
+/// `stake{value}(minMETHAmount)`, unstake is a request queue
+/// (non-atomic redeem).
+pub const METH_ADDRESS: Address = address!("d5F7838F5C461fefF7FE49ea5ebaF7728bB0ADfa");
+pub const METH_STAKING: Address = address!("e3cBd06D7dadB3F4e6557bAb7EdD924CD1489E8f");
+/// Kelp rsETH + LRTDepositPool (Ethereum). Mint =
+/// `depositETH{value}(minRSETH, referralId)`; quote
+/// `getRsETHAmountToMint(0xEeee…EEeE, 1e18)` measured 2026-12-28
+/// (0.91942). Redeem goes through the withdrawal manager queue
+/// (non-atomic; the instant-withdrawal buffer path is not modelled).
+pub const RSETH_ADDRESS: Address = address!("A1290d69c65A6Fe4DF752f95823fae25cB99e5A7");
+pub const KELP_DEPOSIT_POOL: Address = address!("036676389e48133B63a802f8635AD39E752D375D");
+/// MetaMorpho (Morpho Vault V1) USDC vaults on Base — `asset()` = Base
+/// USDC and `previewDeposit`/`totalAssets` verified on-chain
+/// 2026-12-28 (steakUSDC totalAssets ≈ $92M, Gauntlet USDC Prime
+/// ≈ $64M at probe time). Share decimals 18, asset decimals 6.
+pub const BASE_STEAKUSDC_VAULT: Address = address!("beeF010f9cb27031ad51e3333f9aF9C6B1228183");
+pub const BASE_GAUNTLET_USDC_PRIME_VAULT: Address =
+    address!("eE8F4eC5672F09119b96Ab6fB59C27E1b7e44b61");
 
 // --- Spark PSM3 (Base / Arbitrum) ---
 // Addresses from sparkdotfi/spark-address-registry (Base.sol /
@@ -3246,6 +3291,55 @@ pub fn aave_v3_pool(chain: Chain) -> Option<Address> {
         Chain::Ink => Some(address!("2816cf15F6d2A220E789aA011D5EE4eB6c47FEbA")),
         Chain::Soneium => Some(address!("3C3987A310ee13F7B8cBBe21D97D4436ba5E4B5f")),
         Chain::Mantle => Some(address!("458F293454fE0d67EC0655f3672301301DD51422")),
+        // Added 2026-12-28 (wrapped-leg unit; bgd-labs/aave-address-book
+        // deployments, `getReservesList` verified on-chain same day:
+        // BSC 8 reserves → 4 legs, Linea 9 → 8, Plasma 19 → 9, Scroll 5
+        // → 0: every Scroll reserve is frozen with supply cap 1, so the
+        // dust-reserve skip correctly emits nothing until it revives).
+        // Monad/XLayer have no code at the deterministic 0x794a…
+        // address (probed 2026-12-28, empty return) — left unregistered.
+        Chain::Bsc => Some(address!("6807dc923806fE8Fd134338EABCA509979a7e0cB")),
+        Chain::Scroll => Some(address!("11fCfe756c05AD438e312a7fd934381537D3cFfe")),
+        Chain::Linea => Some(address!("c47b8C00b0f69a36fa203Ffeac0334874574a8Ac")),
+        Chain::Plasma => Some(address!("925a2A7214Ed92428B5b1B090F80b25700095e12")),
+        _ => None,
+    }
+}
+
+/// Wrapped-native token for the wrap/unwrap linear leg
+/// (`LinearKind::WrappedNative`, sentinel 31), or `None` where the
+/// chain config's `weth` is NOT a verified WETH9-style
+/// `deposit()`/`withdraw(uint256)` wrapper. Verified 2026-12-28 by
+/// eth_call probes (`deposit()`/`withdraw(0)` succeed, or revert only
+/// from the zero-address mint/burn guard of OZ-ERC20-based wrappers —
+/// either proves both selectors exist) plus fork roundtrips on the
+/// resident chains. Excluded: Arc/ArcMainnet (native USDC, config
+/// `weth` is the USDC token — no wrapper exists), Tempo (pathUSD),
+/// Robinhood (aeWETH bridged token; deposit semantics against native
+/// ETH unproven), Elysium (WHYPE, monitor-only, unproven), Cosmos
+/// chains, and testnets other than Sepolia.
+pub fn wrapped_native(chain: Chain) -> Option<Address> {
+    match chain {
+        // Polygon config `weth` is bridged WETH (symbol "WETH", holds
+        // 0 native — deposit reverts, fork-measured 2026-12-28); the
+        // native POL wrapper is WPOL (native balance == totalSupply).
+        Chain::Polygon => Some(address!("0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270")),
+        Chain::Ethereum
+        | Chain::Arbitrum
+        | Chain::Optimism
+        | Chain::Base
+        | Chain::Monad
+        | Chain::Unichain
+        | Chain::Sepolia
+        | Chain::Bsc
+        | Chain::Avalanche
+        | Chain::Mantle
+        | Chain::Ink
+        | Chain::XLayer
+        | Chain::Soneium
+        | Chain::Scroll
+        | Chain::Linea
+        | Chain::Plasma => Some(get_config(chain).weth),
         _ => None,
     }
 }

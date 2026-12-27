@@ -292,6 +292,18 @@ interface IFrxEthMinter {
     function submit() external payable;
 }
 
+/// Mantle LSP staking: payable ETH in, mETH minted at the staking rate.
+interface IMantleStaking {
+    function stake(uint256 minMETHAmount) external payable;
+}
+
+/// Kelp LRTDepositPool: payable ETH in, rsETH minted at the oracle rate.
+interface IKelpDepositPool {
+    function depositETH(uint256 minRSETHAmountExpected, string calldata referralId)
+        external
+        payable;
+}
+
 /// Balancer V3 Router single-token exact-in swap (pulls token-in via Permit2).
 interface IBalancerV3Router {
     function swapSingleTokenExactIn(
@@ -510,6 +522,17 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
     /// predating this branch fall through to _execExternal on address(30)
     /// and revert — redeploy required before live Metric legs.
     address constant SWAP_METRIC = address(uint160(30));
+    /// Wrapped-native wrap/unwrap (WETH9 deposit/withdraw). data:
+    /// (wrapped, tokenIn, amountIn); tokenIn == address(0) -> wrap.
+    /// amountIn == 0 -> dynamic. Deployed routers predating this branch
+    /// fall through to _execExternal on address(31) and revert —
+    /// whole-cycle validation filters such cycles; redeploy required
+    /// before live wrapped-native legs.
+    address constant SWAP_WRAPPED_NATIVE = address(uint160(31));
+    /// LST/LRT primary stake (mETH stake / rsETH depositETH), mint
+    /// only. data: (lst, weth, staking, mode, tokenIn, amountIn);
+    /// mode 0 = Mantle, 1 = Kelp. amountIn == 0 -> dynamic.
+    address constant SWAP_LST_STAKE = address(uint160(32));
     /// Transient-storage slot holding the Infinity Vault expected to call
     /// `lockAcquired` (set immediately before `vault.lock`, cleared in the
     /// callback). Authenticates the callback without a constructor arg.
@@ -652,6 +675,10 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
                 _execLstMint(calls[i].data);
             } else if (calls[i].target == SWAP_METRIC) {
                 _execMetricSwap(calls[i].data);
+            } else if (calls[i].target == SWAP_WRAPPED_NATIVE) {
+                _execWrappedNative(calls[i].data);
+            } else if (calls[i].target == SWAP_LST_STAKE) {
+                _execLstStake(calls[i].data);
             } else if (calls[i].target == SWAP_LIQUIDITY_BOOK) {
                 _execLiquidityBookSwap(calls[i].data);
             } else {
@@ -668,9 +695,16 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
             uint256 owed = _settleAmounts[c];
             if (owed > 0) {
                 address token = Currency.unwrap(c);
-                poolManager.sync(c);
-                IERC20(token).safeTransfer(address(poolManager), owed);
-                poolManager.settle();
+                if (token == address(0)) {
+                    // Native currency: settle pays via msg.value (no
+                    // sync/transfer — IERC20(address(0)) would revert,
+                    // which made every native-input V4 leg unsettleable).
+                    poolManager.settle{value: owed}();
+                } else {
+                    poolManager.sync(c);
+                    IERC20(token).safeTransfer(address(poolManager), owed);
+                    poolManager.settle();
+                }
             }
             delete _settleAmounts[c];
         }
@@ -678,9 +712,18 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
 
         // 3. Extract & return profit ----------------------------------------
 
-        uint256 profitBalance = IERC20(profitToken).balanceOf(address(this));
-        if (profitBalance > 0) {
-            IERC20(profitToken).safeTransfer(refundTo, profitBalance);
+        uint256 profitBalance;
+        if (profitToken == address(0)) {
+            profitBalance = address(this).balance;
+            if (profitBalance > 0) {
+                (bool ok,) = refundTo.call{value: profitBalance}("");
+                if (!ok) revert SweepFailed(address(0));
+            }
+        } else {
+            profitBalance = IERC20(profitToken).balanceOf(address(this));
+            if (profitBalance > 0) {
+                IERC20(profitToken).safeTransfer(refundTo, profitBalance);
+            }
         }
 
         return abi.encode(profitBalance);
@@ -1460,6 +1503,55 @@ contract ArbitrageRouter is IArbitrageRouter, IUnlockCallback, LiquidityBookLeg 
         } else {
             IFrxEthMinter(minter).submit{value: amountIn}();
         }
+    }
+
+    /// Wrapped-native wrap/unwrap, keyed by tokenIn. data: (wrapped,
+    /// tokenIn, amountIn). tokenIn == address(0) -> wrap native via
+    /// deposit{value}; else unwrap via withdraw. amountIn == 0 -> full
+    /// balance (native balance when wrapping — in a simple cycle the
+    /// native balance at this leg is exactly the previous leg's output,
+    /// since native is token-in of exactly one leg and no native settle
+    /// debt can coexist with it). Fixed amounts are capped to balance.
+    function _execWrappedNative(bytes memory data) internal {
+        (address wrapped, address tokenIn, uint256 amountIn) =
+            abi.decode(data, (address, address, uint256));
+        if (tokenIn == address(0)) {
+            uint256 bal = address(this).balance;
+            if (amountIn == 0 || amountIn > bal) amountIn = bal;
+            if (amountIn == 0) return;
+            IWETH9(wrapped).deposit{value: amountIn}();
+        } else {
+            uint256 bal = IERC20(wrapped).balanceOf(address(this));
+            if (amountIn == 0 || amountIn > bal) amountIn = bal;
+            if (amountIn == 0) return;
+            IWETH9(wrapped).withdraw(amountIn);
+        }
+    }
+
+    /// LST/LRT primary stake, keyed by tokenIn == weth (mint only;
+    /// redeem is a queue and never encoded). data: (lst, weth, staking,
+    /// mode, tokenIn, amountIn). amountIn == 0 -> full WETH balance.
+    /// Unwrap WETH to native ETH, then Mantle stake{value}(0) (mode 0)
+    /// or Kelp depositETH{value}(0, "") (mode 1) — both mint to this
+    /// contract at the protocol rate; the cycle profit gate is the
+    /// slippage check, as with every other leg.
+    function _execLstStake(bytes memory data) internal {
+        (address lst, address weth, address staking, uint256 mode, address tokenIn, uint256 amountIn) =
+            abi.decode(data, (address, address, address, uint256, address, uint256));
+        if (tokenIn != weth) return;
+        if (amountIn == 0) {
+            amountIn = IERC20(weth).balanceOf(address(this));
+        }
+        if (amountIn == 0) return;
+        IWETH9(weth).withdraw(amountIn);
+        if (mode == 0) {
+            IMantleStaking(staking).stake{value: amountIn}(0);
+        } else {
+            IKelpDepositPool(staking).depositETH{value: amountIn}(0, "");
+        }
+        // lst is carried for payload symmetry with sentinel 29; the
+        // minted token is determined by the staking contract.
+        lst;
     }
 
     function _recordSettle(Currency currency, uint256 amount) internal {

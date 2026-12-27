@@ -655,6 +655,24 @@ pub(crate) fn cycle_to_legs(
                             fee: alloy::primitives::Uint::<24, 1>::ZERO, data: call.data,
                         }
                     }
+                    Some(SkyExec::WrappedNative { wrapped, atomic })
+                        if atomic[usize::from(token_in != *wrapped)] =>
+                    {
+                        let call = arlanda::executor::enc_wrapped_native(*wrapped, token_in, None);
+                        IDragonArbExecutor::Leg {
+                            kind: 20, router: *wrapped, tokenIn: token_in, tokenOut: token_out,
+                            fee: alloy::primitives::Uint::<24, 1>::ZERO, data: call.data,
+                        }
+                    }
+                    Some(SkyExec::LstStake { lst, weth, staking, mode, atomic })
+                        if atomic[usize::from(token_in != *lst)] =>
+                    {
+                        let call = arlanda::executor::enc_lst_stake(*lst, *weth, *staking, *mode, token_in, None);
+                        IDragonArbExecutor::Leg {
+                            kind: 21, router: *lst, tokenIn: token_in, tokenOut: token_out,
+                            fee: alloy::primitives::Uint::<24, 1>::ZERO, data: call.data,
+                        }
+                    }
                     _ => return None,
                 }
             }

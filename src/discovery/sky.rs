@@ -32,7 +32,7 @@ use crate::constants;
 use crate::engine::Chain;
 use crate::errors::ArlandaError;
 use crate::pool::AnyPool;
-use crate::pools::linear::{LinearKind, LinearPool, LinearRateSource};
+use crate::pools::linear::{LinearKind, LinearPool, LinearRateSource, StakeMode};
 use alloy::sol;
 
 sol! {
@@ -161,6 +161,16 @@ impl PoolDiscovery for SkyDiscovery {
     ) -> Result<Vec<AnyPool>, ArlandaError> {
         let mut pools: Vec<AnyPool> = Vec::new();
 
+        // Wrapped-native wrap/unwrap: connects the V4 native-currency
+        // node (address(0)) to the wrapped-native node at 1:1. Only on
+        // chains with a verified WETH9-style wrapper.
+        if let Some(wrapped) = constants::wrapped_native(chain) {
+            pools.push(AnyPool::Linear(LinearPool::new(
+                chain, wrapped, LinearKind::WrappedNative, LinearRateSource::Fixed,
+                wrapped, Address::ZERO, 18, 18, [true, true],
+            )));
+        }
+
         // sUSDS/USDS ERC-4626 (chains whose config carries Sky addresses).
         if let (Some(susds), Some(usds)) = (self.susds_address, self.usds_address) {
             pools.push(erc4626(chain, susds, usds, 18, 18, [true, true]));
@@ -271,6 +281,35 @@ impl PoolDiscovery for SkyDiscovery {
                 LinearRateSource::Fixed,
                 FRXETH_ADDRESS, WETH_ADDRESS, 18, 18, [false, true],
             )));
+            // LST/LRT primary stake at a non-par rate: mETH (Mantle LSP
+            // stake) and rsETH (Kelp depositETH). Redeem is a queue in
+            // both cases ⇒ atomic = [false, true], mint via sentinel 32.
+            pools.push(AnyPool::Linear(LinearPool::new(
+                chain, constants::METH_ADDRESS,
+                LinearKind::LstStake { staking: constants::METH_STAKING, mode: StakeMode::Mantle },
+                LinearRateSource::Fixed,
+                constants::METH_ADDRESS, WETH_ADDRESS, 18, 18, [false, true],
+            )));
+            pools.push(AnyPool::Linear(LinearPool::new(
+                chain, constants::RSETH_ADDRESS,
+                LinearKind::LstStake { staking: constants::KELP_DEPOSIT_POOL, mode: StakeMode::Kelp },
+                LinearRateSource::Fixed,
+                constants::RSETH_ADDRESS, WETH_ADDRESS, 18, 18, [false, true],
+            )));
+        }
+
+        // MetaMorpho USDC vaults on Base (ERC-4626, share 18 / USDC 6).
+        // NOTE: no sUSDS ERC-4626 leg on Base/Arbitrum — the L2 sUSDS
+        // token is not an ERC-4626 vault (asset()/previewDeposit revert,
+        // verified 2026-12-28); the PSM3 pair legs below are the
+        // sUSDS mint/redeem path on L2.
+        if chain == Chain::Base {
+            if let Some(usdc) = self.usdc_address {
+                pools.push(erc4626(chain, constants::BASE_STEAKUSDC_VAULT, usdc, 18, 6, [true, true]));
+                pools.push(erc4626(
+                    chain, constants::BASE_GAUNTLET_USDC_PRIME_VAULT, usdc, 18, 6, [true, true],
+                ));
+            }
         }
 
         // Spark PSM3 pair legs (Base / Arbitrum): USDS↔USDC, sUSDS↔USDC,

@@ -161,6 +161,20 @@ pub fn swap_lst_mint_sentinel() -> Address { sentinel(29) }
 /// tokenOut, zeroForOne, amountIn, deadline). Dragon Kind 19 carries the
 /// same payload bytes.
 pub fn swap_metric_sentinel() -> Address { sentinel(30) }
+/// Wrapped-native wrap/unwrap (WETH9 deposit/withdraw). Data:
+/// (wrapped, tokenIn, amountIn); tokenIn == address(0) -> wrap
+/// (deposit{value}), tokenIn == wrapped -> unwrap. amountIn == 0 ->
+/// dynamic (full balance of tokenIn; native balance for wrap). Dragon
+/// Kind 20 carries the same payload. Added 2026-12-28 (wrapped legs);
+/// deployed routers predating it revert on address(30) — validation
+/// filters, redeploy required before live wrapped-native legs.
+pub fn swap_wrapped_native_sentinel() -> Address { sentinel(31) }
+/// LST/LRT primary stake at a non-par rate (mETH stake / rsETH
+/// depositETH), mint only. Data: (lst, weth, staking, mode, tokenIn,
+/// amountIn); mode 0 = Mantle stake{value}(0), 1 = Kelp
+/// depositETH{value}(0, ""). amountIn == 0 -> dynamic. Dragon Kind 21
+/// carries the same payload.
+pub fn swap_lst_stake_sentinel() -> Address { sentinel(32) }
 
 /// V4 PoolKey components needed to encode a swap, keyed by the pool's synthetic id.
 #[derive(Clone)]
@@ -190,6 +204,10 @@ pub enum SkyExec {
     Comet { comet: Address, base: Address, atomic: [bool; 2] },
     /// LST primary mint: token_in == weth → mint (only atomic direction).
     LstMint { lst: Address, weth: Address, minter: Address, atomic: [bool; 2] },
+    /// Wrapped-native: token_in == address(0) → wrap, == wrapped → unwrap.
+    WrappedNative { wrapped: Address, atomic: [bool; 2] },
+    /// LST/LRT primary stake: token_in == weth → mint (only atomic dir).
+    LstStake { lst: Address, weth: Address, staking: Address, mode: u8, atomic: [bool; 2] },
     /// Detection-only (cbETH RateOnly / unhandled PSM): never encoded.
     Psm,
 }
@@ -429,6 +447,13 @@ pub fn build_sky_exec(pools: &[AnyPool]) -> HashMap<(Address, Address), SkyExec>
                 LinearKind::LstMint { minter } => SkyExec::LstMint {
                     lst: l.tokens[0], weth: l.tokens[1], minter, atomic: l.atomic,
                 },
+                LinearKind::WrappedNative => SkyExec::WrappedNative {
+                    wrapped: l.tokens[0], atomic: l.atomic,
+                },
+                LinearKind::LstStake { staking, mode } => SkyExec::LstStake {
+                    lst: l.tokens[0], weth: l.tokens[1], staking,
+                    mode: mode as u8, atomic: l.atomic,
+                },
                 LinearKind::RateOnly => SkyExec::Psm,
             };
             m.insert(pair, ex);
@@ -503,6 +528,19 @@ pub fn enc_comet(comet: Address, base: Address, token_in: Address, amount_in: Op
 pub fn enc_lst_mint(lst: Address, weth: Address, minter: Address, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
     let data: Vec<u8> = (lst, weth, minter, token_in, amount_in.unwrap_or(U256::ZERO)).abi_encode_params();
     IArbitrageRouter::Call3 { target: swap_lst_mint_sentinel(), data: data.into() }
+}
+/// Wrapped-native wrap/unwrap leg. data = (wrapped, tokenIn, amountIn);
+/// tokenIn == address(0) -> deposit{value}, else withdraw. amountIn ==
+/// 0 -> dynamic (full balance; native balance when wrapping).
+pub fn enc_wrapped_native(wrapped: Address, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
+    let data: Vec<u8> = (wrapped, token_in, amount_in.unwrap_or(U256::ZERO)).abi_encode_params();
+    IArbitrageRouter::Call3 { target: swap_wrapped_native_sentinel(), data: data.into() }
+}
+/// LST/LRT primary stake leg (mint only). data = (lst, weth, staking,
+/// mode, tokenIn, amountIn); amountIn == 0 -> dynamic.
+pub fn enc_lst_stake(lst: Address, weth: Address, staking: Address, mode: u8, token_in: Address, amount_in: Option<U256>) -> IArbitrageRouter::Call3 {
+    let data: Vec<u8> = (lst, weth, staking, U256::from(mode), token_in, amount_in.unwrap_or(U256::ZERO)).abi_encode_params();
+    IArbitrageRouter::Call3 { target: swap_lst_stake_sentinel(), data: data.into() }
 }
 /// Velodrome/Aerodrome V2 (Solidly) leg. `amount_in = Some` → fixed-amount
 /// variant (cycles with a V4 leg need explicit per-leg amounts); `None` →
@@ -928,6 +966,8 @@ impl ExecContext {
                         Some(SkyExec::Psm3 { psm, token0, atomic, .. }) if atomic[usize::from(token_in != token0)] => calls.push(enc_psm3(psm, token_in, token_out, amt)),
                         Some(SkyExec::Comet { comet, base, atomic }) if atomic[usize::from(token_in != comet)] => calls.push(enc_comet(comet, base, token_in, amt)),
                         Some(SkyExec::LstMint { lst, weth, minter, atomic }) if atomic[usize::from(token_in != lst)] => calls.push(enc_lst_mint(lst, weth, minter, token_in, amt)),
+                        Some(SkyExec::WrappedNative { wrapped, atomic }) if atomic[usize::from(token_in != wrapped)] => calls.push(enc_wrapped_native(wrapped, token_in, amt)),
+                        Some(SkyExec::LstStake { lst, weth, staking, mode, atomic }) if atomic[usize::from(token_in != lst)] => calls.push(enc_lst_stake(lst, weth, staking, mode, token_in, amt)),
                         _ => tracing::debug!("encode_cycle: Sky/Linear leg not executable (non-atomic or no sentinel)"),
                     }
                 }
@@ -1111,6 +1151,8 @@ impl ExecContext {
                         Some(SkyExec::Psm3 { psm, token0, atomic, .. }) if atomic[usize::from(token_in != token0)] => calls.push(enc_psm3(psm, token_in, token_out, Some(leg.amount_in))),
                         Some(SkyExec::Comet { comet, base, atomic }) if atomic[usize::from(token_in != comet)] => calls.push(enc_comet(comet, base, token_in, Some(leg.amount_in))),
                         Some(SkyExec::LstMint { lst, weth, minter, atomic }) if atomic[usize::from(token_in != lst)] => calls.push(enc_lst_mint(lst, weth, minter, token_in, Some(leg.amount_in))),
+                        Some(SkyExec::WrappedNative { wrapped, atomic }) if atomic[usize::from(token_in != wrapped)] => calls.push(enc_wrapped_native(wrapped, token_in, Some(leg.amount_in))),
+                        Some(SkyExec::LstStake { lst, weth, staking, mode, atomic }) if atomic[usize::from(token_in != lst)] => calls.push(enc_lst_stake(lst, weth, staking, mode, token_in, Some(leg.amount_in))),
                         _ => tracing::debug!("encode_merged: Sky leg not executable"),
                     },
                     DexType::VelodromeSlipstream => {
@@ -2203,6 +2245,24 @@ pub fn encode_dragon_cycle_calldata(
                         let call = enc_lst_mint(*lst, *weth, *minter, token_in, None);
                         IDragonArbExecutor::DragonLeg {
                             kind: 18, router: *lst, tokenIn: token_in, tokenOut: token_out,
+                            fee: zero24, data: call.data,
+                        }
+                    }
+                    Some(SkyExec::WrappedNative { wrapped, atomic })
+                        if atomic[usize::from(token_in != *wrapped)] =>
+                    {
+                        let call = enc_wrapped_native(*wrapped, token_in, None);
+                        IDragonArbExecutor::DragonLeg {
+                            kind: 20, router: *wrapped, tokenIn: token_in, tokenOut: token_out,
+                            fee: zero24, data: call.data,
+                        }
+                    }
+                    Some(SkyExec::LstStake { lst, weth, staking, mode, atomic })
+                        if atomic[usize::from(token_in != *lst)] =>
+                    {
+                        let call = enc_lst_stake(*lst, *weth, *staking, *mode, token_in, None);
+                        IDragonArbExecutor::DragonLeg {
+                            kind: 21, router: *lst, tokenIn: token_in, tokenOut: token_out,
                             fee: zero24, data: call.data,
                         }
                     }

@@ -96,6 +96,10 @@ fn parse_chain(s: &str) -> Chain {
         "polygon" | "137" => Chain::Polygon,
         "avalanche" | "43114" => Chain::Avalanche,
         "bsc" | "56" => Chain::Bsc,
+        "plasma" => Chain::Plasma,
+        "linea" => Chain::Linea,
+        "scroll" => Chain::Scroll,
+        "xlayer" => Chain::XLayer,
         "berachain" | "bera" | "80094" => Chain::Berachain,
         other => panic!("unsupported CHAIN {other}"),
     }
@@ -155,6 +159,19 @@ fn call(evm: &mut ForkEvm, to: Address, data: Vec<u8>, commit: bool) -> Result<(
 }
 
 fn balance_of(evm: &mut ForkEvm, token: Address, who: Address) -> U256 {
+    if token == Address::ZERO {
+        // Native currency (wrapped-native leg): read the account balance
+        // from the fork cache instead of an ERC20 balanceOf call.
+        return evm
+            .ctx
+            .journaled_state
+            .database
+            .cache
+            .accounts
+            .get(&who)
+            .map(|a| U256::from_be_bytes(a.info.balance.to_be_bytes::<32>()))
+            .unwrap_or(U256::ZERO);
+    }
     let data = IERC20Check::balanceOfCall { account: who }.abi_encode();
     let (out, _) = call(evm, token, data, false).expect("balanceOf");
     U256::from_be_slice(&out[out.len() - 32..])

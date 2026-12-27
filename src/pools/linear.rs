@@ -130,7 +130,26 @@ sol! {
         function isSupplyPaused() external view returns (bool);
         function isWithdrawPaused() external view returns (bool);
     }
+    /// Mantle LSP staking (mETH): rate views on the staking contract.
+    #[sol(rpc)]
+    interface IMantleStaking {
+        function ethToMETH(uint256 ethAmount) external view returns (uint256);
+        function mETHToETH(uint256 mETHAmount) external view returns (uint256);
+    }
+    /// Kelp LRTDepositPool (rsETH): mint quote; the native-ETH asset key
+    /// is the `0xEeee…EEeE` pseudo-address (verified on-chain
+    /// 2026-12-28: `getRsETHAmountToMint(0xEeee…, 1e18)` answers,
+    /// `address(0)` reverts AssetOracleNotSupported).
+    #[sol(rpc)]
+    interface IKelpDepositPool {
+        function getRsETHAmountToMint(address asset, uint256 amount)
+            external view returns (uint256);
+    }
 }
+
+/// Kelp's native-ETH asset key in `getRsETHAmountToMint`.
+pub const KELP_ETH_ASSET: Address =
+    alloy::primitives::address!("EeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE");
 
 pub const ONE_E18: u128 = 1_000_000_000_000_000_000;
 
@@ -196,6 +215,41 @@ pub enum LinearKind {
     /// `submit(address)`); otherwise `minter.submit()` (frxETH).
     /// Executable via router sentinel 29 (SWAP_LST_MINT), mint only.
     LstMint { minter: Address },
+    /// Wrapped-native wrap/unwrap (WETH9-style `deposit()`/`withdraw()`):
+    /// tokens = [wrapped, address(0) native], id = wrapped. This is the
+    /// leg that connects V4 native-currency pools (currency0 = address(0)
+    /// in the graph) to wrapped-native pools — without it the native
+    /// node only reaches other native pools and no WETH-start cycle can
+    /// include a native pool. 1:1 both ways, atomic both ways; unwrap
+    /// cap = native balance held by the wrapper contract, wrap uncapped.
+    /// Executable via router sentinel 31 (SWAP_WRAPPED_NATIVE) /
+    /// Dragon Kind 20. Only emitted on chains whose wrapper is verified
+    /// WETH9-style (`constants::wrapped_native`).
+    WrappedNative,
+    /// LST/LRT primary stake at a non-par rate (mETH via Mantle LSP
+    /// `stake{value}(min)`, rsETH via Kelp `depositETH{value}(min, "")`):
+    /// tokens = [lst, WETH], id = lst. Mint rate is measured from the
+    /// staking contract's own quote views (`ethToMETH`/`mETHToETH`,
+    /// `getRsETHAmountToMint(0xEeee…, ·)`); redeem is NOT atomic
+    /// (unstake/withdrawal queue), so atomic = [false, true] and the
+    /// lst→WETH direction is detection-only at the measured rate.
+    /// Executable via router sentinel 32 (SWAP_LST_STAKE) / Dragon
+    /// Kind 21, mint only.
+    LstStake { staking: Address, mode: StakeMode },
+}
+
+/// Which staking-contract mint interface a [`LinearKind::LstStake`] leg
+/// uses. The discriminant is the on-chain payload mode (sentinel 32 /
+/// Dragon Kind 21 data), keep in sync with both contracts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+pub enum StakeMode {
+    /// Mantle LSP: `staking.stake{value}(0)`, rate views
+    /// `ethToMETH(uint256)` / `mETHToETH(uint256)` on the staking contract.
+    Mantle = 0,
+    /// Kelp: `staking.depositETH{value}(0, "")`, mint quote
+    /// `getRsETHAmountToMint(0xEeee…EEeE, uint256)` on the deposit pool.
+    Kelp = 1,
 }
 
 /// How the share→asset rate is read on refresh.
@@ -684,6 +738,82 @@ impl LinearPool {
                 self.cap_in[1] = U256::MAX;
                 Ok(())
             }
+            LinearKind::WrappedNative => {
+                // 1:1 both ways by construction. Unwrap (wrapped→native,
+                // direction 0) is bounded by the native balance the
+                // wrapper actually holds; wrap (native→wrapped) mints
+                // against the deposit itself, uncapped. The totalSupply
+                // read proves the wrapper answers as an ERC20 (a chain
+                // whose config weth is not a wrapper fails here and the
+                // leg stays stale instead of pricing a phantom 1:1).
+                let (total_supply, held) = futures::join!(
+                    async { IERC20::new(self.tokens[0], provider).totalSupply().call().await },
+                    async { provider.get_balance(self.tokens[0]).await },
+                );
+                let _ = total_supply.map_err(|e| rpc(&e))?;
+                let held = held.map_err(|e| rpc(&e))?;
+                let (r01, r10) = par_rates(self.token0_decimals, self.token1_decimals);
+                self.rate01_e18 = r01;
+                self.rate10_e18 = r10;
+                self.cap_in[0] = held;
+                self.cap_in[1] = U256::MAX;
+                Ok(())
+            }
+            LinearKind::LstStake { staking, mode } => {
+                // Mint rate from the staking contract's own quote view;
+                // redeem rate is the measured inverse view (Mantle) or
+                // the reciprocal of the mint quote (Kelp has no redeem
+                // quote — direction 0 is detection-only anyway).
+                let u = unit(self.token1_decimals);
+                let (mint_out, redeem_out) = match mode {
+                    StakeMode::Mantle => {
+                        let s = IMantleStaking::new(staking, provider);
+                        let (m, r) = provider
+                            .multicall()
+                            .add(s.ethToMETH(u))
+                            .add(s.mETHToETH(unit(self.token0_decimals)))
+                            .aggregate()
+                            .await
+                            .map_err(|e| rpc(&e))?;
+                        (m, Some(r))
+                    }
+                    StakeMode::Kelp => {
+                        let m = IKelpDepositPool::new(staking, provider)
+                            .getRsETHAmountToMint(KELP_ETH_ASSET, u)
+                            .call()
+                            .await
+                            .map_err(|e| rpc(&e))?;
+                        (m, None)
+                    }
+                };
+                if mint_out.is_zero() {
+                    // Paused/disabled staking: cap mint to 0, keep the
+                    // par seed rate so the leg revives on unpause.
+                    self.cap_in[1] = U256::ZERO;
+                    self.cap_in[0] = U256::ZERO;
+                    return Ok(());
+                }
+                self.rate10_e18 = rate_e18(mint_out, u);
+                self.rate01_e18 = match redeem_out {
+                    Some(r) if !r.is_zero() => rate_e18(r, unit(self.token0_decimals)),
+                    _ if !self.rate10_e18.is_zero() => {
+                        U256::from(ONE_E18).saturating_mul(U256::from(ONE_E18)) / self.rate10_e18
+                    }
+                    _ => U256::ZERO,
+                };
+                // Mint uncapped (protocol-internal limits are far above
+                // arb size; a violating leg reverts at execution and is
+                // filtered by whole-cycle validation). Redeem cap is
+                // the detection bound only (atomic[0] = false).
+                let total_supply = IERC20::new(self.tokens[0], provider)
+                    .totalSupply()
+                    .call()
+                    .await
+                    .map_err(|e| rpc(&e))?;
+                self.cap_in[0] = total_supply;
+                self.cap_in[1] = U256::MAX;
+                Ok(())
+            }
         }
     }
 
@@ -938,6 +1068,45 @@ mod tests {
         assert!(cap <= U256::from(105_000_000u64) && cap > U256::from(104_999_000u64), "cap={cap}");
         assert_eq!(cap_from_avail(U256::from(1u8), U256::ZERO), U256::ZERO);
         assert_eq!(cap_from_avail(U256::ZERO, rate), U256::ZERO);
+    }
+
+    #[test]
+    fn wrapped_native_par_quote_and_unwrap_cap() {
+        let wrapped = Address::repeat_byte(7);
+        let mut p = LinearPool::new(
+            Chain::Unichain, wrapped, LinearKind::WrappedNative,
+            LinearRateSource::Fixed, wrapped, Address::ZERO, 18, 18, [true, true],
+        );
+        p.stale = false;
+        // Refresh would set cap_in[0] = native held by the wrapper.
+        p.cap_in = [U256::from(5u128) * U256::from(ONE_E18), U256::MAX];
+        let one = U256::from(ONE_E18);
+        assert_eq!(p.quote_swap(wrapped, Address::ZERO, one).unwrap().amount_out, one);
+        assert_eq!(p.quote_swap(Address::ZERO, wrapped, one).unwrap().amount_out, one);
+        // Unwrap above the wrapper's native balance errors; wrap uncapped.
+        let over = U256::from(6u128) * one;
+        assert!(p.quote_swap(wrapped, Address::ZERO, over).is_err());
+        assert!(p.quote_swap(Address::ZERO, wrapped, over).is_ok());
+    }
+
+    #[test]
+    fn lst_stake_non_par_mint_quote() {
+        // mETH-like: ethToMETH(1e18) = 0.90404e18, mETHToETH = 1.10569e18.
+        let lst = Address::repeat_byte(3);
+        let weth = Address::repeat_byte(4);
+        let mut p = LinearPool::new(
+            Chain::Ethereum, lst,
+            LinearKind::LstStake { staking: Address::repeat_byte(5), mode: StakeMode::Mantle },
+            LinearRateSource::Fixed, lst, weth, 18, 18, [false, true],
+        );
+        p.stale = false;
+        p.rate10_e18 = U256::from(904_049_160_029_409_960u128);
+        p.rate01_e18 = U256::from(1_105_692_084_230_775_281u128);
+        let one = U256::from(ONE_E18);
+        assert_eq!(p.quote_swap(weth, lst, one).unwrap().amount_out, p.rate10_e18);
+        assert_eq!(p.quote_swap(lst, weth, one).unwrap().amount_out, p.rate01_e18);
+        assert_eq!(StakeMode::Mantle as u8, 0);
+        assert_eq!(StakeMode::Kelp as u8, 1);
     }
 
     #[test]
